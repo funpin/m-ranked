@@ -21,25 +21,40 @@ WITH coded AS (
       FROM catalog.visible_platform_account account
       JOIN coded ON coded.institution_id = account.institution_id
      WHERE account.platform IN ('vk', 'max', 'rutube')
-), platform_month AS (
-    SELECT account.institution_id, account.platform, bool_and(account.covered) AS covered,
-           count(publication.id) AS posts,
-           count(latest.views_count) FILTER (WHERE publication.published_at <= %(mature_before)s) AS mature_posts,
-           coalesce(sum(latest.views_count) FILTER (WHERE publication.published_at <= %(mature_before)s), 0) AS mature_views,
-           coalesce(sum(coalesce(latest.reactions_count, 0) + coalesce(latest.comments_count, 0)
-                        + coalesce(latest.shares_count, 0))
-                    FILTER (WHERE publication.published_at <= %(mature_before)s
-                              AND latest.views_count IS NOT NULL), 0) AS mature_interactions,
-           count(latest.views_count) AS viewed_posts,
-           coalesce(sum(latest.views_count), 0) AS views,
-           coalesce(sum(coalesce(latest.reactions_count, 0) + coalesce(latest.comments_count, 0)
-                        + coalesce(latest.shares_count, 0)) FILTER (WHERE latest.views_count IS NOT NULL), 0)
-               AS interactions
+), post_latest AS (
+    SELECT publication.id AS publication_id, account.institution_id, account.platform,
+           publication.published_at,
+           CASE WHEN latest.views_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.views_count END AS views_count,
+           CASE WHEN latest.reactions_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.reactions_count END AS reactions_count,
+           CASE WHEN latest.comments_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.comments_count END AS comments_count,
+           CASE WHEN latest.shares_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.shares_count END AS shares_count
       FROM account
-      LEFT JOIN ingest.publication publication
+      JOIN ingest.publication publication
         ON publication.primary_account_id = account.id AND publication.deleted_at IS NULL
        AND publication.published_at >= %(window_start)s AND publication.published_at < %(window_end)s
-      LEFT JOIN analytics.publication_latest latest ON latest.publication_id = publication.id
+      LEFT JOIN analytics.publication_latest latest
+        ON latest.publication_id = publication.id AND NOT latest.synthetic AND latest.quality <> 'invalid'
+), platform_month AS (
+    SELECT account.institution_id, account.platform, bool_and(account.covered) AS covered,
+           count(post.publication_id) AS posts,
+           count(post.views_count) FILTER (WHERE post.published_at <= %(mature_before)s) AS mature_posts,
+           coalesce(sum(post.views_count) FILTER (WHERE post.published_at <= %(mature_before)s), 0) AS mature_views,
+           coalesce(sum(coalesce(post.reactions_count, 0) + coalesce(post.comments_count, 0)
+                        + coalesce(post.shares_count, 0))
+                    FILTER (WHERE post.published_at <= %(mature_before)s
+                              AND post.views_count IS NOT NULL), 0) AS mature_interactions,
+           count(post.views_count) AS viewed_posts,
+           coalesce(sum(post.views_count), 0) AS views,
+           coalesce(sum(coalesce(post.reactions_count, 0) + coalesce(post.comments_count, 0)
+                        + coalesce(post.shares_count, 0)) FILTER (WHERE post.views_count IS NOT NULL), 0)
+               AS interactions
+      FROM account
+      LEFT JOIN post_latest post
+        ON post.institution_id = account.institution_id AND post.platform = account.platform
      GROUP BY account.institution_id, account.platform
 ), uploaded AS (
     SELECT account.institution_id, count(publication.id) AS uploaded_posts
@@ -103,6 +118,17 @@ SELECT result.institution_id::text AS institution_id, alias.legacy_id, instituti
  ORDER BY result.rank, institution.canonical_name
 """
 
+CLEAN_ROWS = """
+SELECT result.institution_id::text AS institution_id, alias.legacy_id, institution.canonical_name AS name,
+       institution.short_name, result.score, result.rank, result.explanation
+  FROM rating.rating_result result
+  JOIN catalog.institution institution ON institution.id = result.institution_id
+  LEFT JOIN catalog.legacy_entity_alias alias
+    ON alias.entity_type = 'institutions' AND alias.target_uuid = result.institution_id
+ WHERE result.rating_run_id = %(run_id)s
+ ORDER BY result.rank, institution.canonical_name
+"""
+
 # Прогноз опубликованного месяца против факта — для типичных ошибок следующих снимков.
 # Только снимок до публикации (published): ретроспектива посчитана на данных, где
 # подбирались пороги, и её ошибка занижена — диапазоны мест вышли бы вдвое уже.
@@ -148,19 +174,35 @@ WITH coded AS (
 ), post AS (
     SELECT coded.code, account.platform::text AS platform,
            publication.published_at <= %(mature_before)s AS mature,
-           latest.views_count AS views,
-           coalesce(latest.reactions_count, 0) + coalesce(latest.comments_count, 0)
-               + coalesce(latest.shares_count, 0) AS interactions,
-           coalesce(state.discounted_views, 0) AS wave_views,
-           CASE WHEN state.level = 3 THEN state.signals END AS signals
+           CASE WHEN latest.views_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.views_count END AS views,
+           coalesce(CASE WHEN latest.reactions_quality IN ('invalid', 'suspected_reset') THEN NULL
+                         ELSE latest.reactions_count END, 0)
+               + coalesce(CASE WHEN latest.comments_quality IN ('invalid', 'suspected_reset') THEN NULL
+                               ELSE latest.comments_count END, 0)
+               + coalesce(CASE WHEN latest.shares_quality IN ('invalid', 'suspected_reset') THEN NULL
+                               ELSE latest.shares_count END, 0) AS interactions,
+           CASE WHEN coalesce(state.review_status, 'unreviewed') IN ('explained', 'dismissed', 'data_error') THEN 0
+                ELSE coalesce(state.discounted_views, 0) END AS wave_views,
+           CASE WHEN coalesce(state.review_status, 'unreviewed') NOT IN ('explained', 'dismissed', 'data_error')
+                 AND coalesce(recheck.effective_level, state.level) = 3
+                THEN state.signals END AS signals
       FROM catalog.visible_platform_account account
       JOIN coded ON coded.institution_id = account.institution_id
       JOIN ingest.publication publication
         ON publication.primary_account_id = account.id AND publication.deleted_at IS NULL
        AND publication.published_at >= %(window_start)s AND publication.published_at < %(window_end)s
       JOIN analytics.publication_latest latest
-        ON latest.publication_id = publication.id AND latest.views_count IS NOT NULL
+        ON latest.publication_id = publication.id
+       AND NOT latest.synthetic AND latest.quality <> 'invalid'
+       AND latest.views_count IS NOT NULL
+       AND latest.views_quality NOT IN ('invalid', 'suspected_reset')
       LEFT JOIN analytics.post_anomaly_state state ON state.publication_id = publication.id
+      LEFT JOIN analytics.post_anomaly_context_recheck recheck
+        ON recheck.publication_id = state.publication_id
+       AND recheck.source_analyzed_at = state.analyzed_at
+       AND recheck.source_level = state.level
+       AND state.review_status = 'unreviewed'
      WHERE account.platform IN ('vk', 'max')
 ), sized AS (
     SELECT post.code, post.platform, post.mature,
@@ -202,15 +244,23 @@ WITH coded AS (
 ), post AS (
     SELECT account.id AS account_id, publication.published_at <= %(mature_before)s AS mature,
            (publication.published_at AT TIME ZONE 'Europe/Moscow')::date AS day,
-           latest.reactions_count AS reactions,
-           coalesce(latest.reactions_count, 0) + coalesce(latest.comments_count, 0)
-               + coalesce(latest.shares_count, 0) AS interactions
+           CASE WHEN latest.reactions_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.reactions_count END AS reactions,
+           coalesce(CASE WHEN latest.reactions_quality IN ('invalid', 'suspected_reset') THEN NULL
+                         ELSE latest.reactions_count END, 0)
+               + coalesce(CASE WHEN latest.comments_quality IN ('invalid', 'suspected_reset') THEN NULL
+                               ELSE latest.comments_count END, 0)
+               + coalesce(CASE WHEN latest.shares_quality IN ('invalid', 'suspected_reset') THEN NULL
+                               ELSE latest.shares_count END, 0) AS interactions
       FROM account
       JOIN ingest.publication publication
         ON publication.primary_account_id = account.id AND publication.deleted_at IS NULL
        AND publication.published_at >= %(window_start)s AND publication.published_at < %(window_end)s
       JOIN analytics.publication_latest latest
-        ON latest.publication_id = publication.id AND latest.views_count IS NOT NULL
+        ON latest.publication_id = publication.id
+       AND NOT latest.synthetic AND latest.quality <> 'invalid'
+       AND latest.views_count IS NOT NULL
+       AND latest.views_quality NOT IN ('invalid', 'suspected_reset')
 ), grouped AS (
     SELECT account_id, reactions, ln(reactions) AS log_r,
            count(*) OVER day_group AS n, avg(ln(reactions)) OVER day_group AS day_mean
@@ -282,14 +332,16 @@ WITH coded AS (
      WHERE code.namespace = 'm-rating' AND code.valid_to IS NULL
 ), video AS (
     SELECT coded.code, (coalesce(publication.uploaded_at, publication.published_at) AT TIME ZONE 'Europe/Moscow')::date AS day,
-           latest.views_count AS views
+           CASE WHEN latest.views_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.views_count END AS views
       FROM catalog.visible_platform_account account
       JOIN coded ON coded.institution_id = account.institution_id
       JOIN ingest.publication publication
         ON publication.primary_account_id = account.id AND publication.deleted_at IS NULL
        AND coalesce(publication.uploaded_at, publication.published_at) >= %(window_start)s
        AND coalesce(publication.uploaded_at, publication.published_at) < %(window_end)s
-      LEFT JOIN analytics.publication_latest latest ON latest.publication_id = publication.id
+      LEFT JOIN analytics.publication_latest latest
+        ON latest.publication_id = publication.id AND NOT latest.synthetic AND latest.quality <> 'invalid'
      WHERE account.platform = 'rutube'
 ), daily AS (
     SELECT code, day, count(*) AS videos,

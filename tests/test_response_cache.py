@@ -40,16 +40,20 @@ class FakeDB:
         return {"id": self.revision, "committed_at": COMMITTED}
 
 
-def request(cache, db, *, headers: dict[str, str] | None = None) -> Request:
+def request(cache, db, *, headers: dict[str, str] | None = None,
+            client: tuple[str, int] | None = ("127.0.0.1", 12345)) -> Request:
     app = SimpleNamespace(state=SimpleNamespace(
         cache=cache, db=db,
         settings=SimpleNamespace(statement_timeout_ms=100, cache_refresh_concurrency=2),
     ))
     raw = [(name.encode(), value.encode()) for name, value in (headers or {}).items()]
-    return Request({
+    scope: dict[str, object] = {
         "type": "http", "method": "GET", "path": "/api/v1/overview",
         "query_string": b"", "headers": raw, "app": app,
-    })
+    }
+    if client is not None:
+        scope["client"] = client
+    return Request(scope)
 
 
 async def _drain() -> None:
@@ -264,6 +268,34 @@ def test_warmup_header_cannot_force_rebuilds_faster_than_freshness() -> None:
         response = await serve(request(cache, db, headers={WARMUP_HEADER: "0"}),
                                "overview", {}, TAGS, must_not_build)
         assert response.body == b'{"warm":true}'
+    asyncio.run(scenario())
+
+
+def test_external_or_proxied_warmup_header_is_ignored_and_serves_stale() -> None:
+    """AUD-005: внешний клиент не может обойти stale-while-revalidate через X-M-Ranked-Cache-Warmup."""
+    async def scenario() -> None:
+        cache = ResponseCache(capacity=8, ttl_seconds=600, fresh_seconds=0.01)
+        db = FakeDB(revision=9)
+        cache.put(cache_key("overview", {}), '{"datasetRevision":7}', '"old"', TAGS, 7)
+        await asyncio.sleep(0.02)
+        builds: list[int] = []
+
+        async def build(revision, _committed):
+            builds.append(revision)
+            return {"datasetRevision": revision}
+
+        # Внешний IP и проксированный запрос обязаны получить stale-ответ.
+        for req in (
+            request(cache, db, headers={WARMUP_HEADER: "0"}, client=("203.0.113.10", 54321)),
+            request(cache, db, headers={WARMUP_HEADER: "0", "x-forwarded-for": "203.0.113.10"}),
+            request(cache, db, headers={WARMUP_HEADER: "nan"}),
+            request(cache, db, headers={WARMUP_HEADER: "inf"}),
+        ):
+            cache.put(cache_key("overview", {}), '{"datasetRevision":7}', '"old"', TAGS, 7)
+            await asyncio.sleep(0.02)
+            response = await serve(req, "overview", {}, TAGS, build)
+            assert response.body == b'{"datasetRevision":7}'
+            await _drain()
     asyncio.run(scenario())
 
 

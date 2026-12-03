@@ -169,8 +169,7 @@ WITH periods(period,days) AS (
            value.metric_key, value.metric_quality
       FROM publications publication
       LEFT JOIN analytics.publication_latest snapshot ON snapshot.publication_id=publication.id
-       AND snapshot.observed_at<=%(as_of)s::timestamptz AND NOT snapshot.synthetic
-       AND snapshot.quality<>'invalid'
+       AND NOT snapshot.synthetic AND snapshot.quality<>'invalid'
      CROSS JOIN LATERAL (VALUES
         ('views',snapshot.views_count,snapshot.views_quality),
         ('reactions',snapshot.reactions_count,snapshot.reactions_quality),
