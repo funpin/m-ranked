@@ -43,7 +43,16 @@ CHANNEL_PATHS = (
     (re.compile(r"/channel/([A-Za-z0-9_-]{1,64})/?"), "channel"),
     (re.compile(r"/u/([A-Za-z0-9_-]{1,64})/?"), "u"),
 )
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_PAGE_REDIRECTS = 4
+MAX_VIDEO_PAGES = 100
+
+
+def _validated_video_id(video_id: str) -> str:
+    cleaned = str(video_id)
+    if not VIDEO_ID_RE.fullmatch(cleaned):
+        raise ValueError("invalid RUTUBE video id")
+    return cleaned
 
 
 def channel_page_url(value: str | None) -> str | None:
@@ -155,7 +164,7 @@ class RutubeClient:
         result: list[RutubeVideo] = []
         page = 1
         channel_name = str(channel_id)
-        while len(result) < max(1, limit):
+        while len(result) < max(1, limit) and page <= MAX_VIDEO_PAGES:
             response = await self._api(f"/video/person/{channel_id}/",
                                        params={"page": page, "format": "json"})
             response.raise_for_status()
@@ -191,8 +200,8 @@ class RutubeClient:
 
     async def video(self, video_id: str) -> RutubeVideo:
         """Read one exact video resource for refresh/deletion confirmation."""
-
-        response = await self._api(f"/video/{video_id}/", params={"format": "json"})
+        safe_id = _validated_video_id(video_id)
+        response = await self._api(f"/video/{safe_id}/", params={"format": "json"})
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
@@ -217,9 +226,10 @@ class RutubeClient:
         )
 
     async def video_metrics(self, video_id: str) -> RutubeVideoMetrics:
+        safe_id = _validated_video_id(video_id)
         vote_response, comments_response = await asyncio.gather(
-            self._api(f"/numerator/video/{video_id}/vote"),
-            self._api(f"/v2/comments/video/{video_id}/",
+            self._api(f"/numerator/video/{safe_id}/vote"),
+            self._api(f"/v2/comments/video/{safe_id}/",
                       params={"client": "wdp", "sort_by": "date_added_desc"}),
             return_exceptions=True,
         )

@@ -151,6 +151,13 @@ class ApiSource:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    async def aclose(self) -> None:
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _refresh(self, keys: list[Key]) -> None:
         try:
             for key in keys:

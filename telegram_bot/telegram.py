@@ -148,7 +148,12 @@ class TelegramClient:
                 continue
             if code == 400 and "message is not modified" in lowered:
                 return None
-            if chat_id is not None and code == 403 and "can't initiate conversation" in lowered:
+            if chat_id is not None and (
+                (code == 403 and "can't initiate conversation" in lowered)
+                # Положительный chat_id — личный диалог: 400 «chat not found»
+                # приходит, когда человек ещё не нажимал /start (не блокировка).
+                or (code == 400 and "chat not found" in lowered and chat_id > 0)
+            ):
                 raise CannotInitiate(chat_id)
             if chat_id is not None and (
                 code == 403 or (code == 400 and "chat not found" in lowered)
