@@ -70,3 +70,44 @@ DROP TABLE IF EXISTS analytics.anomaly_analysis_revision;
 DROP TABLE IF EXISTS analytics.anomaly_source_revision;
 DROP TABLE IF EXISTS ops_and_admin.anomaly_analysis_candidate;
 DROP TABLE IF EXISTS ops_and_admin.anomaly_command_receipt;
+
+-- Обновляем очистку ревизий (0042): после удаления v1-таблиц ссылки на
+-- anomaly_event, anomaly_source_revision, publication_analysis_attempt и
+-- publication_analysis_state ломали бы purge_old_dataset_revisions и 0049.
+CREATE OR REPLACE FUNCTION ops_and_admin.purge_old_dataset_revisions(
+ p_older_than interval DEFAULT interval '7 days', p_batch_size integer DEFAULT 1000)
+RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER
+SET search_path TO 'pg_catalog','analytics','ops_and_admin','rating'
+SET lock_timeout TO '1s'
+AS $$
+DECLARE deleted bigint;
+BEGIN
+ IF p_batch_size IS NULL OR p_batch_size NOT BETWEEN 1 AND 20000
+    OR p_older_than IS NULL OR p_older_than < interval '2 days' THEN
+   RAISE EXCEPTION 'unsafe revision purge bounds' USING ERRCODE='22023';
+ END IF;
+ WITH doomed AS (
+   SELECT r.id FROM analytics.dataset_revision r
+    WHERE r.committed_at < now() - p_older_than
+      AND r.id < (SELECT max(id) FROM analytics.dataset_revision)
+      AND NOT EXISTS (SELECT 1 FROM analytics.account_latest x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.comparison_cohort x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.institution_daily_metrics x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.institution_metric_aggregate x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.institution_monthly_metrics x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.institution_period_metrics x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.legacy_overview_account x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.legacy_overview_card x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.publication_content x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.publication_history x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM analytics.publication_latest x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM ops_and_admin.outbox_event x WHERE x.dataset_revision_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM rating.rating_run x WHERE x.dataset_revision_id = r.id)
+    ORDER BY r.id
+    LIMIT p_batch_size
+    FOR UPDATE OF r SKIP LOCKED
+ )
+ DELETE FROM analytics.dataset_revision r USING doomed d WHERE r.id = d.id;
+ GET DIAGNOSTICS deleted = ROW_COUNT;
+ RETURN deleted;
+END $$;
