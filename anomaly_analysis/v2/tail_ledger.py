@@ -216,7 +216,7 @@ def build_ledger(series: PostSeries, analyzed_at: datetime | None = None, *, sur
                       _hours(joint, inexact, published),
                       _surges(series, joint, early, published) if surges else (),
                       _post_days(joint, inexact, published) if surges and series.platform in DAYS_PLATFORMS else (),
-                      _comments72(series, published), burst)
+                      _comments72(series, published, limit, allowed), burst)
 
 
 # Сутки поста ВК для находки «похоже на продвижение» (reach_findings): прирост
@@ -230,13 +230,28 @@ HORIZON_72 = 3 * DAY
 NIGHT_UNTIL_HOUR = 6
 
 
-def _comments72(series: PostSeries, published: float) -> int | None:
-    column = series.values.get(Metric.COMMENTS)
-    if not column:
+def _comments72(series: PostSeries, published: float, limit: float, allowed: set[str]) -> int | None:
+    usable = _usable(series, Metric.COMMENTS, allowed)
+    if usable is None:
         return None
-    limit = published + HORIZON_72
-    known = [value for at, value in zip(series.observed_at, column) if value is not None and at.timestamp() <= limit]
-    return int(known[-1]) if known else None
+    target, low, high = MARKS["h72"]
+    max_instant = min(limit, published + high)
+    candidates = [
+        (at.timestamp() - published, value)
+        for at, (value, _exact) in zip(series.observed_at, usable)
+        if value is not None and at.timestamp() <= max_instant
+    ]
+    inside = [(age, value) for age, value in candidates if low <= age <= high]
+    if inside:
+        best = min(inside, key=lambda item: (abs(item[0] - target), item[0]))
+        return int(best[1])
+    observed_until = max((at.timestamp() - published for at in series.observed_at if at.timestamp() <= limit),
+                         default=0.0)
+    if observed_until < low:
+        return None
+    horizon_limit = min(limit, published + HORIZON_72)
+    before_72 = [value for age, value in candidates if age <= HORIZON_72 and published + age <= horizon_limit]
+    return int(before_72[-1]) if before_72 else None
 
 
 def _post_days(points: list[Point], inexact: set[float], published: float) -> tuple[tuple[str, int, int, int], ...]:

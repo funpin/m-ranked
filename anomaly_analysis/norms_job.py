@@ -39,7 +39,7 @@ from .v2.series import DAY, CollectionCadence, PreparedSeries, prepare
 from .v2.store import SERIES_BATCH, PostgresAnomalyStore, SeriesTarget
 
 PLATFORMS = ("telegram", "vk", "max", "rutube")
-ABSOLUTE_PATTERNS = frozenset({1, 6, 7, 8, 9, 13})
+ABSOLUTE_PATTERNS = frozenset(detector.PATTERN for detector in ABSOLUTE_DETECTORS)
 NORM_RELATIVE_PATTERNS = frozenset({2, 4, 5, 10})
 # Шестьдесят суток публикаций: посты второй половины окна отслежены целиком,
 # на них считается доля итога за тридцать дней.
@@ -57,9 +57,9 @@ def is_clean(level: int, signals: Iterable[Mapping[str, Any]]) -> bool:
                                                    for item in signals)
 
 
-def absolutely_clean(prepared) -> bool:
+def absolutely_clean(prepared, *, audience_offset: int | None = 0) -> bool:
     """Абсолютные детекторы молчат — ни одного признака хотя бы слабой силы."""
-    context = DetectorContext(prepared.series.platform)
+    context = DetectorContext(prepared.series.platform, audience_offset=audience_offset)
     return not any(sign.strength >= WEAK for detector in ABSOLUTE_DETECTORS
                    for sign in detector.detect(prepared, context))
 
@@ -120,6 +120,7 @@ class NormJob:
         self.window_days = window_days
         self.clock = clock
         self.summary: dict[str, dict[str, float]] = {}
+        self.carried: set[str] = set()
 
     def run(self) -> tuple[int, NormStatus]:
         now = self.clock()
@@ -130,6 +131,11 @@ class NormJob:
                       for row in self.store.norm_candidates(now - timedelta(days=self.window_days), now)
                       if row["publication_id"] not in reference_ids
                       and is_clean(int(row["level"]), row["signals"] or ())]
+        read_offsets = getattr(self.store, "read_audience_offsets", None)
+        all_accounts = sorted({row["account_id"] for row in candidates}, key=str)
+        offsets: Mapping[UUID, int | None] = (
+            read_offsets(all_accounts, as_of=now) if read_offsets is not None and all_accounts else {}
+        )
         norm_sets = {platform: combine(platform, {}) for platform in PLATFORMS}
         for platform, rows in groupby(candidates, key=lambda row: row["platform"]):
             raw = {}
@@ -139,7 +145,13 @@ class NormJob:
                 # в памяти одна пачка и маленькая норма, а не все ряды аккаунта.
                 # Списком рядов крупного аккаунта 25.10 задание упёрлось в
                 # MemoryMax, ушло в своп и перестало укладываться в таймаут.
-                norm = raw_account_norm(platform, account, self._clean_series(clean), final_age=FINAL_AGE)
+                audience_offset = offsets.get(account, 0)
+                norm = raw_account_norm(
+                    platform,
+                    account,
+                    self._clean_series(clean, audience_offset=audience_offset),
+                    final_age=FINAL_AGE,
+                )
                 if norm.posts:
                     raw[account] = norm
             norm_sets[platform] = combine(platform, raw)
@@ -157,13 +169,15 @@ class NormJob:
             if drifts[platform].sharp and before is not None:
                 norm_sets[platform] = before
                 carried.add(platform)
+        self.carried = set(carried)
         for platform, norms in norm_sets.items():
             posts, norms_by_case = reference_posts(self.reference, norms, self.cadence)
             checks[platform] = check_reference(
                 norms, posts, lambda subject, siblings, used: assessor(subject, siblings,
                                                                        norms_by_case[subject.publication_id]))
             self.summary[platform] = {"posts": norms.platform.posts, "accounts": len(norms.accounts),
-                                      "confidence": norms.platform.confidence}
+                                      "confidence": norms.platform.confidence,
+                                      "carried": float(platform in carried)}
         status, failures = decide(checks, {platform: item for platform, item in drifts.items()
                                            if platform not in carried})
         version = self.store.write_norm_version(
@@ -176,7 +190,8 @@ class NormJob:
         log.info("norm version %s: %s (%s)", version, status.value, ", ".join(failures) or "reference passed")
         return version, status
 
-    def _clean_series(self, rows: Sequence[Mapping[str, Any]]) -> Iterator[PreparedSeries]:
+    def _clean_series(self, rows: Sequence[Mapping[str, Any]], *,
+                      audience_offset: int | None = 0) -> Iterator[PreparedSeries]:
         for start in range(0, len(rows), SERIES_BATCH):
             batch = rows[start:start + SERIES_BATCH]
             series = self.store.read_series([SeriesTarget(row["publication_id"], row["published_at"])
@@ -186,7 +201,7 @@ class NormJob:
                 if not item.observed_at:
                     continue
                 prepared = prepare(item, item.observed_at[-1], self.cadence)
-                if absolutely_clean(prepared):
+                if absolutely_clean(prepared, audience_offset=audience_offset):
                     yield prepared
 
 

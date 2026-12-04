@@ -33,8 +33,11 @@ export function FindingsFilterForm(props: ComponentProps<"form">) {
     // Вуз осмыслен только в режиме «Мой вуз»: после возврата к «Все вузы»
     // скрытое поле ещё в форме, но в адрес попадать не должно.
     const institutionMode = data.get("mode") === "institution";
+    const selectedPlatform = String(data.get("platform") ?? "all");
+    const promotionSupported = selectedPlatform === "all" || selectedPlatform === "vk";
     data.forEach((value, key) => {
       if (key === "institution" && !institutionMode) return;
+      if (key === "promotion" && (!promotionSupported || value === "all")) return;
       if (typeof value === "string" && value !== "") query.append(key, value);
     });
     const replace = replacing.delete(form);

@@ -103,9 +103,12 @@ def parse_runtime(document: Mapping[str, Any], base: Any) -> RuntimeState:
         if value is not None:
             overrides[field] = value * factor
     # Перекрытие не должно нарушить связь лимитов: обход не меньше обновления.
+    # Если оператор в панели поднял refreshLimit выше базового scan_limit,
+    # расширяем scan_limit вслед за ним, а не режем настройку молча.
     if "collector_refresh_limit" in overrides:
         scan = getattr(base, "collector_refresh_scan_limit", 400)
-        overrides["collector_refresh_limit"] = min(overrides["collector_refresh_limit"], scan)
+        if overrides["collector_refresh_limit"] > scan:
+            overrides["collector_refresh_scan_limit"] = overrides["collector_refresh_limit"]
     membership = document.get("membership")
     if membership is not None and not isinstance(membership, str):
         raise ValueError("membership must be a string")

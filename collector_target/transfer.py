@@ -261,6 +261,7 @@ class TransferAck:
     receipt_id: UUID
     batch_id: UUID
     checksum: str
+    duplicate: bool = False
 
 
 def seal_batch(batch: CanonicalAccountBatch, producer_id: str, *, cursor: int = 0) -> TransferEnvelope:
@@ -348,7 +349,9 @@ def _validate_value(value: Any, depth: int = 0) -> None:
     raise TransferRejected("invalid_value_type")
 
 
-def decode_events(envelope: TransferEnvelope) -> tuple[CanonicalAccountBatch, ...]:
+def decode_events_with_ids(
+    envelope: TransferEnvelope,
+) -> tuple[tuple[CanonicalAccountBatch, ...], tuple[UUID, ...]]:
     validate_envelope(envelope)
     raw = _decompress(envelope.payload, envelope.uncompressed_bytes)
     try:
@@ -358,6 +361,7 @@ def decode_events(envelope: TransferEnvelope) -> tuple[CanonicalAccountBatch, ..
     if len(lines) != envelope.record_count:
         raise TransferRejected("record_count_mismatch")
     batches: list[CanonicalAccountBatch] = []
+    event_ids: list[UUID] = []
     for line in lines:
         try:
             event = json.loads(line)
@@ -370,8 +374,19 @@ def decode_events(envelope: TransferEnvelope) -> tuple[CanonicalAccountBatch, ..
             canonical_json(body).encode("utf-8")
         ).hexdigest() != semantic_hash:
             raise TransferRejected("semantic_hash_mismatch")
-        batches.append(_decode_batch(body))
-    return tuple(batches)
+        batch = _decode_batch(body)
+        expected_id = uuid5(
+            TRANSFER_NAMESPACE,
+            f"event|{batch.context.platform.value}|{batch.account.id}|{semantic_hash}",
+        )
+        batches.append(batch)
+        event_ids.append(expected_id)
+    return tuple(batches), tuple(event_ids)
+
+
+def decode_events(envelope: TransferEnvelope) -> tuple[CanonicalAccountBatch, ...]:
+    batches, _event_ids = decode_events_with_ids(envelope)
+    return batches
 
 
 def _decode_batch(value: Mapping[str, Any]) -> CanonicalAccountBatch:
@@ -535,6 +550,19 @@ class HttpsMtlsTransport:
                 "x-mranked-payload-sha256": envelope.payload_sha256,
             },
         )
+        if 400 <= response.status_code < 500:
+            code = f"http_{response.status_code}"
+            try:
+                error_body = response.json()
+                if (
+                    isinstance(error_body, Mapping)
+                    and isinstance(error_body.get("error"), str)
+                    and error_body["error"].strip()
+                ):
+                    code = error_body["error"].strip()
+            except ValueError:
+                pass
+            raise TransferRejected(code)
         response.raise_for_status()
         body = response.json()
         return TransferAck(UUID(body["receiptId"]), envelope.batch_id, body["checksum"])
@@ -613,10 +641,7 @@ class PostgresDataAdapter:
         # decompression allocation.
         validate_envelope(envelope, accept_schema=False)
         incompatible = envelope.schema_version != SCHEMA_VERSION
-        batches = () if incompatible else decode_events(envelope)
-        event_ids = tuple(
-            UUID(canonical_event(batch)["eventId"]) for batch in batches
-        )
+        batches, event_ids = ((), ()) if incompatible else decode_events_with_ids(envelope)
         with self.repository._connection() as connection, connection.transaction():
             row = connection.execute(
                 """INSERT INTO ops_and_admin.transfer_inbox(
@@ -638,6 +663,7 @@ class PostgresDataAdapter:
                     incompatible, incompatible,
                 ),
             ).fetchone()
+            duplicate = row is None
             if row is None:
                 row = connection.execute(
                     """SELECT receipt_id,checksum,state
@@ -649,11 +675,13 @@ class PostgresDataAdapter:
                 raise RuntimeError("transfer inbox receipt was not persisted")
             if str(_row(row, "checksum", 1)) != envelope.payload_sha256:
                 raise TransferRejected("batch_identity_conflict")
+            row_state = str(_row(row, "state", 2))
             ack = TransferAck(
                 UUID(str(_row(row, "receipt_id", 0))), envelope.batch_id,
                 envelope.payload_sha256,
+                duplicate=duplicate,
             )
-            if not incompatible:
+            if not incompatible and not duplicate:
                 for index, event_id in enumerate(event_ids):
                     connection.execute(
                         """INSERT INTO ops_and_admin.transfer_inbox_event(
@@ -662,43 +690,55 @@ class PostgresDataAdapter:
                            ON CONFLICT (event_id) DO NOTHING""",
                         (ack.receipt_id, index, event_id),
                     )
-        if not incompatible:
-            self.apply(ack.receipt_id)
+        if not incompatible and row_state != "applied":
+            self.apply(
+                ack.receipt_id,
+                batches=batches,
+                record_count=envelope.record_count,
+            )
         return ack
 
-    def apply(self, receipt_id: UUID) -> None:
-        # Read the durable bytes, then validate/decode outside the applying
-        # transaction so malformed input cannot hold database locks.
-        with self.repository._connection() as connection:
-            row = connection.execute(
-                """SELECT schema_version,batch_id,producer_id,first_cursor,last_cursor,
-                          received_at,record_count,uncompressed_bytes,checksum,payload,state
-                     FROM ops_and_admin.transfer_inbox WHERE receipt_id=%s""",
-                (receipt_id,),
-            ).fetchone()
-        if row is None:
-            raise KeyError("unknown transfer receipt")
-        if str(_row(row, "state", 10)) == "applied":
-            return
-        envelope = TransferEnvelope(
-            int(_row(row, "schema_version", 0)), UUID(str(_row(row, "batch_id", 1))),
-            str(_row(row, "producer_id", 2)), int(_row(row, "first_cursor", 3)),
-            int(_row(row, "last_cursor", 4)),
-            utc(_row(row, "received_at", 5), "inbox.received_at"),
-            int(_row(row, "record_count", 6)), int(_row(row, "uncompressed_bytes", 7)),
-            "zstd", str(_row(row, "checksum", 8)), bytes(_row(row, "payload", 9)),
-        )
-        try:
-            batches = decode_events(envelope)
-        except TransferRejected as error:
-            with self.repository._connection() as connection, connection.transaction():
-                connection.execute(
-                    """UPDATE ops_and_admin.transfer_inbox
-                          SET state='quarantined',reason_code=%s,applied_cursor=NULL
-                        WHERE receipt_id=%s AND state<>'applied'""",
-                    (error.code, receipt_id),
-                )
-            return
+    def apply(
+        self,
+        receipt_id: UUID,
+        *,
+        batches: tuple[CanonicalAccountBatch, ...] | None = None,
+        record_count: int | None = None,
+    ) -> None:
+        if batches is None or record_count is None:
+            # Read the durable bytes, then validate/decode outside the applying
+            # transaction so malformed input cannot hold database locks.
+            with self.repository._connection() as connection:
+                row = connection.execute(
+                    """SELECT schema_version,batch_id,producer_id,first_cursor,last_cursor,
+                              received_at,record_count,uncompressed_bytes,checksum,payload,state
+                         FROM ops_and_admin.transfer_inbox WHERE receipt_id=%s""",
+                    (receipt_id,),
+                ).fetchone()
+            if row is None:
+                raise KeyError("unknown transfer receipt")
+            if str(_row(row, "state", 10)) == "applied":
+                return
+            envelope = TransferEnvelope(
+                int(_row(row, "schema_version", 0)), UUID(str(_row(row, "batch_id", 1))),
+                str(_row(row, "producer_id", 2)), int(_row(row, "first_cursor", 3)),
+                int(_row(row, "last_cursor", 4)),
+                utc(_row(row, "received_at", 5), "inbox.received_at"),
+                int(_row(row, "record_count", 6)), int(_row(row, "uncompressed_bytes", 7)),
+                "zstd", str(_row(row, "checksum", 8)), bytes(_row(row, "payload", 9)),
+            )
+            try:
+                batches = decode_events(envelope)
+            except TransferRejected as error:
+                with self.repository._connection() as connection, connection.transaction():
+                    connection.execute(
+                        """UPDATE ops_and_admin.transfer_inbox
+                              SET state='quarantined',reason_code=%s,applied_cursor=NULL
+                            WHERE receipt_id=%s AND state<>'applied'""",
+                        (error.code, receipt_id),
+                    )
+                return
+            record_count = envelope.record_count
         evidence_ids = [tuple(
             self.repository._metric_evidence_id(
                 self.repository._metric_evidence(item.snapshot)
@@ -736,7 +776,7 @@ class PostgresDataAdapter:
                     "accepted" if result.revision_id is not None else "duplicate"
                 )
             accounted = accepted + duplicate
-            if accounted != envelope.record_count:
+            if accounted != record_count:
                 raise RuntimeError("transfer record accounting mismatch")
             connection.execute(
                 """UPDATE ops_and_admin.transfer_inbox
@@ -819,22 +859,60 @@ class PostgresTransferProducer:
 
     def deliver_pending(self, *, limit: int = 100) -> int:
         delivered = 0
-        with self.repository._connection() as connection:
+        # Атомарный захват через FOR UPDATE SKIP LOCKED с временным окном
+        # доступности (60 с): параллельные воркеры (например, в Профиле A)
+        # не забирают один и тот же конверт одновременно, а транзакция БД
+        # закрывается до сетевой отправки.
+        with self.repository._connection() as connection, connection.transaction():
             rows = connection.execute(
-                """SELECT cursor,batch_id,producer_id,schema_version,created_at,
-                          record_count,uncompressed_bytes,payload_sha256,payload
-                     FROM ops_and_admin.transfer_outbox
-                    WHERE state IN ('sealed','sent')
-                      AND available_at<=transaction_timestamp()
-                      AND (
-                        attempt_window_started_at IS NULL
-                        OR attempt_window_started_at
-                             <= transaction_timestamp()-%s*interval '1 second'
-                        OR attempt_window_count < %s
-                      )
-                    ORDER BY cursor LIMIT %s""",
-                (RETRY_WINDOW_SECONDS, RETRY_MAX_ATTEMPTS_PER_WINDOW, limit),
+                """WITH claimed AS (
+                       SELECT cursor
+                         FROM ops_and_admin.transfer_outbox
+                        WHERE state IN ('sealed','sent')
+                          AND available_at<=transaction_timestamp()
+                          AND (
+                            attempt_window_started_at IS NULL
+                            OR attempt_window_started_at
+                                 <= transaction_timestamp()-%s*interval '1 second'
+                            OR attempt_window_count < %s
+                          )
+                        ORDER BY cursor
+                        LIMIT %s
+                        FOR UPDATE SKIP LOCKED
+                   )
+                   UPDATE ops_and_admin.transfer_outbox AS outbox
+                      SET state='sent',
+                          sent_at=transaction_timestamp(),
+                          available_at=transaction_timestamp()+interval '60 seconds',
+                          publish_attempts=publish_attempts+1,
+                          last_error_code=NULL,
+                          attempt_window_started_at=CASE
+                              WHEN attempt_window_started_at IS NULL
+                                OR attempt_window_started_at
+                                     <= transaction_timestamp()-%s*interval '1 second'
+                              THEN transaction_timestamp()
+                              ELSE attempt_window_started_at END,
+                          attempt_window_count=CASE
+                              WHEN attempt_window_started_at IS NULL
+                                OR attempt_window_started_at
+                                     <= transaction_timestamp()-%s*interval '1 second'
+                              THEN 1
+                              ELSE attempt_window_count+1 END
+                     FROM claimed
+                    WHERE outbox.cursor=claimed.cursor
+                   RETURNING outbox.cursor,outbox.batch_id,outbox.producer_id,
+                             outbox.schema_version,outbox.created_at,outbox.record_count,
+                             outbox.uncompressed_bytes,outbox.payload_sha256,
+                             outbox.payload,outbox.attempt_window_count""",
+                (
+                    RETRY_WINDOW_SECONDS,
+                    RETRY_MAX_ATTEMPTS_PER_WINDOW,
+                    limit,
+                    RETRY_WINDOW_SECONDS,
+                    RETRY_WINDOW_SECONDS,
+                ),
             ).fetchall()
+        rows = sorted(rows, key=lambda item: int(_row(item, "cursor", 0)))
         for row in rows:
             envelope = TransferEnvelope(
                 int(_row(row, "schema_version", 3)), UUID(str(_row(row, "batch_id", 1))),
@@ -843,33 +921,7 @@ class PostgresTransferProducer:
                 int(_row(row, "record_count", 5)), int(_row(row, "uncompressed_bytes", 6)),
                 "zstd", str(_row(row, "payload_sha256", 7)), bytes(_row(row, "payload", 8)),
             )
-            with self.repository._connection() as connection, connection.transaction():
-                # Окно скользящее, поэтому счётчик сбрасывается той же записью,
-                # что и увеличивается: отдельный проход оставил бы дыру между
-                # проверкой и попыткой.
-                attempted = connection.execute(
-                    """UPDATE ops_and_admin.transfer_outbox
-                          SET state='sent',sent_at=transaction_timestamp(),
-                              publish_attempts=publish_attempts+1,last_error_code=NULL,
-                              attempt_window_started_at=CASE
-                                  WHEN attempt_window_started_at IS NULL
-                                    OR attempt_window_started_at
-                                         <= transaction_timestamp()-%s*interval '1 second'
-                                  THEN transaction_timestamp()
-                                  ELSE attempt_window_started_at END,
-                              attempt_window_count=CASE
-                                  WHEN attempt_window_started_at IS NULL
-                                    OR attempt_window_started_at
-                                         <= transaction_timestamp()-%s*interval '1 second'
-                                  THEN 1
-                                  ELSE attempt_window_count+1 END
-                        WHERE cursor=%s AND state IN ('sealed','sent')
-                        RETURNING attempt_window_count""",
-                    (RETRY_WINDOW_SECONDS, RETRY_WINDOW_SECONDS, envelope.first_cursor),
-                ).fetchone()
-            if attempted is None:
-                continue
-            window_attempt = int(_row(attempted, "attempt_window_count", 0))
+            window_attempt = int(_row(row, "attempt_window_count", 9))
             try:
                 ack = self.transport.send(envelope)
                 if ack.batch_id != envelope.batch_id or ack.checksum != envelope.payload_sha256:

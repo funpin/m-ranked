@@ -6,6 +6,7 @@ import { Icon, type IconName } from "@/components/icon-sprite";
 import { DeltaBadge } from "@/components/delta-badge";
 import { formatMetric, formatStat, legacyDate, legacyNumber, PERIOD_SHORT, PLATFORM_LABELS, PLATFORM_LONG_LABELS, plural } from "@/lib/format";
 import { metricNumber, queryHref } from "@/lib/params";
+import { safeExternalUrl } from "@/lib/safe-url";
 import type { OverviewItem, OverviewMetric, OverviewPage } from "@/lib/types";
 import { overviewStatus } from "@/lib/overview-status";
 import { metricEvidence, type AggregateMetric } from "@/lib/metric-evidence";
@@ -15,8 +16,8 @@ import { cn } from "@/lib/utils";
 import { LevelIcon } from "@/components/anomaly-icons";
 import { UsersRound } from "lucide-react";
 
-function CardBadges({ item }: { item: OverviewItem }) {
-  const counts = item.anomalyCounts;
+function CardBadges({ item, anomaliesVisible = true }: { item: OverviewItem; anomaliesVisible?: boolean }) {
+  const counts = anomaliesVisible ? item.anomalyCounts : undefined;
   const platform = item.platform === "all" ? "Все площадки" : PLATFORM_LABELS[item.platform];
   const findings = counts?.accountFindings;
   if (!item.ratingRank && !counts?.level2 && !counts?.level3 && !findings) return null;
@@ -167,12 +168,14 @@ function PublicationActivity({ item }: { item: OverviewItem }) {
   </div>;
 }
 
-function ActivityBody({ item, integrationWarning, href }: { item: OverviewItem; integrationWarning: OverviewPage["integrationWarning"]; href: string }) {
+function ActivityBody({ item, integrationWarning, href, anomaliesVisible }: {
+  item: OverviewItem; integrationWarning: OverviewPage["integrationWarning"]; href: string; anomaliesVisible: boolean;
+}) {
   const short = PERIOD_SHORT[item.period];
   const primary = item.platform === "vk" || item.platform === "rutube" ? "лайков" : "реакций";
   const primaryLabel = item.platform === "vk" || item.platform === "rutube" ? "Лайки" : "Реакции";
   return <>
-    <CardBadges item={item} />
+    <CardBadges item={item} anomaliesVisible={anomaliesVisible} />
     <div>
       <h3 className="font-heading flex items-start gap-1 text-base leading-snug font-bold">
         <Link className="line-clamp-2 no-underline outline-none after:absolute after:inset-0 hover:underline focus-visible:underline" href={href} prefetch={false}>
@@ -201,14 +204,14 @@ function ActivityBody({ item, integrationWarning, href }: { item: OverviewItem; 
   </>;
 }
 
-function AllPlatformsBody({ item }: { item: OverviewItem }) {
+function AllPlatformsBody({ item, anomaliesVisible }: { item: OverviewItem; anomaliesVisible: boolean }) {
   const short = PERIOD_SHORT[item.period];
   const platformOrder = {telegram:0, vk:1, max:2, rutube:3};
   const note = "Суммарный прирост по всем официальным аккаунтам вуза за выбранный период. Учитываются доступные замеры; недоступные метрики не заменяются нулями. Реакции включают лайки в соцсетях, где используется этот показатель.";
   const followers = metricNumber(item.subscriberCount);
   return (
     <>
-      <CardBadges item={item} />
+      <CardBadges item={item} anomaliesVisible={anomaliesVisible} />
       <div>
         <h3 className="font-heading flex items-start gap-1 text-base leading-snug font-bold">
           <span className="line-clamp-2">{item.shortName || item.canonicalName}</span>
@@ -227,9 +230,10 @@ function AllPlatformsBody({ item }: { item: OverviewItem }) {
             const className = cn("inline-flex min-h-7 items-center gap-1 rounded-md border px-2 text-[10px] font-bold",
               account.enabled ? PLATFORM_CHIP[account.platform] : "border-border border-dashed text-muted-foreground");
             const label = account.platform === "rutube" ? "RT" : PLATFORM_LABELS[account.platform];
-            return account.url
+            const safeUrl = safeExternalUrl(account.url);
+            return safeUrl
               ? <a key={account.accountId} className={cn(className,"transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none")}
-                  href={account.url} target="_blank" rel="noopener noreferrer" title={title} aria-label={`${title}. Открыть официальное сообщество`}>
+                  href={safeUrl} target="_blank" rel="noopener noreferrer" title={title} aria-label={`${title}. Открыть официальное сообщество`}>
                   {label}<ExternalLink className="size-3 shrink-0" aria-hidden="true" />
                 </a>
               : <span key={account.accountId} className={className} title={`${title} · ссылка не указана`}>{label}</span>;
@@ -266,9 +270,11 @@ function activityHref(item: OverviewItem): string {
 
 const CARD = "bg-card text-card-foreground relative z-[1] flex min-w-0 flex-col rounded-xl border p-5 pt-6 shadow-sm transition-[transform,box-shadow] duration-200";
 
-export function OverviewCard({ item, integrationWarning }: { item: OverviewItem; integrationWarning: OverviewPage["integrationWarning"] }) {
+export function OverviewCard({ item, integrationWarning, anomaliesVisible = true }: {
+  item: OverviewItem; integrationWarning: OverviewPage["integrationWarning"]; anomaliesVisible?: boolean;
+}) {
   if (item.platform === "all") {
-    return <article data-testid="platform-overview-card" className={cn(CARD, "min-h-[310px]")}><AllPlatformsBody item={item} /></article>;
+    return <article data-testid="platform-overview-card" className={cn(CARD, "min-h-[310px]")}><AllPlatformsBody item={item} anomaliesVisible={anomaliesVisible} /></article>;
   }
   // Карточка перестала быть одной большой ссылкой: ссылка — название, а она
   // растянута на всю карточку. Так внутри помещаются настоящие кнопки с
@@ -279,7 +285,7 @@ export function OverviewCard({ item, integrationWarning }: { item: OverviewItem;
       data-testid="platform-overview-card"
       className={cn(CARD, "hover:border-ring/40 focus-within:border-ring/40 hover:z-30 hover:-translate-y-0.5 hover:shadow-lg")}
     >
-      <ActivityBody item={item} integrationWarning={integrationWarning} href={activityHref(item)} />
+      <ActivityBody item={item} integrationWarning={integrationWarning} href={activityHref(item)} anomaliesVisible={anomaliesVisible} />
     </article>
   );
 }

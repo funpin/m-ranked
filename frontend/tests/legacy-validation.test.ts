@@ -15,6 +15,7 @@ test("oversized q validates before trim and uses unicode codepoint length", () =
   assert.equal(legacyQueryErrors(new URL(`https://test/?q=${"a".repeat(201)}`)).length, 1);
   assert.equal(legacyQueryErrors(new URL(`https://test/?q=${"😀".repeat(200)}`)).length, 0);
   assert.equal(legacyQueryErrors(new URL(`https://test/findings?q=${"a".repeat(201)}`)).length, 1);
+  assert.equal(legacyQueryErrors(new URL(`https://test/findings/anomalous?q=${"a".repeat(201)}`)).length, 1);
   assert.equal(legacyQueryErrors(new URL(`https://test/?q=${"%20".repeat(201)}`)).length, 1);
 });
 

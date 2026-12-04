@@ -18,7 +18,8 @@ from .detectors import SiblingActivity
 from .domain import Metric, PostSeries, PostVerdict
 from .levels import quality_payload, sign_payload
 from .norms import NORM_MODEL_VERSION, Norm, NormSet, NormStatus, norm_from_payload, norm_to_payload
-from .tail_ledger import READABLE_VERSIONS as TAIL_LEDGER_READABLE, VERSION as TAIL_LEDGER_VERSION
+from .series import CYCLES_CONFIRM_READS
+from .tail_ledger import MOSCOW, READABLE_VERSIONS as TAIL_LEDGER_READABLE, VERSION as TAIL_LEDGER_VERSION
 
 # Серия читается пачкой: 50 постов одним запросом (план, раздел 11).
 SERIES_BATCH = 50
@@ -373,10 +374,11 @@ SELECT primary_account_id, publication_id, published_at, hour,
 # индексу (аккаунт, начало цикла).
 COLLECTED = """
 SELECT result.platform_account_id, result.started_at
-  FROM ingest.collection_account_result result
- WHERE result.platform_account_id = ANY(%(accounts)s::uuid[])
-   AND result.status = 'succeeded'
-   AND result.started_at > %(since)s AND result.started_at <= %(until)s
+  FROM unnest(%(accounts)s::uuid[], %(sinces)s::timestamptz[]) AS wanted(platform_account_id, since)
+  JOIN ingest.collection_account_result result
+    ON result.platform_account_id = wanted.platform_account_id
+ WHERE result.status = 'succeeded'
+   AND result.started_at > wanted.since AND result.started_at <= %(until)s
  ORDER BY result.platform_account_id, result.started_at
 """
 # Журнал сбора держится в памяти процесса на столько назад: окно отслеживания
@@ -534,8 +536,12 @@ class PostgresAnomalyStore:
                 grouped: dict[UUID, list[Mapping[str, Any]]] = {}
                 for row in rows:
                     grouped.setdefault(row["id"], []).append(row)
-                collected = self._read_collected(connection, {items[0]["primary_account_id"]
-                                                              for items in grouped.values()})
+                cycle_accounts = {
+                    items[0]["primary_account_id"]
+                    for items in grouped.values()
+                    if items[0]["platform"] in CYCLES_CONFIRM_READS
+                }
+                collected = self._read_collected(connection, cycle_accounts) if cycle_accounts else {}
                 kinds = self._read_kinds(connection, [
                     items for key, items in grouped.items()
                     if (kinds_for is None or key in kinds_for) and needs_reaction_kinds(items)])
@@ -587,25 +593,20 @@ class PostgresAnomalyStore:
             return self._read_collected(connection, set(accounts))
 
     def _read_collected(self, connection: Any, accounts: set[UUID]) -> dict[UUID, Sequence[datetime]]:
-        """Начала успешных циклов сбора аккаунтов за горизонт, с дочитыванием хвоста."""
+        """Начала успешных циклов сбора аккаунтов за горизонт, с дочитыванием хвоста одним запросом."""
         if not accounts:
             return {}
         now = datetime.now(timezone.utc)
         horizon = now - COLLECTED_HORIZON
-        # Аккаунты группируются по моменту, с которого дочитывать: новые — с
-        # горизонта, известные — с последнего прочитанного.
-        groups: dict[datetime, list[UUID]] = {}
-        for account in accounts:
-            known = self._collected.get(account)
-            groups.setdefault(known[1] if known else horizon, []).append(account)
-        for since, members in groups.items():
-            fresh: dict[UUID, list[datetime]] = {account: [] for account in members}
-            for row in connection.execute(COLLECTED, {"accounts": members, "since": since, "until": now}):
-                fresh[row["platform_account_id"]].append(row["started_at"])
-            for account, items in fresh.items():
-                previous = self._collected.get(account, ([], horizon))[0]
-                merged = [item for item in previous if item > horizon] + items
-                self._collected[account] = (merged, now)
+        ordered = sorted(accounts, key=str)
+        sinces = [self._collected[account][1] if account in self._collected else horizon for account in ordered]
+        fresh: dict[UUID, list[datetime]] = {account: [] for account in ordered}
+        for row in connection.execute(COLLECTED, {"accounts": ordered, "sinces": sinces, "until": now}):
+            fresh[row["platform_account_id"]].append(row["started_at"])
+        for account, items in fresh.items():
+            previous = self._collected.get(account, ([], horizon))[0]
+            merged = [item for item in previous if item > horizon] + items
+            self._collected[account] = (merged, now)
         return {account: self._collected[account][0] for account in accounts}
 
     def write_states(self, writes: Sequence[StateWrite]) -> int:
@@ -789,15 +790,17 @@ class PostgresAnomalyStore:
         return {row["id"]: row["platform"] for row in rows}
 
     def read_tail_ledgers(self, published_after: datetime, published_until: datetime) -> list[dict[str, Any]]:
-        """Сводки позднего отклика постов окна — без чтения замеров."""
+        """Сводки позднего отклика постов окна — без чтения замеров и без видео ВК."""
         with self._factory() as connection:
             return connection.execute(
                 """SELECT state.publication_id, publication.primary_account_id AS account_id,
                           state.published_at, state.tail_ledger
                      FROM analytics.post_anomaly_state state
                      JOIN ingest.visible_publication publication ON publication.id = state.publication_id
+                     JOIN catalog.visible_platform_account account ON account.id = publication.primary_account_id
                     WHERE state.published_at > %s AND state.published_at <= %s
                       AND state.tail_ledger_version = ANY(%s) AND NOT publication.is_repost
+                      AND NOT (account.platform::text = 'vk' AND coalesce(publication.publication_type, '') = 'video')
                       AND publication.deleted_at IS NULL""",
                 (published_after, published_until, list(TAIL_LEDGER_READABLE))).fetchall()
 
@@ -934,14 +937,12 @@ class PostgresAnomalyStore:
                 # Час до окна нужен, чтобы посчитать прирост первого часа.
                 "since": datetime.fromtimestamp((first - 1) * 3600, tz=timezone.utc), "until": until,
             }).fetchall()
-            collected = self._read_collected(connection, set(accounts))
         grouped: dict[UUID, list[Mapping[str, Any]]] = {}
         for row in rows:
             grouped.setdefault(row["primary_account_id"], []).append(row)
         result = {}
         for account, items in grouped.items():
-            hours = {int(item.timestamp() // 3600) for item in collected.get(account, ())}
-            activity = SiblingActivity.from_hourly(items, first, last, hours)
+            activity = SiblingActivity.from_hourly(items, first, last)
             if activity is not None:
                 result[account] = activity
         return result
@@ -975,7 +976,8 @@ class PostgresAnomalyStore:
                     ORDER BY platform_account_id, observed_at DESC""", (list(accounts), since)).fetchall()
         return {row["platform_account_id"]: int(row["subscriber_count"]) for row in rows}
 
-    def read_audience_offsets(self, accounts: Sequence[UUID]) -> dict[UUID, int | None]:
+    def read_audience_offsets(self, accounts: Sequence[UUID], *,
+                              as_of: datetime | None = None) -> dict[UUID, int | None]:
         """Сдвиг времени аудитории от МСК из последнего профиля; None — пояс неизвестен.
 
         Аккаунта нет в ответе, пока его профиль не посчитан с ритмом: тогда
@@ -984,12 +986,23 @@ class PostgresAnomalyStore:
         if not accounts:
             return {}
         with self._factory() as connection:
-            rows = connection.execute(
-                """SELECT DISTINCT ON (account_id) account_id, metrics -> 'rhythm' AS rhythm
-                     FROM analytics.account_tail_profile
-                    WHERE account_id = ANY(%s::uuid[]) AND computed_for >= current_date - 3
-                      AND metrics ? 'rhythm'
-                    ORDER BY account_id, computed_for DESC""", (list(accounts),)).fetchall()
+            if as_of is None:
+                rows = connection.execute(
+                    """SELECT DISTINCT ON (account_id) account_id, metrics -> 'rhythm' AS rhythm
+                         FROM analytics.account_tail_profile
+                        WHERE account_id = ANY(%s::uuid[]) AND computed_for >= current_date - 3
+                          AND metrics ? 'rhythm'
+                        ORDER BY account_id, computed_for DESC""", (list(accounts),)).fetchall()
+            else:
+                as_of_date = as_of.astimezone(MOSCOW).date()
+                rows = connection.execute(
+                    """SELECT DISTINCT ON (account_id) account_id, metrics -> 'rhythm' AS rhythm
+                         FROM analytics.account_tail_profile
+                        WHERE account_id = ANY(%s::uuid[])
+                          AND computed_for BETWEEN %s AND %s
+                          AND metrics ? 'rhythm'
+                        ORDER BY account_id, computed_for DESC""",
+                    (list(accounts), as_of_date - timedelta(days=3), as_of_date)).fetchall()
         return {row["account_id"]: row["rhythm"]["offsetHours"] if row["rhythm"] and row["rhythm"]["clockKnown"] else None
                 for row in rows}
 

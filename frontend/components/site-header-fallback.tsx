@@ -40,7 +40,7 @@ export function SiteHeaderFallback({ platform, contributors }: { platform: Platf
             </Link>
           ))}
         </div>
-        <HeaderUtilityActions manageHref={queryHref(MANAGE_LINK.href, { platform })} contributors={contributors} />
+        <HeaderUtilityActions manageHref={MANAGE_LINK.href} contributors={contributors} />
       </div>
     </nav>
   );

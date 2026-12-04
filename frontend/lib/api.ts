@@ -7,7 +7,16 @@ import { revisionCachedResponse, type PublicResponseCache } from "./revision-cac
 import { publicResponseCacheFromEnv } from "./bounded-response-cache";
 
 type Fetcher = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
-interface CacheEntry { etag: string; body: string; headers: [string, string][] }
+interface CacheEntry { etag: string; body: string; headers: [string, string][]; bytes: number }
+
+const DEFAULT_ETAG_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_SINGLE_ETAG_ENTRY_BYTES = 1024 * 1024;
+
+function entryBytes(etag: string, body: string, headers: [string, string][]): number {
+  let bytes = Buffer.byteLength(etag, "utf8") + Buffer.byteLength(body, "utf8");
+  for (const [name, value] of headers) bytes += Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8") + 16;
+  return bytes;
+}
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly problem: ApiProblem | null = null) {
@@ -20,6 +29,7 @@ export interface ApiClientOptions {
   fetcher?: Fetcher;
   timeoutMs?: number;
   cacheEntries?: number;
+  cacheMaxBytes?: number;
   publicCache?: PublicResponseCache;
 }
 
@@ -31,11 +41,43 @@ export function createApiClient(options: ApiClientOptions = {}) {
   const fetcher: Fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
   const timeoutMs = options.timeoutMs ?? 15_000;
   const limit = Math.max(0, options.cacheEntries ?? 128);
+  const maxBytes = Math.max(0, options.cacheMaxBytes ?? DEFAULT_ETAG_CACHE_MAX_BYTES);
+  const maxEntryBytes = Math.min(maxBytes, MAX_SINGLE_ETAG_ENTRY_BYTES);
   const cache = new Map<string, CacheEntry>();
+  let totalBytes = 0;
+
+  function touch(key: string): CacheEntry | undefined {
+    const entry = cache.get(key);
+    if (!entry) return undefined;
+    cache.delete(key);
+    cache.set(key, entry);
+    return entry;
+  }
+
+  function remove(key: string): void {
+    const existing = cache.get(key);
+    if (!existing) return;
+    cache.delete(key);
+    totalBytes = Math.max(0, totalBytes - existing.bytes);
+  }
+
+  function store(key: string, etag: string, body: string, headers: [string, string][]): void {
+    if (limit <= 0 || maxBytes <= 0) return;
+    const bytes = entryBytes(etag, body, headers);
+    remove(key);
+    if (bytes > maxEntryBytes) return;
+    while (cache.size >= limit || (cache.size > 0 && totalBytes + bytes > maxBytes)) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      remove(oldest);
+    }
+    cache.set(key, { etag, body, headers, bytes });
+    totalBytes += bytes;
+  }
 
   async function revalidate(url: URL): Promise<Response> {
     const key = url.toString();
-    const cached = cache.get(key);
+    const cached = touch(key);
     const headers = new Headers({ Accept: "application/json" });
     if (cached) headers.set("If-None-Match", cached.etag);
     let response: Response;
@@ -47,9 +89,8 @@ export function createApiClient(options: ApiClientOptions = {}) {
       return new Response(cached.body, { headers: cached.headers });
     }
     const etag = response.headers.get("etag");
-    if (response.ok && etag && limit > 0) {
-      if (!cache.has(key) && cache.size >= limit) cache.delete(cache.keys().next().value!);
-      cache.set(key, { etag, body: await response.clone().text(), headers: [...response.headers] });
+    if (response.ok && etag && limit > 0 && maxBytes > 0) {
+      store(key, etag, await response.clone().text(), [...response.headers]);
     }
     return response;
   }

@@ -100,7 +100,6 @@ async def overview(
     direction: str | None = Query(None),
     limit: int = Query(50),
     cursor: str | None = Query(None),
-    if_none_match: str | None = Header(None, alias="If-None-Match"),
 ) -> Response:
     query = normalize.overview_query(platform, period, q, sort, direction)
     page_size = normalize.limit(limit)
@@ -473,5 +472,5 @@ async def publication_history(
 
     return await serve(request, "publication-history", {
         "id": legacyId.lower(), "legacyType": resolved_type,
-        "limit": requested_size, "cursor": cursor or "",
+        "limit": page_size, "cursor": cursor or "",
     }, DETAIL_TAGS, build, _pinned_revision(None, cursor))

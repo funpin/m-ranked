@@ -229,6 +229,8 @@ UNITS_ANOMALY = [
     "m-ranked-target-anomaly-norms.timer",
     "m-ranked-target-anomaly-tail.service",
     "m-ranked-target-anomaly-tail.timer",
+    "m-ranked-target-anomaly-context-recheck.service",
+    "m-ranked-target-anomaly-context-recheck.timer",
 ]
 
 UNITS_COLLECTORS = [
