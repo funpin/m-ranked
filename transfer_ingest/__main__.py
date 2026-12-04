@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from collector_target.normalize import sanitize_error_code
 from collector_target.evidence import ImmutableEvidenceStore
 from collector_target.repository import PostgresCollectorRepository
 from collector_target.poll_receipts import PollReceiptPolicy
+from collector_target.runtime_policy import validate_collection_policy
 from collector_target.transfer import PostgresDataAdapter
 from operations.storage.hub import hub_from_environment
 
@@ -42,22 +44,104 @@ def _purge_evidence(repository: Any, settings: IngestSettings) -> int:
         )
 
 
+def _sync_runtime_policy(
+    repository: Any,
+    *,
+    base_track_window: timedelta | None,
+    base_snapshot_heartbeat: timedelta,
+    last_version: int | None = None,
+) -> int | None:
+    """Прочитать политику сбора из ops_and_admin.runtime_policy и применить к репозиторию.
+
+    Настройки из панели /manage (trackPostDays, snapshotHeartbeatHours,
+    heartbeatMaxAgeDays) должны действовать одинаково и на сборщиках Сервера 1,
+    и при применении пачек на Сервере 2; иначе снимки старше базового окна
+    молча отбрасываются приёмником.
+    """
+    with repository._connection() as connection:
+        row = connection.execute(
+            "SELECT value, version FROM ops_and_admin.runtime_policy WHERE name = 'collection'"
+        ).fetchone()
+    if row is None:
+        repository.track_window = base_track_window
+        repository.snapshot_heartbeat = base_snapshot_heartbeat
+        repository.heartbeat_max_age = None
+        return None
+    raw_value = row["value"] if isinstance(row, dict) else row[0]
+    version = row["version"] if isinstance(row, dict) else row[1]
+    if version is not None and version == last_version:
+        return int(version)
+    if isinstance(raw_value, str):
+        raw_value = json.loads(raw_value)
+    policy = validate_collection_policy(raw_value or {})
+    track_days = policy.get("trackPostDays")
+    heartbeat_hours = policy.get("snapshotHeartbeatHours")
+    max_age_days = policy.get("heartbeatMaxAgeDays")
+    repository.track_window = (
+        timedelta(days=track_days) if track_days is not None else base_track_window
+    )
+    repository.snapshot_heartbeat = (
+        timedelta(hours=heartbeat_hours) if heartbeat_hours is not None else base_snapshot_heartbeat
+    )
+    repository.heartbeat_max_age = (
+        timedelta(days=max_age_days) if max_age_days is not None else None
+    )
+    logger.info(
+        "transfer ingest runtime policy applied version=%s track_days=%s heartbeat_hours=%s heartbeat_max_age_days=%s",
+        version,
+        track_days if track_days is not None else "-",
+        heartbeat_hours if heartbeat_hours is not None else "-",
+        max_age_days if max_age_days is not None else "-",
+    )
+    return int(version) if version is not None else None
+
+
+async def _refresh_runtime_policy(
+    repository: Any,
+    settings: IngestSettings,
+    stop: asyncio.Event,
+    *,
+    base_track_window: timedelta | None,
+    base_snapshot_heartbeat: timedelta,
+    initial_version: int | None = None,
+) -> None:
+    version = initial_version
+    while not stop.is_set():
+        try:
+            await asyncio.sleep(settings.policy_refresh_seconds)
+        except asyncio.CancelledError:
+            return
+        if stop.is_set():
+            return
+        try:
+            version = await asyncio.to_thread(
+                _sync_runtime_policy,
+                repository,
+                base_track_window=base_track_window,
+                base_snapshot_heartbeat=base_snapshot_heartbeat,
+                last_version=version,
+            )
+        except Exception as error:  # noqa: BLE001 — сбой чтения политики не роняет приём
+            logger.warning("runtime policy refresh failed class=%s", type(error).__name__)
+
+
 async def _release_payloads(
     adapter: PostgresDataAdapter, settings: IngestSettings, stop: asyncio.Event,
 ) -> None:
-    """Периодически освобождать тела применённых конвертов.
+    """Периодически освобождать тела применённых конвертов, квитанции и склад доказательств.
 
-    Приёмник хранил их бессрочно, и таблица росла со скоростью поступления
+    Приёмник хранил тела бессрочно, и таблица росла со скоростью поступления
     данных. Строка остаётся — по ней узнаётся повторная доставка, — уходит
-    только полезная нагрузка, которая после применения уже не нужна.
+    только полезная нагрузка, которая после применения уже не нужна. Ноль в
+    ``payload_retention_hours`` отключает только освобождение тел, но не
+    останавливает свёртку старых квитанций и уборку файлового склада.
 
     Работа идёт в отдельном потоке: запросы к базе синхронные, и в цикле
     событий они задержали бы приём конвертов.
     """
     if settings.payload_retention_hours <= 0:
         logger.info("inbox payload release disabled")
-        return
-    last_evidence_purge = 0.0
+    last_evidence_purge: float | None = None
     while not stop.is_set():
         try:
             await asyncio.sleep(settings.payload_release_interval_seconds)
@@ -65,21 +149,22 @@ async def _release_payloads(
             return
         if stop.is_set():
             return
-        horizon = datetime.now(timezone.utc) - timedelta(
-            hours=settings.payload_retention_hours,
-        )
-        try:
-            released = await asyncio.to_thread(
-                adapter.release_applied_payloads,
-                before=horizon, limit=settings.payload_release_limit,
+        if settings.payload_retention_hours > 0:
+            horizon = datetime.now(timezone.utc) - timedelta(
+                hours=settings.payload_retention_hours,
             )
-        except Exception as error:  # noqa: BLE001 — уборка не роняет приём
-            logger.warning(
-                "inbox payload release failed class=%s", type(error).__name__,
-            )
-            continue
-        if released:
-            logger.info("inbox payloads released count=%s", released)
+            try:
+                released = await asyncio.to_thread(
+                    adapter.release_applied_payloads,
+                    before=horizon, limit=settings.payload_release_limit,
+                )
+            except Exception as error:  # noqa: BLE001 — уборка не роняет приём
+                logger.warning(
+                    "inbox payload release failed class=%s", type(error).__name__,
+                )
+                released = 0
+            if released:
+                logger.info("inbox payloads released count=%s", released)
 
         # Квитанции старше окна — со свёрткой счётчиков (0060).
         try:
@@ -100,7 +185,10 @@ async def _release_payloads(
         # строки в базе уже нет. Шаг здесь свой и редкий: проход стоит запроса
         # на каждый объект, а удалять обычно нечего.
         now = time.monotonic()
-        if now - last_evidence_purge < settings.evidence_purge_interval_seconds:
+        if (
+            last_evidence_purge is not None
+            and now - last_evidence_purge < settings.evidence_purge_interval_seconds
+        ):
             continue
         last_evidence_purge = now
         try:
@@ -127,6 +215,17 @@ async def _run() -> int:
             ),
         )
         repository.assert_schema_contract()
+        base_track_window = repository.track_window
+        base_snapshot_heartbeat = repository.snapshot_heartbeat
+        initial_policy_version: int | None = None
+        try:
+            initial_policy_version = _sync_runtime_policy(
+                repository,
+                base_track_window=base_track_window,
+                base_snapshot_heartbeat=base_snapshot_heartbeat,
+            )
+        except Exception as error:  # noqa: BLE001 — базовые значения остаются при сбое чтения политики
+            logger.warning("runtime policy startup sync failed class=%s", type(error).__name__)
         adapter = PostgresDataAdapter(repository)
         server = IngestServer(
             IngestHandler(
@@ -166,9 +265,19 @@ async def _run() -> int:
             except (NotImplementedError, RuntimeError):  # pragma: no cover
                 pass
         release = asyncio.create_task(_release_payloads(adapter, settings, stop))
+        policy_sync = asyncio.create_task(_refresh_runtime_policy(
+            repository,
+            settings,
+            stop,
+            base_track_window=base_track_window,
+            base_snapshot_heartbeat=base_snapshot_heartbeat,
+            initial_version=initial_policy_version,
+        ))
         async with listener:
             await stop.wait()
         release.cancel()
+        policy_sync.cancel()
+        await asyncio.gather(release, policy_sync, return_exceptions=True)
         listener.close()
         await listener.wait_closed()
         return 0

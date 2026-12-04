@@ -161,7 +161,7 @@ class IngestHandler:
                 self.metrics.accepted(
                     envelope.producer_id,
                     duration=time.monotonic() - began,
-                    duplicate=False,
+                    duplicate=bool(getattr(ack, "duplicate", False)),
                     created_at=envelope.created_at.timestamp(),
                 )
             except Exception as error:  # noqa: BLE001

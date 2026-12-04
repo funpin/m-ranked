@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from .emoji import icon
 from .render import (
+    SITE_ORIGIN,
     Message,
     engagement_line,
     format_count,
@@ -160,7 +161,7 @@ def _is_spike(item: dict[str, Any]) -> bool:
     return index >= SPIKE_INDEX and age < SPIKE_MAX_AGE_HOURS
 
 
-def spike_message(item: dict[str, Any]) -> Message:
+def spike_message(item: dict[str, Any], *, site_origin: str = SITE_ORIGIN) -> Message:
     """Заголовок; строка поста: площадка нашим значком, ссылка на типе поста, индекс,
     возраст; реакции, комментарии, репосты и просмотры; ссылка на разбор у нас."""
     parts = [post_head(item), format_index(item["interactionIndex"]),
@@ -168,7 +169,7 @@ def spike_message(item: dict[str, Any]) -> Message:
     if item.get("promotion"):
         parts.append(f"{icon('promo')} продвижение")
     lines = [f"{icon('spike')} <b>Наш пост выстрелил</b>", " · ".join(parts),
-             engagement_line(item), site_line(item)]
+             engagement_line(item), site_line(item, site_origin)]
     return Message("\n".join(line for line in lines if line))
 
 
@@ -203,7 +204,10 @@ async def check_spikes(bot: Bot) -> int:
             continue
         if not await store.mark_announced(SPIKE, publication, 1) or seeding:
             continue  # первый прогон только запоминает: старое не объявляем
-        if await _announce(bot, SPIKE, publication, 1, spike_message(item)):
+        if await _announce(
+            bot, SPIKE, publication, 1,
+            spike_message(item, site_origin=bot.config.site_origin),
+        ):
             announced += 1
     await _mark_seeded(bot, SPIKE, our)
     await store.set_job_run("spikes", bot.clock())
@@ -212,12 +216,14 @@ async def check_spikes(bot: Bot) -> int:
 
 # --- «накрутка» ---------------------------------------------------------------
 
-def anomaly_message(item: dict[str, Any], level: int) -> Message:
+def anomaly_message(
+    item: dict[str, Any], level: int, *, site_origin: str = SITE_ORIGIN,
+) -> Message:
     title = "Накрутка на нашем посте" if level >= LEVEL_EXPLICIT else "Вероятно, накрутка на нашем посте"
     parts = [post_head(item)]
     if item.get("views") is not None:
         parts.append(f"{format_count(int(item['views']))} просм.")
-    lines = [f"{icon('anomaly')} <b>{title}</b>", " · ".join(parts), site_line(item)]
+    lines = [f"{icon('anomaly')} <b>{title}</b>", " · ".join(parts), site_line(item, site_origin)]
     return Message("\n".join(line for line in lines if line))
 
 
@@ -242,7 +248,10 @@ async def check_anomalies(bot: Bot) -> int:
         level = min(level, LEVEL_EXPLICIT)
         if not await store.mark_announced(ANOMALY, publication, level) or seeding:
             continue
-        if await _announce(bot, ANOMALY, publication, level, anomaly_message(item, level)):
+        if await _announce(
+            bot, ANOMALY, publication, level,
+            anomaly_message(item, level, site_origin=bot.config.site_origin),
+        ):
             announced += 1
     await _mark_seeded(bot, ANOMALY, our)
     await store.set_job_run("anomalies", bot.clock())
