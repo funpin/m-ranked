@@ -133,7 +133,8 @@ def test_nightly_job_writes_reach_findings_with_the_others():
         read_finding_ledgers=lambda start, end: [], read_late_members=lambda accounts, start, end: {},
         read_latest_subscribers=lambda accounts, since: {}, read_synchrony_events=lambda start, end: [], read_post_levels=lambda start, end: levels,
         write_account_findings=lambda found, version: written.update(found=found, version=version),
-        write_view_discounts=lambda discounts: written.update(discounts=discounts))
+        write_view_discounts=lambda discounts: written.update(discounts=discounts),
+        write_account_reaction_discounts=lambda discounts: written.update(reaction_discounts=discounts))
     run_findings(store, date(2026, 10, 8))
     assert written["version"] == "account-findings-v8"
     (finding,) = [item for item in written["found"] if item.kind == "level3_share"]
@@ -151,7 +152,8 @@ def test_nightly_job_does_not_publish_the_unconfirmed_rhythm_finding(monkeypatch
     store = SimpleNamespace(
         read_finding_ledgers=lambda start, end: [], read_late_members=lambda accounts, start, end: {},
         read_latest_subscribers=lambda accounts, since: {}, read_synchrony_events=lambda start, end: [], read_post_levels=lambda start, end: [],
-        write_account_findings=lambda found, version: None, write_view_discounts=lambda discounts: None)
+        write_account_findings=lambda found, version: None, write_view_discounts=lambda discounts: None,
+        write_account_reaction_discounts=lambda discounts: None)
     account_tail_job.run_findings(store, date(2026, 10, 8))
     assert called == []
 
@@ -198,3 +200,45 @@ def test_far_tail_one_day_spike_is_unusual_not_persistent_and_small_far_cohort_d
     )
     rounded_res = _by_id(profiles(small_far_posts + [rounded_far], small_far_accounts, COMPUTED_FOR))
     assert rounded_res[UUID(int=2)].metrics["roundedPosts"] == 1
+
+
+def test_nightly_job_writes_account_reaction_discounts_for_status2_findings():
+    from datetime import timezone
+    from types import SimpleNamespace
+    from anomaly_analysis.account_tail_job import run_findings
+    from anomaly_analysis.v2.account_tail import AccountTailProfile
+
+    computed_for = date(2026, 10, 8)
+    published_base = datetime(2026, 9, 10, 9, tzinfo=timezone.utc)
+    rows = []
+    for index in range(20):
+        ledger = TailLedger(
+            Point(DAY, 600, 64), None, None,
+            marks={"h2": Point(2 * 3600, 200, 60), "h24": Point(DAY, 600, 64)},
+        )
+        rows.append({
+            "publication_id": UUID(int=1000 + index),
+            "account_id": UUID(int=1),
+            "platform": "max",
+            "institution_id": None,
+            "published_at": published_base + timedelta(days=1, hours=24 * index),
+            "is_repost": False,
+            "publication_type": "post",
+            "tail_ledger": ledger.payload(),
+        })
+    written = {}
+    store = SimpleNamespace(
+        read_finding_ledgers=lambda start, end: rows,
+        read_late_members=lambda accounts, start, end: {},
+        read_latest_subscribers=lambda accounts, since: {},
+        read_synchrony_events=lambda start, end: [],
+        read_post_levels=lambda start, end: [],
+        write_account_findings=lambda found, version: written.update(found=found),
+        write_view_discounts=lambda discounts: written.update(view_discounts=discounts),
+        write_account_reaction_discounts=lambda discounts: written.update(reaction_discounts=discounts),
+    )
+    profiles_list = [AccountTailProfile(UUID(int=1), "max", computed_for, 0, None, {"cohort": {"median": 0.2}})]
+    run_findings(store, computed_for, profiles_list)
+    assert all(val is None for val in written["view_discounts"].values())
+    assert len(written["reaction_discounts"]) == 20
+    assert all(val == 58 for val in written["reaction_discounts"].values())

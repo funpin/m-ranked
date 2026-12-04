@@ -37,6 +37,7 @@ from .detectors.reaction_stream import CONFIRMED_STREAM_MODE
 from .detectors.view_burst_response import burst_response
 from .detectors.view_packet import CONFIRMED_MODE as CONFIRMED_PACKET_MODE
 from .detectors.reactions_exceed_views import TELEGRAM_ORDER_MODE
+from .discount import estimate_post_discounts
 from .norms import LOW_CONFIDENCE, NormSet
 from .mature_reference import MatureReference, ReferenceSet, PATTERNS as REFERENCE_PATTERNS, VERSION as REFERENCE_VERSION
 from .series import (
@@ -335,8 +336,12 @@ def verdict(prepared: PreparedSeries, context: DetectorContext, signs: Sequence[
         quality = replace(quality, codes=(*quality.codes, "telegram_counter_order"))
     if any(sign.render.get("measurementMode") == REPORTED_SHAPE_MODE for sign in ordered):
         quality = replace(quality, codes=(*quality.codes, "reported_reaction_shape"))
-    return PostVerdict(prepared.series.publication_id, level, tuple(ordered) if level else (),
-                       quality, versions, norm_version)
+    episode_reactions, episode_views = estimate_post_discounts(prepared, level, unique)
+    return PostVerdict(
+        prepared.series.publication_id, level, tuple(ordered) if level else (),
+        quality, versions, norm_version,
+        episode_reactions=episode_reactions, episode_views=episode_views,
+    )
 
 
 def _with_episode(prepared: PreparedSeries, sign: Sign) -> Sign:

@@ -414,3 +414,27 @@ def test_fresh_queue_lag_is_published_beside_the_oldest_overdue(tmp_path):
     text = path.read_text()
     assert "mranked_anomaly_queue_lag_seconds 10800" in text
     assert "mranked_anomaly_fresh_queue_lag_seconds 0" in text and "mranked_anomaly_fresh_due_backlog 0" in text
+
+
+def test_worker_attaches_episode_discounts_to_anomalous_verdicts():
+    cases = synthetic_cases()
+    linear = cases["p01_linear_feed_vk"].subject
+    view_burst = cases["p09_burst_plateau_telegram"].subject
+    react_burst = cases["p06_reactions_before_views_telegram"].subject
+    organic = cases["honest_organic_vk"].subject
+    now = max(linear.observed_at[-1], view_burst.observed_at[-1], react_burst.observed_at[-1], organic.observed_at[-1])
+    store = FakeStore(
+        {
+            linear.publication_id: linear,
+            view_burst.publication_id: view_burst,
+            react_burst.publication_id: react_burst,
+            organic.publication_id: organic,
+        },
+        [_row(linear, now), _row(view_burst, now), _row(react_burst, now), _row(organic, now)],
+    )
+    assert _worker(store, now).run_once() == 4
+    by_id = {write.publication_id: write.verdict for write in store.written}
+    assert by_id[linear.publication_id].episode_views is not None and by_id[linear.publication_id].episode_views > 0
+    assert by_id[view_burst.publication_id].episode_views is not None and by_id[view_burst.publication_id].episode_views > 5000
+    assert by_id[react_burst.publication_id].episode_reactions is not None and by_id[react_burst.publication_id].episode_reactions > 0
+    assert by_id[organic.publication_id].episode_reactions is None and by_id[organic.publication_id].episode_views is None
