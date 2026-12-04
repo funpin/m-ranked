@@ -100,7 +100,7 @@ interactions/views одной ERV-eligible когорты.
 
 - `/` — главная: что делает проект, суточная сводка (`/api/v1/site/summary`), устройство сбора и входы для проверки;
 - `/review` — самостоятельный обзор активности вузов за период, по 20 карточек на страницу; старые адреса `/?platform=…` ведут сюда с кодом 308;
-- `/rating` — зарезервирован для будущего собственного рассчитанного рейтинга и сейчас не ведёт на обзор;
+- `/rating` — прогноз М-Рейтинга по соцсетям; `/rating/own` — «Наш рейтинг» (собственная открытая формула по четырём площадкам); `/rating/own/formula` перенаправляет на `/rating/own` с кодом 308;
 - `/methodology` и `/methodology/{статья}` — методология: восемь статей из `frontend/content/methodology`;
 - `/methodology/api` — справочник публичных методов API, собранный из контракта OpenAPI;
 - `/findings` — «Находки»: разделы «Выше нормы» (посты выше нормы своего аккаунта) и `/findings/anomalous` — «Аномальные посты» (рейтинг постов с выраженной аномалией); `clean=1` скрывает аккаунты с устойчивыми находками; старый адрес `/statistics` ведёт сюда с кодом 308 и теми же параметрами;
@@ -136,7 +136,7 @@ API `/api/v1/statistics` принимает `view`, `platform`, `period`, `q`,
 API `/api/v1/findings` принимает `mode` (`all`, `institution`), `institution`
 (legacy id вуза, обязателен при `mode=institution`), `platform`, `period`
 (`1d`, `7d`, `30d`), повторяемый `types` (`text`, `photo`, `album`, `video`,
-`other`), `sort`, `direction`, `group` (`none`, `institution`), `q`,
+`other`), `sort` (`interaction_index`, `view_index`, `comment_index`, `share_index`, `published_at`), `direction`, `group` (`none`, `institution`), `q`,
 `anomalies` (`exclude`, `include`), `limit` и `cursor`. Индекс — значение поста
 на его возрасте h, делённое на норму аккаунта на том же часу. Возраст h — самая
 поздняя непустая точка поста не позже 24-го часа (1, 3, 6, 12 или 24): у поста
