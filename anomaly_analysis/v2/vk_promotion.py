@@ -27,6 +27,8 @@ MSK_OFFSET_HOURS = 3
 
 MIN_DAY_VIEWS = 300
 MIN_PLATFORM_EXCESS = 3.0
+STOPPED_MIN_PLATFORM_EXCESS = 1.5
+STOPPED_PEAK_PLATFORM_EXCESS = 2.0
 MAX_QUIET_OVER_PEAK = 0.25
 QUIET_WINDOW_HOURS = 4
 QUIET_NIGHT_START_RANGE = range(0, 5)
@@ -38,6 +40,8 @@ MIN_TOTAL_LATE_VIEWS = 3_000
 MIN_RUN_REACTIONS_PER_K = 1.5
 MIN_ERV_SHARE = 0.25
 STOP_RATIO = 0.15
+STOP_TRANSITION_RATIO = 0.5
+STOP_EXPECTED_RATIO = 0.6
 
 MIN_DAY_HOURS = 20
 MIN_STOP_HOURS = 18
@@ -160,62 +164,117 @@ def _detect_staircase(
     if v24 is None:
         return None
 
-    eligible: list[_LocalDay] = []
+    strict_runs = _valid_stair_runs(
+        days_by_date, views, reactions, v24, platform_norm, min_excess=MIN_PLATFORM_EXCESS,
+    )
+    soft_runs = _valid_stair_runs(
+        days_by_date, views, reactions, v24, platform_norm, min_excess=STOPPED_MIN_PLATFORM_EXCESS,
+    )
+
+    candidates: list[tuple[list[_LocalDay], bool]] = []
+    for run in strict_runs:
+        days = [day for day, _ in run]
+        stopped = _run_stopped(days, days_by_date, v24, platform_norm, require_below_expected=False)
+        candidates.append((days, stopped))
+    for run in soft_runs:
+        if max(excess for _, excess in run) < STOPPED_PEAK_PLATFORM_EXCESS:
+            continue
+        days = [day for day, _ in run]
+        if _run_stopped(days, days_by_date, v24, platform_norm, require_below_expected=True):
+            candidates.append((days, True))
+
+    if not candidates:
+        return None
+
+    best, stopped = max(
+        candidates,
+        key=lambda item: (len(item[0]), item[1], sum(day.views for day in item[0])),
+    )
+    return _StaircaseResult(
+        days=len(best),
+        late_views=round(sum(item.views for item in best)),
+        stopped=stopped,
+    )
+
+
+def _valid_stair_runs(
+    days_by_date: dict[date, _LocalDay],
+    views: MetricSeries,
+    reactions: MetricSeries,
+    v24: float,
+    platform_norm: Norm | None,
+    *,
+    min_excess: float,
+) -> list[list[tuple[_LocalDay, float]]]:
+    eligible: list[tuple[_LocalDay, float]] = []
     for day in sorted(days_by_date.values(), key=lambda item: item.date):
         if not (1 <= day.day_diff <= MAX_STAIR_DAY_INDEX and day.mid_age >= DAY):
             continue
         if day.valid_hours < MIN_DAY_HOURS or day.views < MIN_DAY_VIEWS:
             continue
         expected = _expected_day_views(v24, platform_norm, max(0.0, day.start_age), day.end_age)
-        if day.views < MIN_PLATFORM_EXCESS * expected:
+        if expected <= 0.0 or day.views < min_excess * expected:
             continue
         if not _has_night_trough(day):
             continue
-        eligible.append(day)
+        eligible.append((day, day.views / expected))
 
     if len(eligible) < MIN_STAIR_DAYS:
-        return None
+        return []
 
-    runs: list[list[_LocalDay]] = []
-    current: list[_LocalDay] = []
-    for day in eligible:
+    runs: list[list[tuple[_LocalDay, float]]] = []
+    current: list[tuple[_LocalDay, float]] = []
+    for day, excess in eligible:
         if (
             current
-            and (day.date - current[-1].date).days == 1
-            and DAY_RATIO_RANGE[0] <= day.views / current[-1].views <= DAY_RATIO_RANGE[1]
+            and (day.date - current[-1][0].date).days == 1
+            and DAY_RATIO_RANGE[0] <= day.views / current[-1][0].views <= DAY_RATIO_RANGE[1]
         ):
-            current.append(day)
+            current.append((day, excess))
         else:
             if len(current) >= MIN_STAIR_DAYS:
                 runs.append(current)
-            current = [day]
+            current = [(day, excess)]
     if len(current) >= MIN_STAIR_DAYS:
         runs.append(current)
 
-    valid_runs = [
+    return [
         run for run in runs
-        if _run_valid(views, reactions, platform_norm, run)
+        if _run_valid(views, reactions, platform_norm, [day for day, _ in run])
     ]
-    if not valid_runs:
-        return None
 
-    best = max(valid_runs, key=lambda run: (len(run), sum(item.views for item in run)))
-    next_date = best[-1].date + timedelta(days=1)
-    next_day = days_by_date.get(next_date)
-    stopped = False
-    if (
-        next_day is not None
-        and next_day.valid_hours >= MIN_STOP_HOURS
-        and sum(next_day.hourly_valid[8:20]) >= MIN_STOP_DAYTIME_HOURS
-        and next_day.views <= STOP_RATIO * best[-1].views
-    ):
-        stopped = True
 
-    return _StaircaseResult(
-        days=len(best),
-        late_views=round(sum(item.views for item in best)),
-        stopped=stopped,
+def _day_stop_covered(day: _LocalDay | None) -> bool:
+    return (
+        day is not None
+        and day.valid_hours >= MIN_STOP_HOURS
+        and sum(day.hourly_valid[8:20]) >= MIN_STOP_DAYTIME_HOURS
     )
+
+
+def _run_stopped(
+    run: list[_LocalDay],
+    days_by_date: dict[date, _LocalDay],
+    v24: float,
+    platform_norm: Norm | None,
+    *,
+    require_below_expected: bool,
+) -> bool:
+    last_day = run[-1]
+    day1 = days_by_date.get(last_day.date + timedelta(days=1))
+    stop_day: _LocalDay | None = None
+    if _day_stop_covered(day1) and day1 is not None and day1.views <= STOP_RATIO * last_day.views:
+        stop_day = day1
+    elif _day_stop_covered(day1) and day1 is not None and day1.views <= STOP_TRANSITION_RATIO * last_day.views:
+        day2 = days_by_date.get(last_day.date + timedelta(days=2))
+        if _day_stop_covered(day2) and day2 is not None and day2.views <= STOP_RATIO * last_day.views:
+            stop_day = day2
+    if stop_day is None:
+        return False
+    if not require_below_expected:
+        return True
+    expected = _expected_day_views(v24, platform_norm, max(0.0, stop_day.start_age), stop_day.end_age)
+    return expected > 0.0 and stop_day.views <= STOP_EXPECTED_RATIO * expected
 
 
 def _aggregate_local_days(

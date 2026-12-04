@@ -499,3 +499,54 @@ def test_organic_high_v24_decay_and_worker_promotion_persistence() -> None:
     assert verdict.promotion is not None
     assert verdict.promotion["kind"] == "staircase"
     assert verdict.promotion["stopped"] is True
+
+
+def test_early_boosted_staircase_with_two_day_stop_detected_like_bgtu_33249() -> None:
+    norms = NormSet(
+        Norm("vk", None, "platform", 400, 1.0, {"views": DecayFit(0.598, 1.059, 3.782)}, {}),
+        {},
+    )
+    # Пост БГТУ #33249: первые сутки завышены, дни k=2..5 (stair_days 3..6) дают ×1.51..×2.23 к норме площадки,
+    # день k=6 (7) — переходный спад (<= 50 %), день k=7 (8) — жёсткий выход на плато (<= 15 % и < 0.6× ожидания).
+    series = _staircase_series(
+        early_views=13_366,
+        early_reactions=112,
+        stair_days=(2, 3, 4, 5, 6, 7),
+        day_totals=(6223, 4290, 3184, 2639, 2563, 849),
+        stop_day=8,
+        stop_views=104,
+        reaction_per_k=4.0,
+        total_days=9,
+    )
+    prepared = prepare(series, series.observed_at[-1], CADENCE)
+    promo = detect_promotion(
+        prepared,
+        platform_norm=norms.platform,
+        audience_offset=0,
+        burst=burst_response(prepared),
+    )
+    assert promo is not None
+    assert promo["kind"] == "staircase"
+    assert promo["days"] == 5
+    assert promo["lateViews"] >= 18_000
+    assert promo["stopped"] is True
+    assert assess(series, norms=norms, audience_offset=0).level is Level.NONE
+
+    # Без резкого выхода на плато умеренное превышение ×1.5..×2.2 не помечается как лесенка.
+    unstopped = _staircase_series(
+        early_views=13_366,
+        early_reactions=112,
+        stair_days=(2, 3, 4, 5, 6, 7),
+        day_totals=(6223, 4290, 3184, 2639, 2563, 1800),
+        stop_day=8,
+        stop_views=1200,
+        reaction_per_k=4.0,
+        total_days=9,
+    )
+    prepared_unstopped = prepare(unstopped, unstopped.observed_at[-1], CADENCE)
+    assert detect_promotion(
+        prepared_unstopped,
+        platform_norm=norms.platform,
+        audience_offset=0,
+        burst=burst_response(prepared_unstopped),
+    ) is None

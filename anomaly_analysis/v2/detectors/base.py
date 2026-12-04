@@ -29,6 +29,7 @@ COUNTER_DELAY_SECONDS = {"telegram": 15 * 60, "vk": 30 * 60, "max": 30 * 60, "ru
 FIT_UNTIL_AGE = DAY
 FIT_MIN_CELLS = 8
 FIT_MIN_CLEAN_CELLS = 6
+FIT_MIN_LATE_CLEAN_CELLS = 3
 # Нижняя граница модельного разброса в лог-шкале: суточный ритм и шум
 # сбора не дают органике ложиться на кривую точнее чем на ±10 %.
 MODEL_SIGMA_FLOOR = 0.1
@@ -237,7 +238,10 @@ def _early_fit(prepared: PreparedSeries, metric: Metric, norm: Norm | None,
         for span_start, span_end in excluded_spans:
             excluded |= (grid.edges[:-1] < span_end) & (grid.edges[1:] > span_start)
         clean_keep = keep & ~excluded
-        if clean_keep.sum() >= FIT_MIN_CLEAN_CELLS:
+        if (
+            clean_keep.sum() >= FIT_MIN_CLEAN_CELLS
+            and (middle[clean_keep] >= FIT_UNTIL_AGE / 2).sum() >= FIT_MIN_LATE_CLEAN_CELLS
+        ):
             keep = clean_keep
     hours = middle[keep] / HOUR
     rates = grid.rates[keep] * HOUR
