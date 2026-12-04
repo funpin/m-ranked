@@ -192,6 +192,11 @@ class MatureReference:
     def version_for(self, series: PostSeries) -> str:
         return self.version
 
+    def active_account_counts(self, at: datetime) -> Mapping[UUID, int]:
+        if self.available_at <= at < self.expires_at:
+            return self.account_counts
+        return MappingProxyType({})
+
 
 @dataclass(frozen=True, slots=True)
 class ReferenceSet:
@@ -225,6 +230,13 @@ class ReferenceSet:
         merged: dict[UUID, int] = {}
         for item in self.references:
             merged.update(item.account_counts)
+        return MappingProxyType(merged)
+
+    def active_account_counts(self, at: datetime) -> Mapping[UUID, int]:
+        merged: dict[UUID, int] = {}
+        for item in self.references:
+            if item.available_at <= at < item.expires_at:
+                merged.update(item.account_counts)
         return MappingProxyType(merged)
 
     @property

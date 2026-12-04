@@ -180,7 +180,7 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
     short = _short_reactions(prepared)
     if short is not None:
         signs.append(short)
-    pack = _short_views(prepared)
+    pack = _short_views(prepared, context)
     if pack is not None:
         signs.append(pack)
     return tuple(strongest(signs))
@@ -242,7 +242,10 @@ def _short_reactions(prepared: PreparedSeries) -> Sign | None:
                      formula, render, ("reaction_counter_batch_update",))
 
 
-def _short_views(prepared: PreparedSeries) -> Sign | None:
+def _short_views(prepared: PreparedSeries, context: DetectorContext | None = None) -> Sign | None:
+    offset = 0 if context is None else context.audience_offset
+    if offset is None:
+        return None
     bounded = prepared.bounded_views
     data = bounded.data if bounded is not None else prepared.metrics.get(Metric.VIEWS)
     if data is None or data.source_counter:
@@ -301,7 +304,7 @@ def _short_views(prepared: PreparedSeries) -> Sign | None:
     high = np.maximum.accumulate(blocks, axis=1)[:, hours - 1]
     end_ages = grid.edges[ends_at]
     published = prepared.series.published_at.timestamp()
-    clock = ((published + end_ages + MSK_OFFSET) // HOUR).astype(np.int64) % 24
+    clock = ((published + end_ages + MSK_OFFSET) // HOUR + offset).astype(np.int64) % 24
     daytime = np.isin(clock, np.fromiter(DAY_HOURS_MSK, dtype=np.int64))
     feed_limit = FEED_LIMIT.get(prepared.series.platform)
     at_limit = (np.zeros_like(daytime) if feed_limit is None
@@ -456,20 +459,22 @@ def _refine(rates: np.ndarray, valid: np.ndarray, begin: int, end: int) -> tuple
     return (left, right) if right - left >= 2 else (begin, end)
 
 
-def _daytime_background(prepared, grid, rates, valid, begin) -> np.ndarray:
+def _daytime_background(prepared, grid, rates, valid, begin, offset: int | None = 0) -> np.ndarray:
     """Скорости дневных пригодных ячеек до участка: не больше шести часов, не дальше 18."""
-    return np.asarray([float(rates[cell]) for cell in _daytime_cells(prepared, grid, valid, begin)])
+    return np.asarray([float(rates[cell]) for cell in _daytime_cells(prepared, grid, valid, begin, offset)])
 
 
-def _daytime_cells(prepared, grid, valid, begin) -> list[int]:
+def _daytime_cells(prepared, grid, valid, begin, offset: int | None = 0) -> list[int]:
     """Номера ячеек фона: дневные пригодные до участка, не больше шести часов, не дальше 18."""
+    if offset is None:
+        return []
     width = grid.scale.total_seconds()
     wanted = max(1, int(BACKGROUND_WINDOW / width))
     earliest = max(0, begin - max(1, int(BACKGROUND_LOOKBACK / width)))
     published = prepared.series.published_at.timestamp()
     picked: list[int] = []
     for cell in range(begin - 1, earliest - 1, -1):
-        clock = int((published + grid.edges[cell] + MSK_OFFSET) // HOUR) % 24
+        clock = (int((published + grid.edges[cell] + MSK_OFFSET) // HOUR) + offset) % 24
         if valid[cell] and clock not in NIGHT_HOURS_MSK:
             picked.append(cell)
             if len(picked) >= wanted:
@@ -477,14 +482,16 @@ def _daytime_cells(prepared, grid, valid, begin) -> list[int]:
     return picked
 
 
-def _after(prepared, grid, rates, valid, end) -> np.ndarray:
+def _after(prepared, grid, rates, valid, end, offset: int | None = 0) -> np.ndarray:
     """Скорости первых пригодных дневных ячеек сразу за участком (не дальше AFTER_WINDOW)."""
+    if offset is None:
+        return np.zeros(0)
     width = grid.scale.total_seconds()
     published = prepared.series.published_at.timestamp()
     stop = min(rates.size, end + max(AFTER_CELLS, int(AFTER_WINDOW / width)))
     cells = []
     for cell in range(end, stop):
-        clock = int((published + grid.edges[cell] + MSK_OFFSET) // HOUR) % 24
+        clock = (int((published + grid.edges[cell] + MSK_OFFSET) // HOUR) + offset) % 24
         if not valid[cell]:
             continue
         if clock not in DAY_HOURS_MSK:
@@ -493,15 +500,16 @@ def _after(prepared, grid, rates, valid, end) -> np.ndarray:
     return np.asarray(cells[:AFTER_CELLS])
 
 
-def _stop(prepared, grid, rates, valid, edge_rates, edge_valid, end, mean, at_feed_limit):
+def _stop(prepared, grid, rates, valid, edge_rates, edge_valid, end, mean, at_feed_limit,
+          offset: int | None = 0):
     """Обрыв за участком: по пригодным ячейкам, как раньше, или — для крупной
     подачи — по верхней границе тихих промежутков."""
     def dropped(after: np.ndarray) -> bool:
         return after.size >= AFTER_CELLS and not at_feed_limit and mean >= STEP_DOWN * max(float(after.mean()), 1.0)
-    after = _after(prepared, grid, rates, valid, end)
+    after = _after(prepared, grid, rates, valid, end, offset)
     if dropped(after) or mean < QUIET_MIN_RATE or edge_rates is rates:
         return after, dropped(after)
-    quiet_after = _after(prepared, grid, edge_rates, edge_valid, end)
+    quiet_after = _after(prepared, grid, edge_rates, edge_valid, end, offset)
     return (quiet_after, True) if dropped(quiet_after) else (after, False)
 
 
@@ -638,14 +646,15 @@ def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, boun
     # МИФИ ВК №35481, 18.09: +2 просмотра за 6 ч, затем ~1 300/ч шесть часов
     # и +1 за следующие 6,5 ч — без тихих ячеек фона не было вовсе.
     edge_rates, edge_valid = _with_quiet(grid, rates, valid)
-    background_cells = _daytime_cells(prepared, grid, valid, begin)
+    offset = context.audience_offset
+    background_cells = _daytime_cells(prepared, grid, valid, begin, offset)
     background = np.asarray([float(rates[cell]) for cell in background_cells])
     stepped_up = bool(background.size) and max(float(np.median(background)), 1.0) * STEP_UP <= mean
     if not stepped_up and edge_rates is not rates and mean >= QUIET_MIN_RATE:
         # У малого поста и обычные часы по 2–5 просмотров «тихие»: вечерний
         # или утренний подъём до 30–70 в час от такого фона — суточный ритм
         # (БРУ, ИВГПУ, ВГЛТУ). От тихого фона ступенька берётся только крупная.
-        quiet_cells = _daytime_cells(prepared, grid, edge_valid, begin)
+        quiet_cells = _daytime_cells(prepared, grid, edge_valid, begin, offset)
         quiet_background = np.asarray([float(edge_rates[cell]) for cell in quiet_cells])
         if quiet_background.size and max(float(np.median(quiet_background)), 1.0) * QUIET_STEP_UP <= mean:
             stepped_up, background_cells, background = True, quiet_cells, quiet_background
@@ -655,7 +664,7 @@ def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, boun
     # подачи ступенькой не выделяется: первые часы поста и так быстрые.
     feed_limit = FEED_LIMIT.get(prepared.series.platform)
     at_feed_limit = feed_limit is not None and feed_limit[0] <= end_age <= feed_limit[1]
-    after, stepped_down = _stop(prepared, grid, rates, valid, edge_rates, edge_valid, end, mean, at_feed_limit)
+    after, stepped_down = _stop(prepared, grid, rates, valid, edge_rates, edge_valid, end, mean, at_feed_limit, offset)
     if not stepped_up and not stepped_down:
         return None
     start_value = float(grid.cumulative[begin])
@@ -683,7 +692,7 @@ def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, boun
             delta = widened[0] if widened is not None else delta
         if not stepped_down:
             at_feed_limit = feed_limit is not None and feed_limit[0] <= end_age <= feed_limit[1]
-            after, stepped_down = _stop(prepared, grid, rates, valid, edge_rates, edge_valid, end, mean, at_feed_limit)
+            after, stepped_down = _stop(prepared, grid, rates, valid, edge_rates, edge_valid, end, mean, at_feed_limit, offset)
     audience_feed = metric is Metric.VIEWS and prepared.series.platform in AUDIENCE_CLOCK_PLATFORMS
     if (audience_feed and not stepped_down
             and not (background.size and mean >= DAYTIME_STEP * max(float(np.median(background)), 1.0))
