@@ -124,3 +124,32 @@ def test_policy_accepts_verified_backup_servers():
     with pytest.raises(ValueError):
         validate_storage_policy({**POLICY, "coldAfterDays": 30, "verifiedBackupNodes": ["server-9"]},
                                 ["server-1", "server-2"])
+
+
+def test_disabled_node_verification_does_not_retire_active_backups():
+    """A backup verified only on a disabled node must not retire older active backups (AUD-052)."""
+    disabled = Node("server-1", "collector", "disabled", True, 19 * GB, 3 * GB)
+    objects = [backup("new", 0), backup("old", 1)]
+    replicas = {("new", "server-1"): "verified", ("old", "server-2"): "verified"}
+    result = plan([MAIN, disabled], objects, replicas, POLICY)
+    assert result.retire == []
+    assert result.delete == []
+
+
+def test_transit_replica_on_main_respects_disk_reserve_and_commits_space():
+    """Relaying between remote servers through main must enforce main's reserve_bytes and committed bytes (AUD-052)."""
+    policy = {**POLICY, "backupNodes": ["server-3"]}
+    # Tight main has 5 GB free and 3 GB reserve -> room for at most 2 GB.
+    tight_main = Node("server-2", "main", "active", True, 5 * GB, 3 * GB)
+    b1 = backup("b1", 0, size=2 * GB)
+    b2 = backup("b2", 1, size=2 * GB)
+    # b1 fits in main's 2 GB headroom; b2 exceeds it once b1 is committed.
+    result = plan(
+        [tight_main, S1, S3],
+        [b1, b2],
+        {("b1", "server-1"): "verified", ("b2", "server-1"): "verified"},
+        {**policy, "backupCopies": 2},
+    )
+    assert ("b1", "server-2") in result.want
+    assert ("b2", "server-2") not in result.want
+    assert ("b2", "server-2", "no_space") in result.blocked

@@ -79,8 +79,8 @@ jobs:
       attestations: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      # Тот же образ, что на проде (Node 24.21.0, glibc Debian bookworm).
-      NODE_IMAGE: node:24.21.0-bookworm
+      # Закреплено digest-ом (тот же базовый образ Node 24 bookworm, что в infra/local/web.Dockerfile).
+      NODE_IMAGE: node:24-bookworm-slim@sha256:2fe369e969550cde8e867afc3fe370b260140cab4a23d467074295b42163d553
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,18 +93,26 @@ jobs:
       - name: Build the production frontend in the production Node image
         run: |
           set -euo pipefail
-          # Сборка из каталога frontend: corepack берёт pnpm из его package.json.
+          # Сборка из каталога frontend: corepack (если есть в образе) либо фиксированный pnpm@11.19.0.
           docker run --rm --platform linux/amd64 \
             --user "$(id -u):$(id -g)" \
             -e HOME=/tmp/home -e COREPACK_HOME=/tmp/corepack \
             -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+            -e NPM_CONFIG_PREFIX=/tmp/npm -e NPM_CONFIG_CACHE=/tmp/npm-cache \
             -e MRANKED_DEPLOYMENT_ID="$GITHUB_SHA" \
             -e NEXT_TELEMETRY_DISABLED=1 \
             -v "$RUNNER_TEMP/stage:/release" -w /release/frontend \
             "$NODE_IMAGE" bash -euo pipefail -c '
-              corepack pnpm install --frozen-lockfile
-              corepack pnpm build
-              corepack pnpm check:bundle'
+              mkdir -p /tmp/home /tmp/corepack /tmp/npm /tmp/npm-cache
+              if command -v corepack >/dev/null 2>&1; then
+                pnpm_cmd=(corepack pnpm)
+              else
+                npm install --global pnpm@11.19.0
+                pnpm_cmd=(/tmp/npm/bin/pnpm)
+              fi
+              "${pnpm_cmd[@]}" install --frozen-lockfile
+              "${pnpm_cmd[@]}" build
+              "${pnpm_cmd[@]}" check:bundle'
           bash operations/scripts/finalize-web-release.sh "$RUNNER_TEMP/stage"
       - name: Package the release
         run: |
@@ -120,7 +128,7 @@ jobs:
           test -d "$stage/frontend/.next/static"
           test -d "$stage/frontend/.next/cache"
           # Не «! find | grep»: инвертированный конвейер не останавливает set -e.
-          if find "$stage" -name '.env' -o -name '*.env' | grep -q .; then
+          if find "$stage" \( -name '.env' -o -name '.env.*' -o -name '*.env' \) ! -name '*.example' | grep -q .; then
             echo "::error::в дерево выпуска попал .env"; exit 1
           fi
           tar -C "$stage" --owner=0 --group=0 --numeric-owner --sort=name \

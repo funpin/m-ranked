@@ -33,6 +33,7 @@ CONFIG=/etc/m-ranked/deploy.env
 : "${MRANKED_BACKUP_DIR:=/var/backups/m-ranked}"
 : "${MRANKED_BACKUP_MAX_AGE_HOURS:=26}"
 : "${MRANKED_RELEASE_GROUP:=m-ranked-release-readers}"
+: "${MRANKED_SMOKE_USER:=m-ranked-api}"
 : "${MRANKED_PYTHON:=/usr/bin/python3.13}"
 # Долгоживущие службы, которые читают код из current. Таймеры подхватят
 # новый current при следующем запуске сами. Невключённые пропускаются.
@@ -191,11 +192,13 @@ deploy() {
   [[ "$target" != "$previous" ]] || { log "$version уже выкачен"; status; return 0; }
   mark "$version" "подготовка"
 
+  local candidate="" needs_install=0
   if [[ -d "$target" ]]; then
     # Повторная активация — откат на уже проверенный прежний выпуск.
     [[ "$(cat "$target/.release-sha256" 2>/dev/null)" == "$digest" ]] \
       || die "$target уже есть, но собран из другого архива"
     log "дерево $name уже на сервере: повторная активация"
+    candidate="$target"
   else
     STAGING="$(mktemp -d "$RELEASES/.staging-$version.XXXXXX")"
     log "загрузка $version"
@@ -205,40 +208,28 @@ deploy() {
       || die "архив не совпал с отпечатком из выпуска"
     install -d "$STAGING/tree"
     tar -xzf "$STAGING/release.tar.gz" -C "$STAGING/tree" --no-same-owner
-    local tree="$STAGING/tree"
-    [[ "$(jq -r .version "$tree/release.json")" == "$version" ]] || die "release.json не про $version"
-    [[ -f "$tree/frontend/server.js" && -d "$tree/frontend/.next/static" ]] \
+    candidate="$STAGING/tree"
+    [[ "$(jq -r .version "$candidate/release.json")" == "$version" ]] || die "release.json не про $version"
+    [[ -f "$candidate/frontend/server.js" && -d "$candidate/frontend/.next/static" ]] \
       || die "в архиве нет собранного сайта"
-    install -d -m 0755 "$tree/frontend/.next/cache"   # точка монтирования кэша web
-    prepare_venv "$tree" "$previous"
-    (cd "$tree" && .venv/bin/python -c \
-      'import api.app, anomaly_analysis.v2.worker, transfer_ingest') \
-      || die "код выпуска не импортируется в своей среде"
-    echo "$digest" > "$tree/.release-sha256"
-    chown -R root:"$MRANKED_RELEASE_GROUP" "$tree"
-    chmod 0750 "$tree"
-    mv -T "$tree" "$target"
-    rm -rf -- "$STAGING"; STAGING=""
+    needs_install=1
   fi
 
-  local commit; commit="$(jq -r .commit "$target/release.json")"
-
-  # Конфигурация сервера настраивается руками (юниты с drop-in'ами, nginx).
-  local delta; delta="$(config_delta "$previous" "$target")"
+  # Ворота конфигурации и миграций — до prepare_venv и любого запуска кода выпуска.
+  local delta; delta="$(config_delta "$previous" "$candidate")"
   if [[ -n "$delta" && "$config" != yes ]]; then
     printf '%s\n' "$delta" >&2
     die "выпуск меняет конфигурацию сервера (выше). Примените по DEPLOY.md и повторите с config_reviewed"
   fi
 
-  # Миграции — до кода; ручные (-- deploy: manual) — только оператором.
-  local pending=() file
-  while IFS= read -r file; do [[ -n "$file" ]] && pending+=("$file"); done \
-    < <(new_migrations "$target")
+  local pending=() file mig
+  while IFS= read -r file; do [[ -n "$file" ]] && pending+=("$(basename "$file")"); done \
+    < <(new_migrations "$candidate")
   if ((${#pending[@]})); then
-    printf 'новые миграции: %s\n' "${pending[@]##*/}" >&2
-    for file in "${pending[@]}"; do
-      ! grep -qE '^-- deploy: manual' "$file" \
-        || die "${file##*/} помечена «-- deploy: manual»: применяет оператор по DEPLOY.md, затем запись в $LEDGER"
+    printf 'новые миграции: %s\n' "${pending[*]}" >&2
+    for mig in "${pending[@]}"; do
+      ! grep -qE '^-- deploy: manual' "$candidate/db/migrations/$mig" \
+        || die "$mig помечена «-- deploy: manual»: применяет оператор по DEPLOY.md, затем запись в $LEDGER"
     done
     [[ "$migrations" == yes ]] || die "выпуск несёт миграции (выше): повторите с apply_migrations после просмотра"
     local dump age
@@ -247,12 +238,34 @@ deploy() {
     age=$(( ( $(date +%s) - $(stat -c %Y "$dump") ) / 3600 ))
     (( age <= MRANKED_BACKUP_MAX_AGE_HOURS )) \
       || die "последний дамп ${dump##*/} старше $MRANKED_BACKUP_MAX_AGE_HOURS ч ($age ч)"
+  fi
+
+  if (( needs_install )); then
+    install -d -m 0755 "$candidate/frontend/.next/cache"   # точка монтирования кэша web
+    prepare_venv "$candidate" "$previous"
+    echo "$digest" > "$candidate/.release-sha256"
+    chown -R root:"$MRANKED_RELEASE_GROUP" "$candidate"
+    chmod 0750 "$candidate"
+    chgrp "$MRANKED_RELEASE_GROUP" "$STAGING"
+    chmod 0750 "$STAGING"
+    # Пробный импорт выполняется непривилегированной учётной записью, не от root.
+    runuser -u "$MRANKED_SMOKE_USER" -- env -C "$candidate" \
+      .venv/bin/python -c 'import api.app, anomaly_analysis.v2.worker, transfer_ingest' \
+      || die "код выпуска не импортируется в своей среде"
+    mv -T "$candidate" "$target"
+    rm -rf -- "$STAGING"; STAGING=""
+  fi
+
+  local commit; commit="$(jq -r .commit "$target/release.json")"
+
+  # Миграции — после проверок и установки дерева, но до переключения current.
+  if ((${#pending[@]})); then
     mark "$version" "миграции"
-    for file in "${pending[@]}"; do
-      log "миграция ${file##*/}"
-      { echo "SET ROLE migration_owner;"; echo "SET lock_timeout = '10s';"; cat "$file"; } \
+    for mig in "${pending[@]}"; do
+      log "миграция $mig"
+      { echo "SET ROLE migration_owner;"; echo "SET lock_timeout = '10s';"; cat "$target/db/migrations/$mig"; } \
         | psql_admin >/dev/null
-      echo "${file##*/}" >> "$LEDGER"
+      echo "$mig" >> "$LEDGER"
     done
   fi
 
@@ -277,7 +290,7 @@ deploy() {
     --arg config "$config" --args '{deployment: $deployment, release: $release,
       previous_release: $previous, commit: $commit, sha256: $digest, at: $at,
       config_reviewed: ($config == "yes"), migrations_applied: $ARGS.positional}' \
-    "${pending[@]##*/}" > "$record/activation.json"
+    ${pending[@]+"${pending[@]}"} > "$record/activation.json"
   log "$version выкачен; откат — выкатка прежнего выпуска ($(basename "$previous"))"
 }
 

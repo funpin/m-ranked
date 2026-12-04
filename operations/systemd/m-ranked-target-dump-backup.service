@@ -23,13 +23,25 @@ Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/m-ranked -/var/lib/m-ranked/backup-request -/var/lib/node_exporter/textfile_collector
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER
+AmbientCapabilities=
 LockPersonality=true
 UMask=0077
+MemoryMax=512M
 TasksMax=64
 
 [Install]

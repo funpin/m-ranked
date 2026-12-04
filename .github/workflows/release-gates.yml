@@ -135,7 +135,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build every production image
         run: |
-          for image in api collector anomaly; do
+          for image in api collector anomaly web; do
             docker build --file "infra/local/$image.Dockerfile" --tag "m-ranked-$image:ci" .
             docker image inspect "m-ranked-$image:ci" --format '{{index .Id}}' \
               | tee "digest-$image.txt"
@@ -154,13 +154,18 @@ jobs:
           if importlib.util.find_spec(name) is not None]; \
           assert not forbidden, f'build tooling remains in runtime: {forbidden}'"
           done
+          docker run --rm --entrypoint node m-ranked-web:ci -e \
+            "const fs = require('fs');
+             if (process.getuid() === 0) throw new Error('web image must run non-root');
+             if (!fs.existsSync('/app/frontend/server.js')) throw new Error('missing frontend/server.js');
+             if (!fs.existsSync('/app/frontend/.next/static')) throw new Error('missing .next/static');"
       - name: Scan every built image
         run: |
           curl --fail --silent --show-error --location --output trivy.tar.gz \
             "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           echo "${TRIVY_SHA256}  trivy.tar.gz" | sha256sum --check --strict
           tar -xzf trivy.tar.gz trivy
-          for image in api collector anomaly; do
+          for image in api collector anomaly web; do
             ./trivy image --scanners vuln,secret,misconfig --severity HIGH,CRITICAL \
               --ignore-unfixed --exit-code 1 --format table "m-ranked-$image:ci"
             ./trivy image --format cyclonedx --output "sbom-image-$image.json" "m-ranked-$image:ci"
@@ -229,6 +234,7 @@ jobs:
           "$RUNNER_TEMP/collector/bin/pip" check
       - name: Known vulnerabilities in every production environment
         run: |
+          set -euo pipefail
           .venv/bin/pip-audit --progress-spinner off
           for environment in api anomaly collector; do
             .venv/bin/pip-audit --progress-spinner off \
@@ -238,9 +244,13 @@ jobs:
                       requirements/py311/{api,anomaly,collector,tooling}.lock; do
             # Исключения — только из security/vex.json, по одному lock-файлу и
             # до срока; просроченное останавливает проверку.
-            ignores=$(python3 operations/scripts/vex_ignores.py "$lock")
+            raw_ignores="$(python3 operations/scripts/vex_ignores.py --lines "$lock")"
+            ignore_args=()
+            if [[ -n "$raw_ignores" ]]; then
+              mapfile -t ignore_args <<< "$raw_ignores"
+            fi
             .venv/bin/pip-audit --progress-spinner off --disable-pip --no-deps \
-              -r "$lock" $ignores
+              -r "$lock" "${ignore_args[@]}"
           done
       - name: Known vulnerabilities in production frontend dependencies
         run: pnpm install --frozen-lockfile && pnpm audit --prod --audit-level=high

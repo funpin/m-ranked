@@ -123,3 +123,23 @@ def test_report_is_sanitised():
     assert cleaned["metrics"] == {"diskFreeBytes": 5}
     assert list(cleaned["units"]) == ["a" * 80]
     assert cleaned["files"] == [{"name": "f", "size": 3}]
+
+
+def test_report_transfers_field_is_sanitised_and_bounded():
+    huge_transfers = {
+        f"obj-{i}": {
+            "state": "x" * 500,
+            "bytes": i,
+            "nested": {"deep": [1, 2, 3]},
+            "nan": float("nan"),
+        }
+        for i in range(100)
+    }
+    cleaned = _clean_report({"transfers": huge_transfers})
+    assert len(cleaned["transfers"]) == 64
+    sample = cleaned["transfers"]["obj-0"]
+    assert sample["state"] == "x" * 200
+    assert sample["bytes"] == 0
+    assert "nested" not in sample
+    assert "nan" not in sample
+    assert _clean_report({"transfers": ["not", "a", "dict"]})["transfers"] == {}
