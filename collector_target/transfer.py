@@ -1,7 +1,7 @@
 """Bounded canonical-batch transfer protocol used by deployment profiles A and B."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -261,7 +261,9 @@ class TransferAck:
     receipt_id: UUID
     batch_id: UUID
     checksum: str
-    duplicate: bool = False
+    # Delivery-attempt telemetry only: an idempotent replay returns the same
+    # durable receipt (receipt_id, batch_id, checksum).
+    duplicate: bool = field(default=False, compare=False)
 
 
 def seal_batch(batch: CanonicalAccountBatch, producer_id: str, *, cursor: int = 0) -> TransferEnvelope:

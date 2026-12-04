@@ -26,7 +26,8 @@ with path.open('xb') as output:
         if written + len(block) > maximum:
             raise SystemExit(f'dump stopped at the size cap: {maximum} bytes')
         usage = shutil.disk_usage(path.parent)
-        required = max(reserve, usage.total // 5) + len(block)
+        # Запас уже вычислен вызывающим скриптом из BACKUP_RESERVE_PERCENT / BACKUP_RESERVE_BYTES.
+        required = reserve + len(block)
         if usage.free < required:
             raise SystemExit(
                 'dump stopped before consuming reserved disk space: '

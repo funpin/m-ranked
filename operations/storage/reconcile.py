@@ -92,7 +92,8 @@ def plan(nodes: Sequence[Node], objects: Sequence[StoredObject],
     verified = next((item for item in backups if item.restore_verified), None)
     extra = verified if verified is not None and verified not in newest else None
     kept = {item.id for item in newest} | ({extra.id} if extra else set())
-    if all(any(replicas.get((item.id, node)) == "verified" for node in by_id) for item in newest):
+    active_nodes = {node_id for node_id, spec in by_id.items() if spec.state != "disabled"}
+    if all(any(replicas.get((item.id, node)) == "verified" for node in active_nodes) for item in newest):
         result.retire.extend(item.id for item in backups if item.id not in kept)
     retiring = set(result.retire)
 
@@ -120,9 +121,15 @@ def plan(nodes: Sequence[Node], objects: Sequence[StoredObject],
             result.want.append((item.id, node))
             live.add(node)
         # Перевалка: копировать между серверами можно только через основной.
+        # Резерв свободного места и committed на основном обязаны соблюдаться и для перевалки.
         if main and main not in live and any(node not in holders for node in wanted) and holders:
-            result.want.append((item.id, main))
-            live.add(main)
+            spec = by_id[main]
+            if spec.free_bytes is not None and spec.free_bytes - committed[main] - item.size_bytes < spec.reserve_bytes:
+                result.blocked.append((item.id, main, "no_space"))
+            else:
+                committed[main] += item.size_bytes
+                result.want.append((item.id, main))
+                live.add(main)
         complete = bool(wanted) and all(node in holders for node in wanted)
         if complete:
             for node in sorted(holders - set(wanted)):
