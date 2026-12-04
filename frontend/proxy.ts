@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { legacyQueryErrors } from "./lib/legacy-validation";
 import { legacyDetailError } from "./lib/legacy-detail-error";
 import { prepareManage } from "./lib/manage-facade";
-import { publicationCacheHeader } from "./lib/cache-policy";
+import { probePublication } from "./lib/cache-policy";
 import { overviewRedirect } from "./lib/overview-redirect";
 
 // Строгая политика с одноразовым nonce. Инлайн-скрипты разрешены только со
@@ -46,15 +46,23 @@ export async function proxy(request: NextRequest) {
   let cacheSeconds: string | null = null;
   if(request.method === "GET") {
     const apiOrigin = process.env.PUBLIC_API_BASE_URL?.trim() || process.env.API_BASE_URL || "http://127.0.0.1:8080";
-    const failure = await legacyDetailError(new URL(request.nextUrl.href), apiOrigin);
-    if(failure) return failure;
-    cacheSeconds = await publicationCacheHeader(new URL(request.nextUrl.href), apiOrigin);
+    const incomingUrl = new URL(request.nextUrl.href);
+    const probe = await probePublication(incomingUrl, apiOrigin);
+    if (probe) {
+      if (probe.failure) return probe.failure;
+      cacheSeconds = probe.cacheSeconds;
+    } else {
+      const failure = await legacyDetailError(incomingUrl, apiOrigin);
+      if (failure) return failure;
+    }
   }
   const requestHeaders = new Headers(request.headers);
-  // Заголовки политики и nonce приходят только отсюда: присланные клиентом
+  // Заголовки политики, пути и nonce приходят только отсюда: присланные клиентом
   // удаляются, иначе чужой заголовок задал бы странице предсказуемый nonce.
-  for (const key of ["x-nonce", "content-security-policy", "content-security-policy-report-only"]) requestHeaders.delete(key);
+  for (const key of ["x-nonce", "x-mranked-path", "x-mranked-platform", "content-security-policy", "content-security-policy-report-only"]) requestHeaders.delete(key);
   requestHeaders.set("x-mranked-path", request.nextUrl.pathname);
+  const queryPlatform = request.nextUrl.searchParams.get("platform");
+  if (queryPlatform) requestHeaders.set("x-mranked-platform", queryPlatform);
   const administrative = request.nextUrl.pathname === "/manage" || request.nextUrl.pathname.startsWith("/manage/");
   // Nonce выдаётся только там, где страница рисуется на каждый запрос. Публичные
   // страницы отдаются из кэша: nonce в них устарел бы раньше, чем дошёл до

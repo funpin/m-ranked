@@ -204,7 +204,7 @@ CREATE OR REPLACE FUNCTION ops_and_admin.public_health_snapshot()
  STABLE SECURITY DEFINER
  SET search_path TO 'pg_catalog'
  SET statement_timeout TO '3s'
-AS $function$;
+AS $function$
 WITH keys(key) AS (
     VALUES ('last_poll'),('next_poll'),('poll_last_started_at'),('poll_last_completed_at'),
       ('poll_last_duration_seconds'),('poll_last_error_count'),('poll_last_channel_count'),

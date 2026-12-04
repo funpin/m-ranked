@@ -125,7 +125,10 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
             # пуста), и ровный темп выглядит подъёмом у всех постов разом.
             # Признаки отсюда уже найдены прежними анализами и переносятся.
             candidates &= own.hours * HOUR >= context.synchrony_from
-        for hour in np.flatnonzero(candidates):
+        candidate_hours = np.flatnonzero(candidates)
+        sibling_strong: dict[int, np.ndarray] = {}
+        sibling_wide: dict[int, np.ndarray] = {}
+        for hour in candidate_hours:
             # Подъём пары часов отмечается на втором часе, поэтому то же событие
             # может всплыть на час позже допуска.
             if any(abs(hour - other) <= TOLERANCE_HOURS + 1 for other in taken):
@@ -136,8 +139,16 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
                 if siblings.ages[index, hour] < MIN_AGE or np.isnan(sibling_rows[index, window]).all():
                     continue
                 eligible += 1
-                synchronous += bool(_rises(sibling_rows[index], MIN_RISE)[window].any())
-                wide += bool(_rises(sibling_rows[index], WIDE_MIN_RISE)[window].any())
+                strong_mask = sibling_strong.get(index)
+                if strong_mask is None:
+                    strong_mask = _rises(sibling_rows[index], MIN_RISE)
+                    sibling_strong[index] = strong_mask
+                wide_mask = sibling_wide.get(index)
+                if wide_mask is None:
+                    wide_mask = _rises(sibling_rows[index], WIDE_MIN_RISE)
+                    sibling_wide[index] = wide_mask
+                synchronous += bool(strong_mask[window].any())
+                wide += bool(wide_mask[window].any())
             if not (strong[hour] and synchronous >= MIN_SYNCHRONOUS_SIBLINGS):
                 if wide < WIDE_MIN_SIBLINGS:
                     continue

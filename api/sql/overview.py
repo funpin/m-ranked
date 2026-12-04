@@ -132,10 +132,11 @@ WITH params AS (
        AND state.review_status='unreviewed'
      GROUP BY 1,2
 ), account_findings AS (
-    -- Аккаунтные находки (0073) — отдельно от уровней постов.
+    -- Аккаунтные находки (0073) — отдельно от уровней постов; promotion — пометка поста, не находка аккаунта.
     SELECT selected.scope_platform, selected.entity_id, count(*)::integer AS finding_count
       FROM selected_accounts selected
       JOIN analytics.account_anomaly_finding finding ON finding.account_id=selected.id
+       AND finding.kind<>'promotion'
      GROUP BY 1,2
 ), account_summary AS (
     SELECT scope_platform, entity_id, count(*)::integer AS account_count,
@@ -184,6 +185,10 @@ WITH params AS (
            metrics.previous_total_comments, metrics.previous_median_comments,
            metrics.previous_total_shares, metrics.previous_median_shares,
            coalesce(metrics.previous_publication_count, 0) AS previous_publication_count,
+           nullif(to_jsonb(metrics)->>'previous_views_samples', '')::integer AS previous_views_samples,
+           nullif(to_jsonb(metrics)->>'previous_reactions_samples', '')::integer AS previous_reactions_samples,
+           nullif(to_jsonb(metrics)->>'previous_comments_samples', '')::integer AS previous_comments_samples,
+           nullif(to_jsonb(metrics)->>'previous_shares_samples', '')::integer AS previous_shares_samples,
            coalesce(metrics.views_samples,0) AS views_samples,
            coalesce(metrics.reactions_samples,0) AS reactions_samples,
            coalesce(metrics.comments_samples,0) AS comments_samples,
@@ -269,7 +274,8 @@ WITH params AS (
         card.subscriber_count DESC NULLS LAST,
         card.sort_name, card.entity_id) AS page_position
       FROM card_source card
-     WHERE %(search)s='' OR card.search_text LIKE '%%'||lower(%(search)s)||'%%'
+     WHERE %(search)s=''
+        OR card.search_text LIKE '%%'||replace(replace(replace(lower(%(search)s),'\\','\\\\'),'%%','\\%%'),'_','\\_')||'%%' ESCAPE '\\'
 ), page AS (
     SELECT * FROM filtered
      WHERE CAST(%(after_id)s AS uuid) IS NULL

@@ -78,8 +78,8 @@ async def _run_job(bot: Bot, name: str, now: datetime) -> None:
     elif name == "digest":
         await content.send_digest(bot)
     elif name == "morning":
-        await alerts_inbox.morning(bot, now)
-        await bot.store.set_job_run(name, bot.clock())
+        if await alerts_inbox.morning(bot, now) is not False:
+            await bot.store.set_job_run(name, bot.clock())
     elif name == "prune":
         await bot.store.prune(bot.clock())
         await bot.store.set_job_run(name, bot.clock())
@@ -142,9 +142,15 @@ async def _serve(bot: Bot, stop: asyncio.Event, tick_seconds: float) -> None:
     alerts_inbox.install(bot)
     await bot.setup()
     log.info("бот запущен")
-    async with asyncio.TaskGroup() as group:
-        group.create_task(_poller(bot, stop))
-        group.create_task(_ticker(bot, stop, tick_seconds))
+    try:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(_poller(bot, stop))
+            group.create_task(_ticker(bot, stop, tick_seconds))
+    finally:
+        await bot.servers.aclose()
+        close_source = getattr(bot.source, "aclose", None)
+        if callable(close_source):
+            await close_source()
     log.info("бот остановлен")
 
 

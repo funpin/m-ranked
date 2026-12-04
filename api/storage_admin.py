@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 import json
 import re
 from typing import Any, Iterable, Mapping
+import uuid
 
 from collector_target.runtime_policy import LIMITS as COLLECTION_LIMITS, validate_collection_policy
 from operations.storage.reconcile import validate_storage_policy
@@ -52,11 +53,17 @@ SELECT object.id::text, object.kind, object.name, object.size_bytes, object.crea
          FILTER (WHERE replica.node_id IS NOT NULL AND replica.state <> 'deleted'), '[]') AS replicas
   FROM ops_and_admin.storage_object object
   LEFT JOIN ops_and_admin.storage_replica replica ON replica.object_id = object.id
- WHERE (object.kind = 'backup' AND (object.retired_at IS NULL OR object.retired_at > now() - interval '2 days'))
-    OR object.kind <> 'backup'
+ WHERE object.kind = 'backup'
+   AND (object.retired_at IS NULL OR object.retired_at > now() - interval '2 days')
  GROUP BY object.id
  ORDER BY object.created_at DESC
- LIMIT 400
+ LIMIT 30
+"""
+AUDIT_SQL = """
+INSERT INTO ops_and_admin.audit_log
+    (subject, action, target_type, correlation_id, before_state, after_state, outcome)
+VALUES (%(actor)s, %(action)s, %(target_type)s, %(correlation)s,
+        %(before)s::jsonb, %(after)s::jsonb, %(outcome)s)
 """
 class StorageCommandError(ValueError):
     """Ошибка проверки формы; code уходит в адрес возврата."""
@@ -113,7 +120,6 @@ async def overview(connection: Any, now: datetime) -> dict[str, Any]:
 
     servers, totals, policies = await rows(SERVERS_SQL), await rows(REPLICA_TOTALS_SQL), await rows(POLICIES_SQL)
     objects = [_object_view(row) for row in await rows(OBJECTS_SQL)]
-    by_id = {item["id"]: item for item in objects}
     policy = {row["name"]: {"value": row["value"], "version": row["version"],
                             "updatedAt": _iso(row["updated_at"]), "updatedBy": row["updated_by"]}
               for row in policies}
@@ -122,7 +128,7 @@ async def overview(connection: Any, now: datetime) -> dict[str, Any]:
         "policies": policy,
         "limits": {"collection": {key: list(value) for key, value in COLLECTION_LIMITS.items()},
                    "finalAnalysisDays": list(FINAL_ANALYSIS_LIMITS)},
-        "backups": [item for item in objects if item["kind"] == "backup"][:30],
+        "backups": objects[:30],
     }
 
 
@@ -240,16 +246,41 @@ async def _save_policy(connection: Any, name: str, value: Mapping[str, Any], act
          WHERE name = %(name)s""", {"name": name, "value": json.dumps(value), "actor": actor})
 
 
-async def execute(connection: Any, path: str, fields: Mapping[str, str], actor: str) -> str:
+async def _record_audit(
+    connection: Any,
+    *,
+    actor: str,
+    action: str,
+    target_type: str,
+    correlation: uuid.UUID,
+    before: Mapping[str, Any] | None,
+    after: Mapping[str, Any] | None,
+    outcome: str = "succeeded",
+) -> None:
+    await connection.execute(AUDIT_SQL, {
+        "actor": actor,
+        "action": action,
+        "target_type": target_type,
+        "correlation": correlation,
+        "before": json.dumps(before, ensure_ascii=False) if before is not None else None,
+        "after": json.dumps(after, ensure_ascii=False) if after is not None else None,
+        "outcome": outcome,
+    })
+
+
+async def execute(connection: Any, path: str, fields: Mapping[str, str], actor: str,
+                  correlation: uuid.UUID | None = None) -> str:
     """Выполнить команду вкладки «Серверы»; вернуть адрес возврата."""
+    corr = correlation if correlation is not None else uuid.uuid4()
     try:
         async with connection.transaction():
-            return await _execute(connection, path, fields, actor)
+            return await _execute(connection, path, fields, actor, corr)
     except StorageCommandError as error:
         return _back(error=error.code)
 
 
-async def _execute(connection: Any, path: str, fields: Mapping[str, str], actor: str) -> str:
+async def _execute(connection: Any, path: str, fields: Mapping[str, str], actor: str,
+                   correlation: uuid.UUID) -> str:
     if path == "/manage/servers":
         server = new_server(fields)
         row = await (await connection.execute("""
@@ -260,12 +291,17 @@ async def _execute(connection: Any, path: str, fields: Mapping[str, str], actor:
             ON CONFLICT (id) DO NOTHING RETURNING id""", {**server, "actor": actor})).fetchone()
         if row is None:
             raise StorageCommandError("server-exists")
+        await _record_audit(
+            connection, actor=actor, action="server_node.create", target_type="server_node",
+            correlation=correlation, before=None, after=server,
+        )
         return _back("server-added")
 
     match = SERVER_PATH.fullmatch(path)
     if match:
         current = await (await connection.execute(
-            "SELECT id, role, state FROM ops_and_admin.server_node WHERE id = %(id)s FOR UPDATE",
+            "SELECT id, display_name, role, platforms, state, stores_objects, reserve_bytes "
+            "FROM ops_and_admin.server_node WHERE id = %(id)s FOR UPDATE",
             {"id": match.group(1)})).fetchone()
         if current is None:
             raise StorageCommandError("server-missing")
@@ -280,6 +316,16 @@ async def _execute(connection: Any, path: str, fields: Mapping[str, str], actor:
                    stores_objects = %(stores_objects)s, reserve_bytes = %(reserve_bytes)s,
                    updated_at = transaction_timestamp(), updated_by = %(actor)s
              WHERE id = %(id)s""", {**values, "state": state, "id": current["id"], "actor": actor})
+        before_state = {
+            "id": current["id"], "role": current["role"], "state": current["state"],
+            "display_name": current.get("display_name"), "platforms": list(current.get("platforms") or []),
+            "stores_objects": current.get("stores_objects"), "reserve_bytes": current.get("reserve_bytes"),
+        }
+        after_state = {"id": current["id"], "role": current["role"], "state": state, **values}
+        await _record_audit(
+            connection, actor=actor, action="server_node.update", target_type="server_node",
+            correlation=correlation, before=before_state, after=after_state,
+        )
         return _back("server-updated")
 
     match = POLICY_PATH.fullmatch(path)
@@ -287,15 +333,22 @@ async def _execute(connection: Any, path: str, fields: Mapping[str, str], actor:
         name = match.group(1)
         storage = await _policy(connection, "storage")
         if name == "collection":
-            await _policy(connection, "collection")
+            before_policy = await _policy(connection, "collection")
             value = collection_policy(fields)
         elif name == "storage":
+            before_policy = storage
             nodes = [row["id"] for row in await (await connection.execute(
                 "SELECT id FROM ops_and_admin.server_node ORDER BY id")).fetchall()]
             value = storage_policy(fields, nodes, storage)
         else:
+            before_policy = await _policy(connection, "analysis")
             value = analysis_policy(fields)
         await _save_policy(connection, name, value, actor)
+        await _record_audit(
+            connection, actor=actor, action=f"runtime_policy.{name}.update", target_type="runtime_policy",
+            correlation=correlation, before={"name": name, "value": before_policy},
+            after={"name": name, "value": value},
+        )
         return _back(f"policy-{name}")
 
     raise StorageCommandError("unknown")

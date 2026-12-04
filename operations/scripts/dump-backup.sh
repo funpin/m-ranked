@@ -127,6 +127,7 @@ started=$(date -u +%s)
 # скрипта, а его сессия в базе снимается по application_name.
 image="$(docker inspect --format '{{.Image}}' "$MRANKED_DB_CONTAINER")"
 dumper="mranked-backup-$stamp"
+offsite_err=""
 cleanup() {
   status=$?
   # Уборку не обрывает следующий сигнал: 'exit 143' посреди неё пропускал
@@ -142,6 +143,7 @@ cleanup() {
   # попытка оставляла бы на диске до суток по гигабайту. Удачный снимок к
   # этому моменту уже переименован, и под этим именем файла нет.
   rm -f -- "$partial"
+  [[ -n "$offsite_err" ]] && rm -f -- "$offsite_err"
   exit "$status"
 }
 trap cleanup EXIT
@@ -155,7 +157,7 @@ export PGPASSWORD
 docker run --rm -i --log-driver=none --name "$dumper" --network "container:$MRANKED_DB_CONTAINER" \
   --cpus "$BACKUP_CPUS" --memory 512m --pids-limit 64 \
   -e PGPASSWORD -e PGAPPNAME="$dumper" "$image" \
-  pg_dump -h 127.0.0.1 -U "$BACKUP_DB_USER" -d "$BACKUP_DATABASE" -Fc --compress="$BACKUP_COMPRESSION" --no-password "${exclude_args[@]}" \
+  pg_dump -h 127.0.0.1 -U "$BACKUP_DB_USER" -d "$BACKUP_DATABASE" -Fc --compress="$BACKUP_COMPRESSION" --no-password ${exclude_args[@]+"${exclude_args[@]}"} \
   | python3 "$script_dir/backup-stream.py" \
     "$partial" "$BACKUP_MAX_DUMP_BYTES" "$reserve" "$BACKUP_MAX_BYTES_PER_SECOND" &
 wait $!
@@ -176,14 +178,23 @@ mv "$partial" "$target"
 # exists. No backup deletion based just on age, filename, or TOC.
 # Проверенная восстановлением копия держится локально, пока её сверенной
 # копии нет на другом сервере (политика verifiedBackupNodes, 0064). Список
-# таких — из базы; не ответила — список пуст, и копия остаётся.
-offsite="$(docker exec "$MRANKED_DB_CONTAINER" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -XAt' <<'SQL' 2>/dev/null | paste -sd, - || true
+# таких — из базы; при ошибке запроса список остаётся пустым (fail-closed),
+# но сама ошибка пишется в stderr.
+offsite=""
+offsite_err="$(mktemp)"
+if offsite_raw="$(docker exec -i "$MRANKED_DB_CONTAINER" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -XAt' <<'SQL' 2>"$offsite_err"
 SELECT o.name FROM ops_and_admin.storage_object o
  WHERE o.kind = 'backup' AND o.restore_verified_at IS NOT NULL AND o.retired_at IS NULL
    AND EXISTS (SELECT 1 FROM ops_and_admin.storage_replica r JOIN ops_and_admin.server_node n ON n.id = r.node_id
                 WHERE r.object_id = o.id AND r.state = 'verified' AND n.role <> 'main');
 SQL
-)"
+)"; then
+  offsite="$(printf '%s\n' "$offsite_raw" | paste -sd, -)"
+else
+  echo "warning: offsite verified-backup query failed; keeping local verified copy: $(tr '\n' ' ' < "$offsite_err")" >&2
+fi
+rm -f -- "$offsite_err"
+offsite_err=""
 python3 "$script_dir/rotate-dumps.py" "$BACKUP_DIR" "$BACKUP_KEEP" --offsite "$offsite"
 
 elapsed=$(( $(date -u +%s) - started ))

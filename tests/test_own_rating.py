@@ -158,3 +158,11 @@ def test_ties_are_ordered_by_name():
 def test_formula_weights_are_equal():
     assert set(F["weights"].values()) == {0.25}
     assert set(F["weights"]) == set(own.PLATFORMS)
+
+
+def test_missing_student_count_marks_platform_and_institution_as_partial():
+    """AUD-047: отсутствие численности студентов помечает расчёт как partial."""
+    no_students = institution("z", *four(), students=None)
+    rows = own.compute([no_students], elapsed_days=30, days_in_month=30)
+    assert rows[0]["explanation"]["partial"] is True
+    assert rows[0]["explanation"]["platforms"]["vk"]["source"] == "partial"

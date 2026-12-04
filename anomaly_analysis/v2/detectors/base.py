@@ -104,7 +104,7 @@ class SiblingActivity:
                     position = int(row["hour"]) - first_hour + 1
                     if 0 <= position <= hours.size and row[key] is not None:
                         level[position] = float(row[key])
-                target[index] = np.diff(level)
+                target[index] = np.maximum(np.diff(level), 0.0)
         return cls(hours, reactions, views, ages, tuple(posts))
 
     def without(self, publication_id: UUID) -> "SiblingActivity | None":

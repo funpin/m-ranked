@@ -22,11 +22,11 @@ function subscribePlatform(notify: () => void) {
   return () => observer.disconnect();
 }
 
-export function SiteHeader({initialPlatform="telegram",contributors}:{initialPlatform?:Platform;contributors:Contributor[]}) {
+export function SiteHeader({initialPlatform="all",contributors}:{initialPlatform?:Platform;contributors:Contributor[]}) {
   const pathname = usePathname();
   const search = useSearchParams();
   const detailPlatform = useSyncExternalStore(subscribePlatform, () => normalizePlatform(document.querySelector<HTMLElement>("main [data-active-platform]")?.dataset.activePlatform, initialPlatform), () => initialPlatform);
-  const platform = /^\/(accounts|publications)\//.test(pathname) ? detailPlatform : normalizePlatform(search.getAll("platform"), pathname.startsWith("/institutions/") ? "all" : /^\/(platform-posts|platform-accounts)\//.test(pathname) ? detailPlatform : "telegram");
+  const platform = /^\/(accounts|publications)\//.test(pathname) ? detailPlatform : normalizePlatform(search.getAll("platform"), /^\/(platform-posts|platform-accounts)\//.test(pathname) ? detailPlatform : "all");
   const [menuOpen, setMenuOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
   const navigation = useRef<HTMLDivElement>(null);

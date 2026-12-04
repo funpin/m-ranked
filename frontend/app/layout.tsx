@@ -1,6 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 import { headers } from "next/headers";
-import { api } from "@/lib/api";
+import { getCachedAccount, getCachedPublication } from "@/lib/request-cache";
+import { normalizePlatform } from "@/lib/params";
 import type { Platform } from "@/lib/types";
 import type { Metadata, Viewport } from "next";
 import { Suspense, type ReactNode } from "react";
@@ -117,11 +118,11 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
   const nonce = incoming.get("x-nonce") ?? undefined;
   const localSnapshotLabel = process.env.MRANKED_LOCAL_SNAPSHOT_LABEL?.trim();
   const contributors = await readContributors();
-  let activePlatform: Platform = path.startsWith("/institutions/") ? "all" : "telegram";
+  let activePlatform: Platform = normalizePlatform(incoming.get("x-mranked-platform") ?? undefined, "all");
   const identity = /^\/(accounts|publications)\/([0-9a-f-]{36})$/i.exec(path);
   if (identity) {
     try {
-      const value = identity[1] === "accounts" ? await api.account(identity[2]) : await api.publication(identity[2]);
+      const value = identity[1] === "accounts" ? await getCachedAccount(identity[2]!) : await getCachedPublication(identity[2]!);
       activePlatform = value.platform;
     } catch { /* The page owns unavailable/404 handling; header remains usable. */ }
   }

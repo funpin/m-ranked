@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
 from collector_runtime.config import Settings
@@ -169,6 +169,8 @@ class RutubeGatewayCollector:
         *,
         tracking: PublicationTrackingReader | None = None,
     ) -> None:
+        if not getattr(settings, "rutube_public_api_enabled", True):
+            raise ValueError("RUTUBE_PUBLIC_API_ENABLED is false")
         self.settings = settings
         self.clock = clock
         self.tracking = tracking
@@ -188,7 +190,7 @@ class RutubeGatewayCollector:
             else await self.client.resolve_channel(reference, account.current_url)
         )
         (channel, videos), subscriber_count = await asyncio.gather(
-            self.client.videos(native_id, min(self.settings.discovery_limit, 100)),
+            self.client.videos(native_id, self.settings.discovery_limit),
             self.client.subscriber_count(native_id, account.current_url),
         )
         # Отложенная публикация (премьера) приходит в выдаче канала с временем
@@ -196,8 +198,20 @@ class RutubeGatewayCollector:
         # раньше, чем опубликовано», но отвергает весь пакет аккаунта: такой
         # канал падал каждый час, пока премьера не выходила, — отсюда пропуски
         # сбора по 2–6 часов. Видео ещё не вышло; его подберёт обход после выхода.
+        # Видео старше окна слежения (track_post_for_hours) также отсекаются до
+        # запросов video_metrics, чтобы не тратить по 2 HTTP-запроса на ролики,
+        # чьи снимки гарантированно будут отброшены репозиторием.
         now = utc(self.clock.now(), "gateway.discovered_at")
-        videos = [video for video in videos if video.published_at <= now]
+        track_hours = getattr(self.settings, "track_post_for_hours", None)
+        cutoff = (
+            now - timedelta(hours=int(track_hours))
+            if track_hours is not None else None
+        )
+        videos = [
+            video for video in videos
+            if video.published_at <= now
+            and (cutoff is None or video.published_at >= cutoff)
+        ]
 
         async def metrics(video_id: str) -> RutubeVideoMetrics:
             async with self._request_semaphore:

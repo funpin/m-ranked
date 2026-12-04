@@ -158,8 +158,9 @@ def answers(connection, ids) -> dict[str, list]:
         result[f"stats:{account}"] = connection.execute(details.ACCOUNT_STATS, {
             "account_id": account, "as_of": as_of, "days": 30, "institution_id": ids["institution"],
             "platform": "telegram"}).fetchall()
-        result[f"daily:{account}"] = connection.execute(details.ACCOUNT_DAILY, {
-            "account_id": account, "as_of": as_of}).fetchall()
+        for span in (7, 30):
+            result[f"daily:{account}:{span}"] = connection.execute(details.ACCOUNT_DAILY, {
+                "account_id": account, "as_of": as_of, "span": span}).fetchall()
         for day in (as_of.date() - timedelta(days=1), as_of.date() - timedelta(days=9)):
             result[f"publications:{account}:{day}"] = connection.execute(details.ACCOUNT_PUBLICATIONS, {
                 "account_id": account, "after_id": None, "as_of": as_of, "fetch_limit": 200,

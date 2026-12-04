@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { PublicationDetail } from "@/components/publication-detail";
 import { ApiFailureState } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
+import { getCachedPublication } from "@/lib/request-cache";
 import type { AnalysisLoad } from "@/lib/anomaly";
 import { loadPublicationHistory, reportDetailFailure } from "@/lib/detail-data";
 import { publicationHref, UUID_PATTERN } from "@/lib/entity-routes";
@@ -21,7 +22,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { id } = await params;
   if (!UUID_PATTERN.test(id)) notFound();
   try {
-    const publication = await api.publication(id);
+    const publication = await getCachedPublication(id);
     return { title: `Публикация ${PLATFORM_LONG_LABELS[publication.platform]} №${publication.displayExternalId ?? publication.externalId ?? publication.legacyId}`,
       description: "История просмотров, реакций и других показателей публикации.",
       alternates: { canonical: publicationHref(publication.publicationId) } };

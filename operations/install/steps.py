@@ -91,6 +91,32 @@ def ensure_directory(
     context.note(f"каталог {path} ({mode:o}, {owner or 'root'})")
 
 
+def _write_private_file(
+    path: Path,
+    content: bytes,
+    *,
+    mode: int = 0o400,
+    owner: str | None = None,
+    group: str | None = None,
+) -> None:
+    """Атомарно записать секретный файл с 0600 на время создания и без окна мирового чтения."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), mode)
+        if owner or group:
+            shutil.chown(tmp, user=owner, group=group)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write_secret(context: Context, path: Path, value: str, owner: str = "root") -> None:
     """Записать секрет, не перезаписывая уже существующий.
 
@@ -103,10 +129,8 @@ def write_secret(context: Context, path: Path, value: str, owner: str = "root") 
     if context.dry_run:
         context.note(f"[сухой прогон] секрет {path}")
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(value if value.endswith("\n") else value + "\n", encoding="utf-8")
-    path.chmod(0o400)
-    shutil.chown(path, user=owner, group=owner)
+    body = value if value.endswith("\n") else value + "\n"
+    _write_private_file(path, body.encode("utf-8"), mode=0o400, owner=owner, group=owner)
     context.note(f"создан секрет {path.name}")
 
 
@@ -230,6 +254,9 @@ def issue_transfer_ca(context: Context) -> None:
         "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
     )
+    if not context.dry_run:
+        ca_key.chmod(0o400)
+        ca_crt.chmod(0o444)
     context.note("выпущен удостоверяющий центр переноса (10 лет)")
 
 
@@ -290,8 +317,7 @@ def place_credential(context: Context, source: Path, name: str) -> None:
         context.note(f"ВНИМАНИЕ: нет файла {source}")
         return
     target = CREDENTIALS / name
-    shutil.copy2(source, target)
-    target.chmod(0o400)
+    _write_private_file(target, source.read_bytes(), mode=0o400)
     context.note(f"credential {name}")
 
 
@@ -305,7 +331,9 @@ def write_pgpass(context: Context, name: str, role: str, secret: str,
     if context.dry_run:
         context.note(f"[сухой прогон] pgpass {name} для {role}")
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(f"{host}:{port}:{database}:{role}:{secret}\n", encoding="utf-8")
-    target.chmod(0o400)
+    _write_private_file(
+        target,
+        f"{host}:{port}:{database}:{role}:{secret}\n".encode("utf-8"),
+        mode=0o400,
+    )
     context.note(f"pgpass {name} для роли {role}")

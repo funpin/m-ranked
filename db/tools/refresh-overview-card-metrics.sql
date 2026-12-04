@@ -32,10 +32,10 @@ INSERT INTO analytics.overview_card_metrics (
     comments_samples, total_comments, median_comments,
     shares_samples, total_shares, median_shares,
     previous_publication_count,
-    previous_total_views, previous_median_views,
-    previous_total_reactions, previous_median_reactions,
-    previous_total_comments, previous_median_comments,
-    previous_total_shares, previous_median_shares,
+    previous_views_samples, previous_total_views, previous_median_views,
+    previous_reactions_samples, previous_total_reactions, previous_median_reactions,
+    previous_comments_samples, previous_total_comments, previous_median_comments,
+    previous_shares_samples, previous_total_shares, previous_median_shares,
     computed_as_of)
 WITH params AS (
     SELECT (SELECT max(committed_at) FROM analytics.dataset_revision) AS as_of
@@ -184,11 +184,18 @@ SELECT period.period,
             bool_or(latest.observed_at > boundary.window_start AND snapshot.id IS NULL) AS gap
        FROM boundary
        LEFT JOIN LATERAL (
-           SELECT snapshot.views_count, snapshot.reactions_count, snapshot.comments_count,
-                  snapshot.shares_count, snapshot.observed_at, snapshot.id
+           SELECT CASE WHEN snapshot.views_quality IN ('invalid', 'suspected_reset')
+                       THEN NULL ELSE snapshot.views_count END AS views_count,
+                  CASE WHEN snapshot.reactions_quality IN ('invalid', 'suspected_reset')
+                       THEN NULL ELSE snapshot.reactions_count END AS reactions_count,
+                  CASE WHEN snapshot.comments_quality IN ('invalid', 'suspected_reset')
+                       THEN NULL ELSE snapshot.comments_count END AS comments_count,
+                  CASE WHEN snapshot.shares_quality IN ('invalid', 'suspected_reset')
+                       THEN NULL ELSE snapshot.shares_count END AS shares_count,
+                  snapshot.observed_at, snapshot.id
              FROM ingest.publication_metric_snapshot snapshot
             WHERE latest.observed_at > boundary.window_start
-              AND snapshot.published_month = date_trunc('month', publication.published_at)::date
+              AND snapshot.published_month = date_trunc('month', publication.published_at AT TIME ZONE 'UTC')::date
               AND snapshot.publication_id = latest.publication_id
               AND snapshot.observed_at <= boundary.at
               AND NOT snapshot.synthetic
@@ -214,13 +221,22 @@ SELECT period.period,
   -- без преобразований; остальные её поля здесь не нужны.
   LEFT JOIN LATERAL (
       SELECT pick.i,
-             ARRAY(SELECT arrays.views_count[chosen.i] FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
+             -- ADR-005: коды качества 5 = suspected_reset, 6 = invalid (0059:112).
+             ARRAY(SELECT CASE WHEN (arrays.codes[chosen.i] >> 3) & 7 IN (5, 6)
+                               THEN NULL ELSE arrays.views_count[chosen.i] END
+                     FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
                     ORDER BY chosen.k) AS views_count,
-             ARRAY(SELECT arrays.reactions_count[chosen.i] FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
+             ARRAY(SELECT CASE WHEN (arrays.codes[chosen.i] >> 6) & 7 IN (5, 6)
+                               THEN NULL ELSE arrays.reactions_count[chosen.i] END
+                     FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
                     ORDER BY chosen.k) AS reactions_count,
-             ARRAY(SELECT arrays.comments_count[chosen.i] FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
+             ARRAY(SELECT CASE WHEN (arrays.codes[chosen.i] >> 9) & 7 IN (5, 6)
+                               THEN NULL ELSE arrays.comments_count[chosen.i] END
+                     FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
                     ORDER BY chosen.k) AS comments_count,
-             ARRAY(SELECT arrays.shares_count[chosen.i] FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
+             ARRAY(SELECT CASE WHEN (arrays.codes[chosen.i] >> 12) & 7 IN (5, 6)
+                               THEN NULL ELSE arrays.shares_count[chosen.i] END
+                     FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
                     ORDER BY chosen.k) AS shares_count,
              ARRAY(SELECT arrays.observed_at[chosen.i] FROM unnest(pick.i) WITH ORDINALITY AS chosen(i, k)
                     ORDER BY chosen.k) AS observed_at,
@@ -330,15 +346,19 @@ SELECT scope.scope_platform, scope.entity_id, growth.period,
        round(percentile_cont(0.5) WITHIN GROUP (ORDER BY growth.shares_count)
              FILTER (WHERE growth.shares_count IS NOT NULL)::numeric, 0),
        count(*) FILTER (WHERE growth.has_previous)::bigint,
+       count(*) FILTER (WHERE growth.previous_views IS NOT NULL)::integer,
        sum(growth.previous_views)::numeric,
        round(percentile_cont(0.5) WITHIN GROUP (ORDER BY growth.previous_views)
              FILTER (WHERE growth.previous_views IS NOT NULL)::numeric, 0),
+       count(*) FILTER (WHERE growth.previous_reactions IS NOT NULL)::integer,
        sum(growth.previous_reactions)::numeric,
        round(percentile_cont(0.5) WITHIN GROUP (ORDER BY growth.previous_reactions)
              FILTER (WHERE growth.previous_reactions IS NOT NULL)::numeric, 0),
+       count(*) FILTER (WHERE growth.previous_comments IS NOT NULL)::integer,
        sum(growth.previous_comments)::numeric,
        round(percentile_cont(0.5) WITHIN GROUP (ORDER BY growth.previous_comments)
              FILTER (WHERE growth.previous_comments IS NOT NULL)::numeric, 0),
+       count(*) FILTER (WHERE growth.previous_shares IS NOT NULL)::integer,
        sum(growth.previous_shares)::numeric,
        round(percentile_cont(0.5) WITHIN GROUP (ORDER BY growth.previous_shares)
              FILTER (WHERE growth.previous_shares IS NOT NULL)::numeric, 0),

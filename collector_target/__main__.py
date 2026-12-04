@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import dataclass, replace
 import logging
 import os
 import signal
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Mapping
 from uuid import UUID
 
 from collector_runtime.config import Settings
@@ -416,6 +417,80 @@ async def _close(adapter: Any, platform: Platform) -> None:
         )
 
 
+@dataclass
+class _ScheduleState:
+    interval_seconds: int
+    offset: int
+    policy: PhasePolicy
+
+
+def _effective_interval_seconds(
+    platform: Platform,
+    settings: Any,
+    cli_override: int | None = None,
+    runtime_overrides: Mapping[str, Any] | None = None,
+) -> int:
+    """Resolve active cycle interval, letting panel pollIntervalMinutes override env defaults."""
+    if cli_override is not None:
+        return _poll_interval_seconds(platform, settings, cli_override)
+    if (
+        platform != Platform.RUTUBE
+        and runtime_overrides
+        and "poll_interval_minutes" in runtime_overrides
+    ):
+        minutes = int(runtime_overrides["poll_interval_minutes"])
+        if minutes <= 0:
+            raise ValueError("pollIntervalMinutes must be a positive integer")
+        return minutes * 60
+    return _poll_interval_seconds(platform, settings, None)
+
+
+def _apply_runtime_state(
+    *,
+    platform: Platform,
+    state: Any,
+    base_settings: Settings,
+    settings: RuntimeSettings,
+    repository: Any,
+    retention: Any,
+    schedule: _ScheduleState,
+    coordinator: Any,
+    replication: dict[Platform, int],
+    cli_interval_override: int | None = None,
+) -> None:
+    """Применить обновлённую политику runtime.json ко всем долгоживущим компонентам."""
+    overrides = state.overrides if state else {}
+    settings.apply(overrides)
+    validate_tracking_policy(settings)
+    heartbeat = state.heartbeat_hours if state and state.heartbeat_hours else (
+        base_settings.publication_snapshot_heartbeat_hours)
+    repository.snapshot_heartbeat = timedelta(hours=heartbeat)
+    repository.track_window = timedelta(hours=settings.track_post_for_hours)
+    max_age = state.heartbeat_max_age_days if state else None
+    repository.heartbeat_max_age = timedelta(days=max_age) if max_age else None
+    retention.policy = replace(
+        retention.policy,
+        track_post_for_hours=settings.track_post_for_hours,
+    )
+    new_interval = _effective_interval_seconds(
+        platform, settings, cli_interval_override, overrides,
+    )
+    new_offset = platform_offset(platform, new_interval)
+    schedule.interval_seconds = new_interval
+    schedule.offset = new_offset
+    schedule.policy = PhasePolicy(
+        platform,
+        new_interval,
+        new_offset,
+        _cycle_deadline(platform, settings),
+    )
+    membership = (state.membership if state else None) or base_settings.collector_membership
+    # Состав из панели: новый сервер получает свою долю аккаунтов, а
+    # выведенный отдаёт её остальным с ближайшего цикла.
+    coordinator.placement = Placement(parse_membership(membership), replication) if membership else None
+    coordinator.server_id = base_settings.collector_server_id if coordinator.placement else None
+
+
 async def _run(args: argparse.Namespace) -> int:
     platform = Platform(args.platform)
     adapter: Any | None = None
@@ -423,6 +498,9 @@ async def _run(args: argparse.Namespace) -> int:
     phase_arbiter: PostgresPhaseArbiter | None = None
     try:
         settings = Settings.load(args.env_file)
+        if platform == Platform.RUTUBE and not settings.rutube_public_api_enabled:
+            logger.info("collector disabled platform=rutube code=RutubePublicApiDisabled")
+            return 0
         pilot_account_ids = _pilot_cohort(
             args.pilot_account_ids, once=args.once,
             collector_version=args.collector_version,
@@ -539,31 +617,6 @@ async def _run(args: argparse.Namespace) -> int:
             server_id=settings.collector_server_id if placement else None,
             pilot_account_ids=pilot_account_ids,
         )
-
-        def refresh_runtime(target: PollCycleCoordinator) -> None:
-            if not runtime.refresh():
-                return
-            state = runtime.state
-            settings.apply(state.overrides if state else {})
-            validate_tracking_policy(settings)
-            heartbeat = state.heartbeat_hours if state and state.heartbeat_hours else (
-                base_settings.publication_snapshot_heartbeat_hours)
-            repository.snapshot_heartbeat = timedelta(hours=heartbeat)
-            repository.track_window = timedelta(hours=settings.track_post_for_hours)
-            max_age = state.heartbeat_max_age_days if state else None
-            repository.heartbeat_max_age = timedelta(days=max_age) if max_age else None
-            membership = (state.membership if state else None) or base_settings.collector_membership
-            # Состав из панели: новый сервер получает свою долю аккаунтов, а
-            # выведенный отдаёт её остальным с ближайшего цикла.
-            target.placement = Placement(parse_membership(membership), replication) if membership else None
-            target.server_id = base_settings.collector_server_id if target.placement else None
-            logger.info(
-                "collector runtime policy applied platform=%s version=%s members=%s",
-                platform.value, state.version if state else "-",
-                len(parse_membership(membership)) if membership else 0,
-            )
-
-        coordinator.runtime_refresh = refresh_runtime
         if transfer_mode == "in-process":
             data_adapter = PostgresDataAdapter(repository)
             repository.configure_transfer_sender(PostgresTransferProducer(
@@ -604,12 +657,43 @@ async def _run(args: argparse.Namespace) -> int:
             collect_concurrency=settings.collector_collect_concurrency,
         )
         offset = platform_offset(platform, interval_seconds)
-        policy = PhasePolicy(
-            platform,
-            interval_seconds,
-            offset,
-            _cycle_deadline(platform, settings),
+        schedule = _ScheduleState(
+            interval_seconds=interval_seconds,
+            offset=offset,
+            policy=PhasePolicy(
+                platform,
+                interval_seconds,
+                offset,
+                _cycle_deadline(platform, settings),
+            ),
         )
+
+        def refresh_runtime(target: PollCycleCoordinator) -> None:
+            if not runtime.refresh():
+                return
+            state = runtime.state
+            _apply_runtime_state(
+                platform=platform,
+                state=state,
+                base_settings=base_settings,
+                settings=settings,
+                repository=repository,
+                retention=retention,
+                schedule=schedule,
+                coordinator=target,
+                replication=replication,
+                cli_interval_override=args.interval_seconds,
+            )
+            membership = (state.membership if state else None) or base_settings.collector_membership
+            logger.info(
+                "collector runtime policy applied platform=%s version=%s members=%s interval_seconds=%s",
+                platform.value, state.version if state else "-",
+                len(parse_membership(membership)) if membership else 0,
+                schedule.interval_seconds,
+            )
+
+        coordinator.runtime_refresh = refresh_runtime
+        refresh_runtime(coordinator)
         phase_arbiter = PostgresPhaseArbiter(
             dsn, collect_slots=settings.collector_collect_concurrency,
         )
@@ -636,12 +720,13 @@ async def _run(args: argparse.Namespace) -> int:
         if schedule_mode == "legacy":
             while not stop.is_set():
                 ensure_runtime_release_available()
+                refresh_runtime(coordinator)
                 if not await _disk_admission(disk_gate, stop, once=args.once):
                     return 75 if args.once else 0
                 began = time.monotonic()
                 scheduled_at = repository.resumable_scheduled_at(
                     platform, args.partition, collector_version,
-                ) or _scheduled_slot(clock.now(), interval_seconds)
+                ) or _scheduled_slot(clock.now(), schedule.interval_seconds)
                 summary = await coordinator.run(scheduled_at)
                 logger.info(
                     "collector cycle completed platform=%s partition=%s run=%s "
@@ -659,18 +744,18 @@ async def _run(args: argparse.Namespace) -> int:
                 if args.once:
                     return 1 if summary.status == RunStatus.FAILED else 0
                 elapsed = time.monotonic() - began
-                if elapsed >= interval_seconds:
+                if elapsed >= schedule.interval_seconds:
                     logger.warning(
                         "collector cycle overran platform=%s partition=%s run=%s "
                         "scheduled_at=%s phase=cycle status=overrun collector_version=%s "
                         "seconds=%.1f interval=%s",
                         platform.value, args.partition, summary.run_id,
                         scheduled_at.isoformat(), collector_version,
-                        elapsed, interval_seconds,
+                        elapsed, schedule.interval_seconds,
                     )
                 remaining = min(
-                    next_delay(elapsed, interval_seconds),
-                    slot_delay(clock.now().timestamp(), interval_seconds, offset),
+                    next_delay(elapsed, schedule.interval_seconds),
+                    slot_delay(clock.now().timestamp(), schedule.interval_seconds, schedule.offset),
                 )
                 if await _wait_or_stop(stop, remaining):
                     break
@@ -683,6 +768,7 @@ async def _run(args: argparse.Namespace) -> int:
         while not stop.is_set():
             try:
                 ensure_runtime_release_available()
+                refresh_runtime(coordinator)
                 if not await _disk_admission(disk_gate, stop, once=args.once):
                     return 75 if args.once else 0
                 now = utc(clock.now(), "clock.now")
@@ -701,10 +787,10 @@ async def _run(args: argparse.Namespace) -> int:
                     if resumable is not None:
                         scheduled_at = resumable
                         coalesced_slots = 0
-                        next_due = scheduled_at + timedelta(seconds=interval_seconds)
+                        next_due = scheduled_at + timedelta(seconds=schedule.interval_seconds)
                     else:
                         scheduled_at, coalesced_slots, next_due = due_slot(
-                            now, policy, last_completed,
+                            now, schedule.policy, last_completed,
                         )
                         if scheduled_at is None:
                             if await _wait_or_stop(
@@ -750,7 +836,7 @@ async def _run(args: argparse.Namespace) -> int:
                     (
                         resumable
                         if resumable is not None else
-                        last_completed + timedelta(seconds=interval_seconds)
+                        last_completed + timedelta(seconds=schedule.interval_seconds)
                         if last_completed is not None else
                         scheduled_at
                     ),
@@ -811,7 +897,7 @@ async def _run(args: argparse.Namespace) -> int:
                         scheduled_at,
                         stop=stop,
                         lease=phase_lease,
-                        deadline_seconds=policy.cycle_deadline_seconds,
+                        deadline_seconds=schedule.policy.cycle_deadline_seconds,
                         shutdown_grace_seconds=settings.collector_shutdown_grace_seconds,
                         lease_probe_seconds=settings.collector_phase_retry_seconds,
                     )
@@ -843,15 +929,16 @@ async def _run(args: argparse.Namespace) -> int:
                     retention, coordinator.metrics, settings.collector_disk_path,
                 )
                 elapsed = time.monotonic() - began
+                active_interval = schedule.interval_seconds
                 coordinator.metrics.cycle(
                     platform,
                     duration=elapsed,
                     schedule_lag=schedule_lag,
-                    overrun=elapsed >= interval_seconds,
+                    overrun=elapsed >= active_interval,
                     coalesced_slots=coalesced_slots,
                     resumed=resumable is not None,
                 )
-                if elapsed >= interval_seconds:
+                if elapsed >= active_interval:
                     # Цикл, не уложившийся в свой интервал, стоит пропущенных
                     # замеров: планировщик схлопнет перешагнутые слоты в один, и в
                     # истории точек появится провал вместо ровного ряда. Раньше это
@@ -862,8 +949,8 @@ async def _run(args: argparse.Namespace) -> int:
                         "scheduled_at=%s duration_seconds=%.3f interval_seconds=%s "
                         "skipped_slots=%s collector_version=%s",
                         platform.value, args.partition, scheduled_at.isoformat(),
-                        elapsed, interval_seconds,
-                        int(elapsed) // interval_seconds, collector_version,
+                        elapsed, active_interval,
+                        int(elapsed) // active_interval, collector_version,
                     )
                 if forced_shutdown:
                     coordinator.metrics.shutdown(platform, forced=True)
@@ -875,7 +962,7 @@ async def _run(args: argparse.Namespace) -> int:
                         platform.value, args.partition, summary.run_id,
                         scheduled_at.isoformat(), summary.status.value,
                         collector_version, summary.account_count, summary.error_count,
-                        elapsed, str(elapsed >= interval_seconds).lower(),
+                        elapsed, str(elapsed >= active_interval).lower(),
                     )
                     if args.once:
                         return 1 if summary.status == RunStatus.FAILED else 0

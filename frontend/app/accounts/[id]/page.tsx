@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { AccountDetail } from "@/components/account-detail";
 import { ApiFailureState } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
+import { getCachedAccount } from "@/lib/request-cache";
 import { loadAccountPublications, reportDetailFailure } from "@/lib/detail-data";
 import { accountHref, UUID_PATTERN } from "@/lib/entity-routes";
 import { PLATFORM_LONG_LABELS } from "@/lib/format";
@@ -19,7 +20,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { id } = await params;
   if (!UUID_PATTERN.test(id)) notFound();
   try {
-    const account = await api.account(id);
+    const account = await getCachedAccount(id);
     const name = account.title || account.username || account.institutionName;
     return { title: `${name}: ${PLATFORM_LONG_LABELS[account.platform]}`,
       description: `Публикации и статистика аккаунта ${name}.`,
@@ -51,7 +52,7 @@ export default async function AccountPage({ params, searchParams }: Props) {
     ? api.accountAnomalyFindings(id).catch(() => null)
     : null;
   try {
-    account = await api.account(id);
+    account = await getCachedAccount(id);
     const requestedDay = typeof query.day === "string" ? query.day : undefined;
     // День выбирают и на месячном графике: годится любой из последних 31 дня.
     selectedDay = account.stats?.dailySeries?.some(point => point.day === requestedDay) || withinMonth(requestedDay)
