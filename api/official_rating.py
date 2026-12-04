@@ -40,18 +40,23 @@ async def _fetch(client: httpx.AsyncClient, url: str, maximum: int) -> tuple[byt
     for redirects in range(4):
         if not _allow(current):
             raise ValueError("official rating redirect is not allowed")
-        response = await client.get(current, follow_redirects=False)
-        if response.status_code == 200:
-            if len(response.content) > maximum:
-                raise ValueError("official rating response is too large")
-            return response.content, str(response.url)
-        if response.status_code in (301, 302, 303, 307, 308) and redirects < 3:
-            location = response.headers.get("location")
-            if not location:
-                raise ValueError("official rating redirect has no location")
-            current = urljoin(current, location)
-            continue
-        response.raise_for_status()
+        async with client.stream("GET", current, follow_redirects=False) as response:
+            if response.status_code == 200:
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > maximum:
+                        raise ValueError("official rating response is too large")
+                    chunks.append(chunk)
+                return b"".join(chunks), str(response.url)
+            if response.status_code in (301, 302, 303, 307, 308) and redirects < 3:
+                location = response.headers.get("location")
+                if not location:
+                    raise ValueError("official rating redirect has no location")
+                current = urljoin(current, location)
+                continue
+            response.raise_for_status()
     raise ValueError("official rating redirect limit")
 
 
@@ -137,7 +142,7 @@ async def refresh(request, actor: str, correlation: uuid.UUID, *,
             raise ApiProblem(409, "Conflict", "Корреляционный идентификатор уже использован")
         return None
     try:
-        async with httpx.AsyncClient(timeout=30, headers={"User-Agent": "m-ranked-api/1"}) as client:
+        async with httpx.AsyncClient(timeout=30, trust_env=False, headers={"User-Agent": "m-ranked-api/1"}) as client:
             config_bytes, _ = await _fetch(client, urljoin(BASE, "js/config.js"), 1_000_000)
             config = config_bytes.decode("utf-8")
             path_match = re.search(r"\bratingsJson\s*:\s*[\"\']([^\"\']+)[\"\']", config)

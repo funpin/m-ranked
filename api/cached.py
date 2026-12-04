@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
@@ -103,13 +104,26 @@ async def _resolve_revision(
     return await published_revision(db, cache)
 
 
+_LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1"})
+
+
 def _warmup_age(request: Request, cache: Any) -> float | None:
     raw = request.headers.get(WARMUP_HEADER)
     if raw is None:
         return None
+    # AUD-005: прогрев допустим только прямым локальным подключением без прокси-
+    # заголовков, иначе внешний клиент обходит stale-while-revalidate и лимит
+    # фоновых пересчётов cache_refresh_concurrency.
+    if request.headers.get("x-forwarded-for") or request.headers.get("x-real-ip"):
+        return None
+    client = request.client
+    if client is None or client.host not in _LOOPBACK_CLIENTS:
+        return None
     try:
         requested = float(raw)
     except ValueError:
+        return None
+    if not math.isfinite(requested):
         return None
     return max(requested, float(getattr(cache, "fresh_seconds", 0.0)))
 

@@ -98,9 +98,9 @@ async def statistics(
             for section_platform in platforms:
                 rows = [row for row in publication_rows if row["platform"] == section_platform]
                 if query.platform == "all":
-                    visible = rows
+                    visible = rows[:page_size]
                     section_offset = 0
-                    section_more = False
+                    section_more = len(rows) > page_size
                     section_cursor = None
                 else:
                     visible, section_offset, section_more = _page(
