@@ -9,8 +9,9 @@ import pytest
 
 from anomaly_analysis.v2.domain import Level, Metric, PostSeries
 from anomaly_analysis.v2.norms import (
-    ANCHOR_MADS, DECAY_EXPONENT_BOUNDS, ERV, MAD_FLOOR, NormStatus, ReferencePost, build_norms,
-    check_reference, drift, fit_decay, norm_from_payload, norm_to_payload, review,
+    ANCHOR_MADS, DECAY_EXPONENT_BOUNDS, ERV, MAD_FLOOR, NORM_MODEL_VERSION, NormStatus, ReferencePost,
+    build_norms, check_reference, combine, drift, fit_decay, norm_from_payload, norm_to_payload,
+    raw_account_norm, review,
 )
 from anomaly_analysis.v2.series import DAY, HOUR, CollectionCadence, prepare
 
@@ -218,3 +219,111 @@ def test_erv_norm_counts_posts_whose_views_passed_a_thousand():
     # Все посты дошли до тысячи задолго до суток, и ни один не выпал из клетки.
     assert after.sample_size == before.sample_size == len(series)
     assert abs(after.log_erv.median - before.log_erv.median) < 0.01
+
+
+def test_combine_excludes_isolated_accounts_from_platform_and_own_norm():
+    rng = np.random.default_rng(17)
+    clean_accounts = [UUID(int=i + 1) for i in range(16)]
+    clean_raw = {
+        account: raw_account_norm(
+            "telegram",
+            account,
+            [prepared(make_post(rng, index, post_idx, erv=0.02)) for post_idx in range(25)],
+            final_age=FINAL,
+        )
+        for index, account in enumerate(clean_accounts)
+    }
+    outlier = UUID(int=900)
+    outlier_raw = raw_account_norm(
+        "telegram",
+        outlier,
+        [prepared(make_post(rng, 899, post_idx, erv=0.6, rate_scale=4.0)) for post_idx in range(25)],
+        final_age=FINAL,
+    )
+    baseline = combine("telegram", clean_raw)
+    poisoned_raw = {**clean_raw, outlier: outlier_raw}
+
+    without_isolation = combine("telegram", poisoned_raw)
+    assert outlier in without_isolation.accounts
+    assert norm_to_payload(without_isolation.platform) != norm_to_payload(baseline.platform)
+
+    with_isolation = combine("telegram", poisoned_raw, isolated=frozenset({outlier}))
+    assert outlier not in with_isolation.accounts
+    assert with_isolation.for_account(outlier) == with_isolation.platform
+    assert norm_to_payload(with_isolation.platform) == norm_to_payload(baseline.platform)
+
+
+def test_combine_isolated_voters_guard_warns_and_falls_back_below_three(caplog):
+    import logging
+
+    assert NORM_MODEL_VERSION == "2.3.0"
+    rng = np.random.default_rng(23)
+    accounts = [UUID(int=i + 1) for i in range(16)]
+    raw = {
+        account: raw_account_norm(
+            "telegram",
+            account,
+            [prepared(make_post(rng, idx, post_idx, erv=0.02 if idx < 6 else 0.5)) for post_idx in range(22)],
+            final_age=FINAL,
+        )
+        for idx, account in enumerate(accounts)
+    }
+
+    # Leaving 6 clean voters (< 15, >= 3): logs warning and keeps platform norm from clean voters only.
+    isolated_10 = frozenset(accounts[6:])
+    clean_only = combine("telegram", {acc: raw[acc] for acc in accounts[:6]})
+    with caplog.at_level(logging.WARNING, logger="anomaly_analysis.v2.norms"):
+        kept_clean = combine("telegram", raw, isolated=isolated_10)
+    assert "6/16" in caplog.text
+    assert norm_to_payload(kept_clean.platform) == norm_to_payload(clean_only.platform)
+    assert all(acc not in kept_clean.accounts for acc in isolated_10)
+    assert all(acc in kept_clean.accounts for acc in accounts[:6])
+
+    # Leaving 2 clean voters (< 3 while len(all_voters) >= 15): logs warning and falls back gracefully.
+    caplog.clear()
+    isolated_14 = frozenset(accounts[2:])
+    all_only = combine("telegram", raw)
+    with caplog.at_level(logging.WARNING, logger="anomaly_analysis.v2.norms"):
+        fallback = combine("telegram", raw, isolated=isolated_14)
+    assert "2/16" in caplog.text
+    assert norm_to_payload(fallback.platform) == norm_to_payload(all_only.platform)
+    assert all(acc not in fallback.accounts for acc in isolated_14)
+
+
+def test_effective_mechanical_kinds_organized_response_exemption():
+    from anomaly_analysis.v2.account_findings import (
+        MECHANICAL_ACCOUNT_FINDINGS,
+        ORGANIZED_EXEMPT_KINDS,
+        effective_mechanical_kinds,
+    )
+
+    assert MECHANICAL_ACCOUNT_FINDINGS == frozenset({
+        "early_pack",
+        "regular_reactions",
+        "late_engagement",
+        "late_growth",
+        "synchronous_waves",
+        "night_reactions",
+        "view_packs",
+        "view_waves",
+        "early_response",
+    })
+    assert ORGANIZED_EXEMPT_KINDS == frozenset({"synchronous_waves", "early_response"})
+
+    # ЮЗГУ ВК / РТУ МИРЭА: organized_response exempts synchronous_waves + early_response; engagement_shift is non-mechanical.
+    assert effective_mechanical_kinds({"synchronous_waves", "early_response", "engagement_shift"}, True) == frozenset()
+    # Review focus: explicit bot finding MUST NOT be masked by organized_response.
+    assert effective_mechanical_kinds({"synchronous_waves", "night_reactions"}, True) == frozenset({"night_reactions"})
+    # ЮЗГУ MAX: no organized_response -> isolated.
+    assert effective_mechanical_kinds({"late_engagement", "regular_reactions"}, False) == frozenset({
+        "late_engagement",
+        "regular_reactions",
+    })
+    # Non-mechanical kinds never isolate even without organized_response.
+    assert effective_mechanical_kinds(
+        {"engagement_shift", "promotion", "organized_response", "level3_share", "flat_daily_views", "reaction_view_link"},
+        False,
+    ) == frozenset()
+    # All 7 explicit bot kinds survive organized_response=True.
+    bot_kinds = MECHANICAL_ACCOUNT_FINDINGS - ORGANIZED_EXEMPT_KINDS
+    assert effective_mechanical_kinds(MECHANICAL_ACCOUNT_FINDINGS, True) == bot_kinds

@@ -64,6 +64,29 @@ from .tail_ledger import MOSCOW, Point, TailLedger
 METHOD_VERSION = "account-findings-v8"
 WINDOW_DAYS = 30
 STATUS_LABELS = {1: "необычный", 2: "устойчиво необычный"}
+MECHANICAL_ACCOUNT_FINDINGS: frozenset[str] = frozenset({
+    "early_pack",
+    "regular_reactions",
+    "late_engagement",
+    "late_growth",
+    "synchronous_waves",
+    "night_reactions",
+    "view_packs",
+    "view_waves",
+    "early_response",
+})
+ORGANIZED_EXEMPT_KINDS: frozenset[str] = frozenset({"synchronous_waves", "early_response"})
+
+
+def effective_mechanical_kinds(
+    status2_kinds: Iterable[str],
+    has_organized_response: bool,
+) -> frozenset[str]:
+    """Действующие механические виды находок статуса 2 с учётом organized_response."""
+    mechanical = frozenset(status2_kinds) & MECHANICAL_ACCOUNT_FINDINGS
+    return mechanical - ORGANIZED_EXEMPT_KINDS if has_organized_response else mechanical
+
+
 TITLES = {
     "early_pack": "Повторяющийся стартовый пакет реакций",
     "regular_reactions": "Слишком ровный отклик",

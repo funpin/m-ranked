@@ -27,7 +27,8 @@ from uuid import UUID
 
 from .metrics import write_textfile
 from .tools.reference_format import ReferenceCase, parse_case
-from .v2.detectors import ABSOLUTE_DETECTORS, DetectorContext
+from .v2.account_findings import effective_mechanical_kinds
+from .v2.detectors import ABSOLUTE_DETECTORS, ABSOLUTE_PATTERNS, DetectorContext
 from .v2.domain import Level
 from .v2.levels import WEAK, reference_assessor
 from .v2.norms import (
@@ -39,7 +40,6 @@ from .v2.series import DAY, CollectionCadence, PreparedSeries, prepare
 from .v2.store import SERIES_BATCH, PostgresAnomalyStore, SeriesTarget
 
 PLATFORMS = ("telegram", "vk", "max", "rutube")
-ABSOLUTE_PATTERNS = frozenset(detector.PATTERN for detector in ABSOLUTE_DETECTORS)
 NORM_RELATIVE_PATTERNS = frozenset({2, 4, 5, 10})
 # Шестьдесят суток публикаций: посты второй половины окна отслежены целиком,
 # на них считается доля итога за тридцать дней.
@@ -136,6 +136,7 @@ class NormJob:
         offsets: Mapping[UUID, int | None] = (
             read_offsets(all_accounts, as_of=now) if read_offsets is not None and all_accounts else {}
         )
+        isolated = self._isolated_accounts()
         norm_sets = {platform: combine(platform, {}) for platform in PLATFORMS}
         for platform, rows in groupby(candidates, key=lambda row: row["platform"]):
             raw = {}
@@ -154,7 +155,7 @@ class NormJob:
                 )
                 if norm.posts:
                     raw[account] = norm
-            norm_sets[platform] = combine(platform, raw)
+            norm_sets[platform] = combine(platform, raw, isolated=isolated)
         previous = self.store.latest_accepted_norm_version()
         assessor = reference_assessor(self.cadence)
         checks, drifts, carried = {}, {}, set()
@@ -189,6 +190,16 @@ class NormJob:
             previous_version_id=previous)
         log.info("norm version %s: %s (%s)", version, status.value, ", ".join(failures) or "reference passed")
         return version, status
+
+    def _isolated_accounts(self) -> frozenset[UUID]:
+        read_mechanical = getattr(self.store, "read_mechanical_finding_accounts", None)
+        if read_mechanical is None:
+            return frozenset()
+        status2_kinds, organized = read_mechanical()
+        return frozenset(
+            account for account, kinds in status2_kinds.items()
+            if effective_mechanical_kinds(kinds, account in organized)
+        )
 
     def _clean_series(self, rows: Sequence[Mapping[str, Any]], *,
                       audience_offset: int | None = 0) -> Iterator[PreparedSeries]:
