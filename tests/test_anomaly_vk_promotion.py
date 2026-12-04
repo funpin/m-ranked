@@ -295,6 +295,10 @@ def test_late_start_and_live_burst_detected_without_raising_level() -> None:
     assert promo_late is not None
     assert promo_late["kind"] == "late_start"
     assert "late_start" in promo_late["reasons"]
+    late_verdict = assess(late_series, norms=norms, audience_offset=0)
+    assert late_verdict.level is Level.NONE
+    assert late_verdict.promotion is not None
+    assert late_verdict.promotion["kind"] == "late_start"
 
     # Сцепленный всплеск (live_burst): burst.outcome == "coupled".
     coupled_burst = BurstResponse(
@@ -550,3 +554,32 @@ def test_early_boosted_staircase_with_two_day_stop_detected_like_bgtu_33249() ->
         audience_offset=0,
         burst=burst_response(prepared_unstopped),
     ) is None
+
+
+def test_staircase_with_single_stray_reaction_returns_none() -> None:
+    from anomaly_analysis.v2.vk_promotion import _aggregate_local_days, _run_valid
+
+    norms = _vk_norm()
+    # Крошечный ранний ERV (1 / 20 000 = 0.00005) и ровно 1 случайная реакция в лесенке:
+    # _run_valid обязан требовать >= LATE_START_MIN_REACTIONS (2), а не пропускать 1 реакцию.
+    series = _staircase_series(
+        early_views=20_000,
+        early_reactions=1,
+        stair_days=(2, 3, 4),
+        day_totals=(4200, 3600, 3000),
+        stop_day=5,
+        stop_views=60,
+        reaction_per_k=0.0,
+        total_days=6,
+    )
+    prepared = prepare(series, series.observed_at[-1], CADENCE)
+    views = prepared.metrics[Metric.VIEWS]
+    reactions = prepared.metrics[Metric.REACTIONS]
+    days = _aggregate_local_days(prepared, views, reactions, 0)
+    ordered = sorted(days.values(), key=lambda d: d.date)
+    # Подставляем 1 случайную реакцию в один из дней серии.
+    from dataclasses import replace
+    one_react_run = [replace(day, reactions=1.0 if idx == 0 else 0.0) for idx, day in enumerate(ordered[1:4])]
+    assert sum(day.views for day in one_react_run) >= 3_000
+    assert sum(day.reactions for day in one_react_run) == 1.0
+    assert _run_valid(views, reactions, norms.platform, one_react_run) is False

@@ -20,7 +20,7 @@ from api.findings_norms import serializable
 from api.sql import findings as findings_sql
 from psycopg.types.json import Jsonb
 from api.findings import (
-    COMMENT_NORM_FLOOR, FINDING_MIN_COMMENTS, FINDING_MIN_INDEX, FINDING_MIN_INTERACTIONS,
+    ANOMALOUS_MIN_LEVEL, COMMENT_NORM_FLOOR, FINDING_MIN_COMMENTS, FINDING_MIN_INDEX, FINDING_MIN_INTERACTIONS,
     FINDING_MIN_SHARES, FINDING_MIN_VIEWS, INTERACTION_NORM_FLOOR, MIN_NORM_SAMPLE, NORM_WINDOW_DAYS,
     PAGE_CAP, SHARE_NORM_FLOOR, TOP_REACTIONS, VIEW_NORM_FLOOR,
 )
@@ -305,7 +305,23 @@ def test_findings_query_budget() -> None:
         cases = {
             "findings 30d all": ({"period_days": 30, "platform": "all", "mode": "all", "group": "none"}, FINDINGS_30D_BUDGET),
             "findings 7d": ({"period_days": 7, "platform": "all", "mode": "all", "group": "none"}, FINDINGS_7D_BUDGET),
+            "findings 7d view_index": ({"period_days": 7, "platform": "all", "mode": "all", "group": "none", "sort": "view_index"}, FINDINGS_7D_BUDGET),
             "findings 7d grouped": ({"period_days": 7, "platform": "all", "mode": "all", "group": "institution"}, FINDINGS_7D_BUDGET),
         }
         for name, (overrides, budget) in cases.items():
             _assert_budget(name, _plan(connection, findings_sql.FINDINGS, base | overrides), budget)
+
+        anomalous_base = {
+            "as_of": as_of, "period_days": 30, "platform": "all", "institution_legacy_id": None,
+            "types": [], "q": "", "search_pattern": "%", "username_pattern": "%",
+            "min_level": ANOMALOUS_MIN_LEVEL, "sort": "anomaly", "direction": "desc",
+            "group": "none", "cap": PAGE_CAP, "clean": False, "promotion": "all", "source": "all",
+        }
+        anomalous_cases = {
+            "anomalous 30d all": ({"source": "all", "sort": "anomaly"}, FINDINGS_30D_BUDGET),
+            "anomalous 30d account_pattern": ({"source": "account_pattern", "sort": "anomaly"}, FINDINGS_30D_BUDGET),
+            "anomalous 30d discounted_reactions": ({"source": "all", "sort": "discounted_reactions"}, FINDINGS_30D_BUDGET),
+            "anomalous 30d discounted_views": ({"source": "all", "sort": "discounted_views"}, FINDINGS_30D_BUDGET),
+        }
+        for name, (overrides, budget) in anomalous_cases.items():
+            _assert_budget(name, _plan(connection, findings_sql.ANOMALOUS, anomalous_base | overrides), budget)

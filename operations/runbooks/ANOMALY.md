@@ -477,11 +477,16 @@ MAX 06.10 12:00–18:00 UTC. Миграции нет; пробелы сбора 
 
 Что меняется:
 - миграция `db/migrations/0099_post_discounted_reactions_and_promotion.sql`
-  добавляет в `analytics.post_anomaly_state` раздельные колонки владения
-  (`episode_reactions`, `episode_views`, `promotion_kind`, `promotion_meta`
-  пишет только воркер; `account_discounted_reactions` и `discounted_views`
-  пишет только `account_tail_job`), хранимые вычисляемые колонки
-  `discounted_reactions` и `discounted_views_full` и три частичных индекса;
+  онлайн и без переписывания таблицы добавляет в `analytics.post_anomaly_state`
+  раздельные колонки владения (`episode_reactions`, `episode_views`,
+  `promotion_kind`, `promotion_meta` пишет только воркер;
+  `account_discounted_reactions` и `discounted_views` пишет только
+  `account_tail_job`), итоговые nullable-колонки `discounted_reactions` и
+  `discounted_views_full` (поддерживаются атомарно на `INSERT`/`UPDATE` в обоих
+  писателях как `NULLIF(GREATEST(...), 0)` без `GENERATED ALWAYS ... STORED`),
+  валидирует `NOT VALID` ограничения под `ShareUpdateExclusiveLock`, переносит
+  прежние ненулевые `discounted_views` и создаёт три частичных индекса с
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS` вне транзакции;
 - модель норм `NORM_MODEL_VERSION = 2.3.0` (`ALL` `ABSOLUTE_PATTERNS`,
   `audience_offset` в `norms_job.absolutely_clean`, изоляция аккаунтов с
   действующей механической находкой статуса 2 с исключением `organized_response`);
@@ -494,13 +499,14 @@ MAX 06.10 12:00–18:00 UTC. Миграции нет; пробелы сбора 
   сортировки по `discounted_reactions`/`discounted_views_full`), бейдж
   продвижения на карточке поста и калибровка `_is_spike` в `telegram_bot`.
 
-Сборщики, перенос, таблица `discounted_views` (V1-семантика волн по стене и
+Сборщики, перенос, колонка `discounted_views` (V1-семантика волн по стене и
 всплесков 19) и TTL не меняются.
 
 1. **Резервная копия и миграция `0099`.** Проверить свежесть дампа (`BACKUP_RESTORE.md`),
    применить `db/migrations/0099_post_discounted_reactions_and_promotion.sql` от
-   имени владельца миграций (`lock_timeout = '5s'`, только добавление колонок и
-   частичных индексов, безопасно поверх живой таблицы).
+   имени владельца миграций (`SET LOCAL lock_timeout = '5s'` в транзакции
+   `ADD COLUMN` / `NOT VALID`, затем вне транзакции `VALIDATE CONSTRAINT` и
+   `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, без переписывания живой таблицы).
 2. **Остановить воркер и ночные таймеры** на время пересчёта окна:
    `systemctl stop m-ranked-target-anomaly-analysis m-ranked-target-anomaly-norms.timer m-ranked-target-anomaly-tail.timer`.
 3. **Релиз кода** (`DEPLOY.md`): выкатить одновременно `anomaly_analysis`, `api`,

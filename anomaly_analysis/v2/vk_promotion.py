@@ -400,10 +400,10 @@ def _run_valid(
     if total_views < MIN_TOTAL_LATE_VIEWS:
         return False
     total_reactions = sum(day.reactions for day in run)
-    if total_reactions <= 0.0:
+    if total_reactions < LATE_START_MIN_REACTIONS:
         return False
     early_erv = _early_erv(views, reactions, platform_norm, min(float(DAY), max(0.0, run[0].start_age)))
-    return _has_live_reactions(total_views, total_reactions, early_erv, min_reactions=0)
+    return _has_live_reactions(total_views, total_reactions, early_erv, min_reactions=LATE_START_MIN_REACTIONS)
 
 
 def _early_erv(

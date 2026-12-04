@@ -864,7 +864,15 @@ def _view_feed_decoupled(prepared: PreparedSeries, start_age: float, end_age: fl
             return response.outcome == "decoupled"
     reactions = prepared.metrics.get(Metric.REACTIONS)
     views = bounded.data if bounded is not None else prepared.metrics.get(Metric.VIEWS)
-    if reactions is None or views is None or not reactions.ages.size or not views.ages.size:
+    if reactions is None or views is None or reactions.ages.size < 2 or not views.ages.size:
+        return False
+    if start_age < float(reactions.ages[0]) or end_age > float(reactions.ages[-1]):
+        return False
+    overlap = (reactions.ages[:-1] < end_age) & (reactions.ages[1:] > start_age)
+    untrusted = np.uint8(PointFlag.COUNTER_RESET | PointFlag.MISSING | PointFlag.AFTER_GAP)
+    if bool((overlap & ((reactions.flags[1:] & untrusted) != 0)).any()):
+        return False
+    if any(gap.start_age < end_age and gap.end_age > start_age for gap in reactions.gaps):
         return False
     r_in = max(0.0, float(np.interp(end_age, reactions.ages, reactions.values)
                           - np.interp(start_age, reactions.ages, reactions.values)))

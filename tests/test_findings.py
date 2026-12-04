@@ -272,7 +272,7 @@ def test_level_join_reads_only_columns_of_the_covering_index() -> None:
                            migration.read_text())
     assert definition is not None
     covered = {definition[1], *(column.strip() for column in definition[2].split(","))}
-    for query in (sql.NORMS, sql.FINDINGS):
+    for query in (sql.NORMS, sql.FINDINGS, sql.ANOMALOUS):
         assert set(re.findall(r"\bstate\.(\w+)", query)) <= covered
 
 

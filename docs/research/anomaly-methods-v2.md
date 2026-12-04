@@ -535,7 +535,9 @@ MAD), доли итога по возрасту (квантили 0.1/0.5/0.9), 
 `farStart`/`farEnd` не короче `3` суток, граница половин `FAR_HALF_SPLIT_DAYS = 23`
 сут., раздельная пометка округления `farRounded`). Порог каждого окна задают
 другие аккаунты той же площадки: `max(P90, 3·медиана)`. Статус `1` ставится при
-выполнении порога по `4–14` сут. и `ΣΔR ≥ 20`; статус `2` ставится, если
+выполнении порога и `ΣΔR ≥ 20` в основном окне `4–14` сут. **или** (если окно
+`4–14` сут. не воздержалось и по `farTail` собрана когорта площадки) в дальнем
+хвосте `14–30` сут.; статус `2` ставится, если
 устойчивое отклонение подтверждено в основном окне (`K ≥ 1`, `K ≥ 3·медиана` в
 обеих половинах с ≥ `4` постами и `ΣR₂₄ ≥ 5`, ≥ `4` активных суток в ≥ `2`
 ISO-неделях) **или** в дальнем хвосте `14–30` сут. (те же проверки половин и
@@ -635,11 +637,14 @@ ISO-неделях) **или** в дальнем хвосте `14–30` сут. 
 
 - Колонка `discounted_views` сохраняет узкую V1-семантику (максимум волн по стене `view_waves` и
   расцепленного всплеска `19`) ради стабильности замороженных формул рейтинга V1 и `/compare`.
-- Миграция `0099` вводит раздельные колонки владения в `analytics.post_anomaly_state`:
-  воркер пишет `episode_reactions`, `episode_views`, `promotion_kind`, `promotion_meta`; ночной
-  `account_tail_job` пишет `account_discounted_reactions` и `discounted_views`; хранимые вычисляемые
-  колонки `discounted_reactions = NULLIF(GREATEST(episode_reactions, account_discounted_reactions), 0)` и
-  `discounted_views_full = NULLIF(GREATEST(episode_views, discounted_views), 0)` снабжены частичными индексами.
+- Миграция `0099` вводит раздельные колонки владения в `analytics.post_anomaly_state`
+  онлайн и без переписывания таблицы: воркер пишет `episode_reactions`, `episode_views`,
+  `promotion_kind`, `promotion_meta`; ночной `account_tail_job` пишет
+  `account_discounted_reactions` и `discounted_views`; итоговые nullable-колонки
+  `discounted_reactions = NULLIF(GREATEST(episode_reactions, account_discounted_reactions), 0)` и
+  `discounted_views_full = NULLIF(GREATEST(episode_views, discounted_views), 0)`
+  поддерживаются атомарно на `INSERT`/`UPDATE` обоими писателями (без `GENERATED ALWAYS ... STORED`)
+  и снабжены частичными индексами, построенными с `CREATE INDEX CONCURRENTLY`.
 - `estimate_post_discounts` (`v2/discount.py`) отбирает для постов уровня `≥ 2` подтверждённые сигналы
   (`strength ≥ 0.7`) паттернов `{1, 2, 6, 7, 8, 9, 13, 14, 16, 17, 18, 19, 20}` (исключая `gap`,
   `write_off` и согласованный `late_spike` с `consistent=True`), расширяет каждый интервал влево/вправо

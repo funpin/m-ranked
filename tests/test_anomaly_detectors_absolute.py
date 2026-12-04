@@ -383,3 +383,78 @@ def test_gradual_reactions_bounded_views_cliff_plateau_abstains_and_real_cliff_p
     assert pumped_sign is not None and pumped_sign.strength >= 0.9
     assert pumped_sign.render.get("plateauEvidence") == linear_feed.CONFIRMED_HOURLY_MODE
     assert assess(pumped_series, audience_offset=0).level is Level.ARTIFICIAL_ACTIVITY_SIGNS
+
+
+def test_view_feed_decoupled_abstains_on_truncated_or_reset_reactions():
+    published = datetime(2026, 10, 5, 9, 0, tzinfo=timezone.utc)  # 12:00 MSK
+
+    def make_series(pub_id: int, *, truncate_after_h: float | None = None,
+                    reset_window: tuple[float, float] | None = None,
+                    missing_between: tuple[float, float] | None = None) -> PostSeries:
+        observed, views, reactions, r_qualities = [], [], [], []
+        v, r = 0.0, 0.0
+        for minute in range(15, 36 * 60 + 1, 15):
+            age_h = (minute - 1) / 60
+            if age_h < 6.0:
+                v_rate, r_rate = 300.0 * (1 + age_h / 2.0) ** -1.5, 10.0 * (1 + age_h / 2.0) ** -1.5
+            elif age_h < 10.0:
+                v_rate, r_rate = 20.0, 0.5
+            elif age_h < 18.0:
+                # 6x background (below 10x burst_plateau), +960 views over 8h, crossing 03:00-07:00 at +4 offset.
+                v_rate, r_rate = 120.0, 0.0
+            else:
+                v_rate, r_rate = 12.0, 0.5
+            v += v_rate * 0.25
+            r += r_rate * 0.25
+            if reset_window is not None and reset_window[0] <= age_h < reset_window[1]:
+                r_val = max(0, int(round(r)) - 12)
+            else:
+                r_val = int(round(r))
+            observed.append(published + timedelta(minutes=minute))
+            views.append(int(round(v)))
+            if truncate_after_h is not None and age_h > truncate_after_h:
+                reactions.append(None)
+                r_qualities.append("invalid")
+            elif missing_between is not None and missing_between[0] <= age_h <= missing_between[1]:
+                reactions.append(None)
+                r_qualities.append("invalid")
+            else:
+                reactions.append(r_val)
+                r_qualities.append("exact")
+        return PostSeries(
+            UUID(int=pub_id), UUID(int=2000 + pub_id), "vk", published, False, tuple(observed),
+            {Metric.VIEWS: tuple(views), Metric.REACTIONS: tuple(reactions)},
+            qualities={Metric.VIEWS: ("exact",) * len(observed), Metric.REACTIONS: tuple(r_qualities)},
+        )
+
+    # Контроль: при полном чистом ряде реакций без отклика в [10h, 18h] подтверждается L3 (0.92).
+    clean = make_series(120)
+    clean_prep = prepare(clean, clean.observed_at[-1], CollectionCadence())
+    assert linear_feed._view_feed_decoupled(clean_prep, 10 * 3600, 18 * 3600) is True
+    clean_verdict = assess(clean, audience_offset=4)
+    assert clean_verdict.level is Level.ARTIFICIAL_ACTIVITY_SIGNS
+
+    # Усечённый ряд реакций, закончившийся до start_age (8h < 10h): не повышается до L3 (0.92).
+    truncated = make_series(121, truncate_after_h=8.0)
+    trunc_prep = prepare(truncated, truncated.observed_at[-1], CollectionCadence())
+    assert linear_feed._view_feed_decoupled(trunc_prep, 10 * 3600, 18 * 3600) is False
+    trunc_signs = linear_feed.detect(trunc_prep, DetectorContext("vk", audience_offset=4))
+    assert trunc_signs and all("plateauEvidence" not in s.render for s in trunc_signs)
+    assert all(s.strength < linear_feed.CONFIRMED_HOURLY_STRENGTH for s in trunc_signs)
+    assert assess(truncated, audience_offset=4).level < Level.ARTIFICIAL_ACTIVITY_SIGNS
+
+    # Сброс счётчика реакций (COUNTER_RESET) внутри [start_age, end_age]: не повышается до L3 (0.92).
+    # Кратковременный провал (30 мин) не является списанием (pattern 15), но ставит COUNTER_RESET.
+    reset_series = make_series(122, reset_window=(13.0, 13.5))
+    reset_prep = prepare(reset_series, reset_series.observed_at[-1], CollectionCadence())
+    assert linear_feed._view_feed_decoupled(reset_prep, 10 * 3600, 18 * 3600) is False
+    reset_signs = linear_feed.detect(reset_prep, DetectorContext("vk", audience_offset=4))
+    assert reset_signs and all("plateauEvidence" not in s.render for s in reset_signs)
+    assert all(s.strength < linear_feed.CONFIRMED_HOURLY_STRENGTH for s in reset_signs)
+    assert assess(reset_series, audience_offset=4).level < Level.ARTIFICIAL_ACTIVITY_SIGNS
+
+    # Пропуск замеров реакций (MISSING) внутри [start_age, end_age]: не повышается до L3 (0.92).
+    missing_series = make_series(123, missing_between=(11.0, 16.0))
+    miss_prep = prepare(missing_series, missing_series.observed_at[-1], CollectionCadence())
+    assert linear_feed._view_feed_decoupled(miss_prep, 10 * 3600, 18 * 3600) is False
+    assert assess(missing_series, audience_offset=4).level < Level.ARTIFICIAL_ACTIVITY_SIGNS
