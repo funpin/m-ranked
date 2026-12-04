@@ -1,7 +1,7 @@
 """Ночной пересчёт норм на одноразовой базе стенда; без стенда пропускается."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from uuid import uuid4
 
@@ -77,10 +77,63 @@ def test_job_writes_a_version_that_the_worker_can_read(databases):
         assert store.latest_accepted_norm_version() == version
 
 
+def test_norm_job_isolates_persistent_mechanical_account_and_respects_organized_response(databases):
+    acc_clean = _organic_account(databases["admin"], 22)
+    acc_bot = _organic_account(databases["admin"], 22)
+    acc_org_only = _organic_account(databases["admin"], 22)
+    acc_org_bot = _organic_account(databases["admin"], 22)
+    accounts = [acc_clean, acc_bot, acc_org_only, acc_org_bot]
+    store = PostgresAnomalyStore(databases["worker"])
+
+    baseline_version, baseline_status = NormJob(store, CollectionCadence(), []).run()
+    assert baseline_status in {NormStatus.ACCEPTED, NormStatus.DRIFT_REVIEW}
+    baseline_norms = store.read_norms(baseline_version, "max")
+    assert baseline_norms is not None
+    for account_id in accounts:
+        assert account_id in baseline_norms.accounts
+    baseline_posts = baseline_norms.platform.posts
+
+    w_start, w_end = date(2026, 11, 1), date(2026, 12, 1)
+    rows = [
+        (acc_bot, "regular_reactions", 2),
+        (acc_org_only, "organized_response", 1),
+        (acc_org_only, "synchronous_waves", 2),
+        (acc_org_only, "early_response", 2),
+        (acc_org_only, "engagement_shift", 2),
+        (acc_org_bot, "organized_response", 1),
+        (acc_org_bot, "synchronous_waves", 2),
+        (acc_org_bot, "night_reactions", 2),
+    ]
+    with psycopg.connect(databases["admin"], autocommit=True) as connection:
+        for account_id, kind, status in rows:
+            connection.execute(
+                """INSERT INTO analytics.account_anomaly_finding(
+                       account_id, kind, platform, status, window_start, window_end, metrics, members, method_version)
+                   VALUES (%s, %s, 'max', %s, %s, %s, '{}'::jsonb, '{}'::uuid[], 'v8')""",
+                (account_id, kind, status, w_start, w_end),
+            )
+    try:
+        version, status = NormJob(store, CollectionCadence(), []).run()
+        assert status in {NormStatus.ACCEPTED, NormStatus.DRIFT_REVIEW}
+        norms = store.read_norms(version, "max")
+        assert norms is not None
+        assert acc_clean in norms.accounts
+        assert acc_org_only in norms.accounts
+        assert acc_bot not in norms.accounts
+        assert acc_org_bot not in norms.accounts
+        assert norms.for_account(acc_bot) == norms.platform
+        assert norms.for_account(acc_org_bot) == norms.platform
+        assert norms.platform.posts == baseline_posts - 44
+    finally:
+        with psycopg.connect(databases["admin"], autocommit=True) as connection:
+            connection.execute("DELETE FROM analytics.account_anomaly_finding WHERE account_id = ANY(%s)", (accounts,))
+
+
 def test_newer_incompatible_norm_cannot_replace_exact_quality_version(databases):
     from anomaly_analysis.v2.norms import NORM_MODEL_VERSION
     store=PostgresAnomalyStore(databases["worker"])
     current=store.write_norm_version(NORM_MODEL_VERSION,NormStatus.ACCEPTED,[])
     store.write_norm_version("2.0.0",NormStatus.ACCEPTED,[])
     store.write_norm_version("2.1.0",NormStatus.ACCEPTED,[])
+    store.write_norm_version("2.2.0",NormStatus.ACCEPTED,[])
     assert store.latest_accepted_norm_version()==current

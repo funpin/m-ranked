@@ -18,50 +18,77 @@ from ..series import HOUR, PreparedSeries, views_ratio_unreliable
 from .base import DetectorContext, age_text, make_sign, number
 
 ID = "joint_cliff"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PATTERN = 16
 FAMILY = Family.VELOCITY
 NEEDS_NORM = False
 MEASUREMENT_MODE = "joint_cliff_v1"
+CONFIRMED_CLIFF_MODE = "confirmed_joint_cliff_v1"
 
 WINDOW = 3 * HOUR
 MIN_SPAN = 2.5 * HOUR
 # Обрыв — скорость после хотя бы в восемь раз ниже скорости до.
 MIN_DROP = 8.0
+CONFIRMED_DROP = 10.0
 # До обрыва участок ровный: половины окна различаются не больше чем вдвое.
 MAX_DECAY = 0.5
 # Обрывы двух метрик совпали в пределах часа.
 MAX_LAG = HOUR
 MIN_BEFORE = {Metric.VIEWS: 100, Metric.REACTIONS: 30}
-# Ночь по Москве: спад в эти часы — суточный ритм.
+CONFIRMED_BEFORE = {Metric.VIEWS: 200, Metric.REACTIONS: 40}
+PRONOUNCED_STRENGTH = 0.75
+CONFIRMED_STRENGTH = 0.92
+# Ночь аудитории: спад в эти часы — суточный ритм (ADR-018).
 MSK_OFFSET = 3 * HOUR
 DAY_START, DAY_END = 8, 23
 
 
+def _window_delta(data, start_age: float, end_age: float, fallback_rate: float) -> float:
+    if data is not None and data.ages.size and start_age >= data.ages[0] and end_age <= data.ages[-1]:
+        return max(0.0, float(np.interp(end_age, data.ages, data.values)
+                              - np.interp(start_age, data.ages, data.values)))
+    return max(0.0, fallback_rate * (end_age - start_age) / HOUR)
+
+
 def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ...]:
+    if context.audience_offset is None:
+        return ()
     cliffs = {metric: _cliffs(prepared, metric, context.audience_offset)
               for metric in (Metric.VIEWS, Metric.REACTIONS)}
     if not cliffs[Metric.VIEWS] or not cliffs[Metric.REACTIONS]:
         return ()
+    views_data = prepared.metrics.get(Metric.VIEWS)
+    reactions_data = prepared.metrics.get(Metric.REACTIONS)
     best = None
     for views in cliffs[Metric.VIEWS]:
         for reactions in cliffs[Metric.REACTIONS]:
             if abs(views[0] - reactions[0]) <= MAX_LAG:
+                at = min(views[0], reactions[0])
+                start_age = max(0.0, at - WINDOW)
+                ep_views = _window_delta(views_data, start_age, at, views[1])
+                ep_reactions = _window_delta(reactions_data, start_age, at, reactions[1])
                 score = min(views[3], reactions[3])
-                if best is None or score > best[0]:
-                    best = (score, views, reactions)
+                confirmed = (score >= CONFIRMED_DROP
+                             and ep_views >= CONFIRMED_BEFORE[Metric.VIEWS]
+                             and ep_reactions >= CONFIRMED_BEFORE[Metric.REACTIONS])
+                rank = (confirmed, score)
+                if best is None or rank > best[0]:
+                    best = (rank, at, start_age, ep_views, ep_reactions, views, reactions, confirmed)
     if best is None:
         return ()
-    _, views, reactions = best
-    at = min(views[0], reactions[0])
+    _, at, start_age, ep_views, ep_reactions, views, reactions, confirmed = best
+    strength = CONFIRMED_STRENGTH if confirmed else PRONOUNCED_STRENGTH
     formula = (f"просмотры: {number(views[1])}/ч → {number(views[2])}/ч, реакции: {number(reactions[1])}/ч → "
                f"{number(reactions[2])}/ч около {age_text(at)} — обе метрики замедлились в "
                f"{min(views[3], reactions[3]):.0f}+ раз сразу после ровного участка; соседние окна по 3ч")
-    return (make_sign(PATTERN, FAMILY, prepared, Metric.VIEWS, 0.75, at - WINDOW, at, timedelta(seconds=WINDOW),
-                      formula, {"kind": "cliff", "measurementMode": MEASUREMENT_MODE,
-                                "viewsBefore": round(views[1], 1), "viewsAfter": round(views[2], 1),
-                                "reactionsBefore": round(reactions[1], 1), "reactionsAfter": round(reactions[2], 1),
-                                "cliffAge": round(at)},
+    render = {"kind": "cliff", "measurementMode": MEASUREMENT_MODE,
+              "viewsBefore": round(views[1], 1), "viewsAfter": round(views[2], 1),
+              "reactionsBefore": round(reactions[1], 1), "reactionsAfter": round(reactions[2], 1),
+              "cliffAge": round(at), "episodeViews": round(ep_views), "episodeReactions": round(ep_reactions)}
+    if confirmed:
+        render["plateauEvidence"] = CONFIRMED_CLIFF_MODE
+    return (make_sign(PATTERN, FAMILY, prepared, Metric.VIEWS, strength, start_age, at,
+                      timedelta(seconds=max(at - start_age, 1.0)), formula, render,
                       ("counter_frozen", "recommendation_wave")),)
 
 

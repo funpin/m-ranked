@@ -201,3 +201,153 @@ def test_series_rows_carry_the_publication_type():
 def test_series_query_reads_the_publication_type():
     from anomaly_analysis.v2.store import SERIES
     assert "publication.publication_type" in SERIES and "target.publication_type" in SERIES
+
+
+def test_0099_migration_defines_race_free_columns_and_partial_indexes():
+    sql = (MIGRATION.parent / "0099_post_discounted_reactions_and_promotion.sql").read_text(encoding="utf-8")
+    assert "SET LOCAL lock_timeout = '5s';" in sql
+    for col in ("episode_reactions", "episode_views", "account_discounted_reactions",
+                "discounted_reactions", "discounted_views_full", "promotion_kind", "promotion_meta"):
+        assert f"ADD COLUMN IF NOT EXISTS {col}" in sql
+    # Онлайн-безопасная миграция: без GENERATED ALWAYS ... STORED (полного переписывания таблицы),
+    # с NOT VALID в транзакции, VALIDATE CONSTRAINT и CREATE INDEX CONCURRENTLY вне транзакции.
+    code = re.sub(r"--[^\n]*", "", sql)
+    assert "GENERATED ALWAYS" not in code.upper()
+    assert "NOT VALID;" in code
+    assert "VALIDATE CONSTRAINT" in code
+    commit_pos = code.index("COMMIT;")
+    reset_pos = code.index("RESET lock_timeout;")
+    assert commit_pos < reset_pos < code.index("VALIDATE CONSTRAINT")
+    for idx in (
+        "post_anomaly_state_discounted_reactions_idx",
+        "post_anomaly_state_discounted_views_full_idx",
+        "post_anomaly_state_promotion_idx",
+    ):
+        assert f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {idx}" in code
+        assert code.index(idx) > reset_pos
+    assert "COMMENT ON COLUMN analytics.post_anomaly_state.discounted_reactions" in sql
+
+
+def test_post_verdict_supports_optional_discounts_and_promotion():
+    legacy = PostVerdict(UUID(int=1), Level.NONE, (), DataQuality(1.0), {}, 3, ("coupled", 0.5, 100, 1.2))
+    assert legacy.norm_version == 3 and legacy.burst == ("coupled", 0.5, 100, 1.2)
+    assert legacy.episode_reactions is None and legacy.episode_views is None and legacy.promotion is None
+
+    verdict = PostVerdict(
+        UUID(int=1), Level.NONE, (), DataQuality(1.0), {},
+        episode_reactions=40, episode_views=200,
+        promotion={"kind": "staircase", "summary": "Дневная лесенка", "days": 4},
+    )
+    assert verdict.episode_reactions == 40
+    assert verdict.episode_views == 200
+    assert verdict.promotion["kind"] == "staircase"
+    with pytest.raises(TypeError):
+        verdict.promotion["kind"] = "other"  # type: ignore[index]
+    with pytest.raises(ValueError):
+        PostVerdict(UUID(int=1), Level.NONE, (), DataQuality(1.0), {}, episode_reactions=-1)
+    with pytest.raises(ValueError):
+        PostVerdict(UUID(int=1), Level.NONE, (), DataQuality(1.0), {}, episode_views=-1)
+
+
+class _Tx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class _ScriptedConnection:
+    def __init__(self, rows=None) -> None:
+        self.queries: list[tuple[str, object]] = []
+        self._rows = list(rows or [])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def transaction(self):
+        return _Tx()
+
+    def execute(self, query, parameters=None):
+        self.queries.append((query, parameters))
+        return self
+
+    def fetchall(self):
+        return self._rows
+
+
+def test_write_states_updates_worker_columns_only_and_splits_promotion():
+    import json
+
+    connection = _ScriptedConnection()
+    store = PostgresAnomalyStore("", connection_factory=lambda: connection)
+    verdict = PostVerdict(
+        UUID(int=1), Level.NONE, (), DataQuality(1.0), {"vk_promotion": "1"},
+        episode_reactions=0, episode_views=350,
+        promotion={"kind": "staircase", "summary": "Дневная лесенка 4 дн.", "days": 4},
+    )
+    store.write_states([StateWrite(UUID(int=1), MOMENT, MOMENT, MOMENT, verdict=verdict)])
+
+    insert_sql, insert_params = connection.queries[1]
+    assert "episode_reactions" in insert_sql and "episode_views" in insert_sql
+    assert "discounted_reactions" in insert_sql and "discounted_views_full" in insert_sql
+    assert "promotion_kind" in insert_sql and "promotion_meta" in insert_sql
+    assert "state.account_discounted_reactions" in insert_sql
+    assert "state.discounted_views" in insert_sql
+    assert not re.search(r"\bdiscounted_views\s*=", insert_sql)
+    assert not re.search(r"\baccount_discounted_reactions\s*=", insert_sql)
+    assert insert_params[-6] is None  # 0 normalized to NULL
+    assert insert_params[-5] == 350
+    assert insert_params[-4] is None
+    assert insert_params[-3] == 350
+    assert insert_params[-2] == "staircase"
+    assert json.loads(insert_params[-1]) == {"summary": "Дневная лесенка 4 дн.", "days": 4}
+
+
+def test_write_account_reaction_discounts_and_read_mechanical_finding_accounts():
+    empty_conn = _ScriptedConnection()
+    store_empty = PostgresAnomalyStore("", connection_factory=lambda: empty_conn)
+    store_empty.write_account_reaction_discounts({})
+    store_empty.write_view_discounts({})
+    assert empty_conn.queries == []
+
+    conn = _ScriptedConnection([
+        {"account_id": UUID(int=10), "kind": "early_pack", "status": 2},
+        {"account_id": UUID(int=11), "kind": "organized_response", "status": 1},
+        {"account_id": UUID(int=11), "kind": "synchronous_waves", "status": 2},
+        {"account_id": UUID(int=12), "kind": "organized_response", "status": 2},
+        {"account_id": UUID(int=12), "kind": "night_reactions", "status": 1},
+    ])
+    store = PostgresAnomalyStore("", connection_factory=lambda: conn)
+    store.write_account_reaction_discounts({UUID(int=1): 150, UUID(int=2): 0, UUID(int=3): None})
+    sql, params = conn.queries[0]
+    assert "account_discounted_reactions = wanted.reactions" in sql
+    assert "discounted_reactions = NULLIF(GREATEST(" in sql
+    assert "state.account_discounted_reactions IS DISTINCT FROM wanted.reactions" in sql
+    assert "state.discounted_reactions IS DISTINCT FROM NULLIF(GREATEST(" in sql
+    assert "discounted_views" not in sql and "promotion_" not in sql
+    assert not re.search(r"\bepisode_\w+\s*=", sql)
+    assert params == ([UUID(int=1), UUID(int=2), UUID(int=3)], [150, None, None])
+
+    store.write_view_discounts({UUID(int=1): 1200, UUID(int=2): 0})
+    view_sql, view_params = conn.queries[1]
+    assert "discounted_views = wanted.views" in view_sql
+    assert "discounted_views_full = NULLIF(GREATEST(" in view_sql
+    assert "state.discounted_views IS DISTINCT FROM wanted.views" in view_sql
+    assert "state.discounted_views_full IS DISTINCT FROM NULLIF(GREATEST(" in view_sql
+    assert "account_discounted_reactions" not in view_sql and "discounted_reactions" not in view_sql
+    assert "promotion_" not in view_sql
+    assert not re.search(r"\bepisode_\w+\s*=", view_sql)
+    assert view_params == ([UUID(int=1), UUID(int=2)], [1200, None])
+
+    status2_kinds, organized = store.read_mechanical_finding_accounts()
+    assert "kind = 'organized_response' AND status >= 1" in conn.queries[2][0]
+    assert status2_kinds == {
+        UUID(int=10): frozenset({"early_pack"}),
+        UUID(int=11): frozenset({"synchronous_waves"}),
+        UUID(int=12): frozenset({"organized_response"}),
+    }
+    assert organized == frozenset({UUID(int=11), UUID(int=12)})

@@ -634,14 +634,25 @@ class PostgresAnomalyStore:
                 # Признаки хранятся уже со словами: API читает их, не зная о модуле анализа.
                 signals = [sign_payload(sign) for sign in verdict.signs]
                 versions = dict(verdict.detector_versions)
+                episode_reactions = None if not verdict.episode_reactions else int(verdict.episode_reactions)
+                episode_views = None if not verdict.episode_views else int(verdict.episode_views)
+                promotion_kind = None if verdict.promotion is None else str(verdict.promotion["kind"])
+                promotion_meta = (
+                    None if verdict.promotion is None
+                    else _json({key: value for key, value in verdict.promotion.items() if key != "kind"})
+                )
                 connection.execute(
                     """INSERT INTO analytics.post_anomaly_state AS state(
                            publication_id, published_at, level, signals, quality, analyzed_at,
                            analyzed_points, last_point_observed_at, norm_version_id,
                            detector_versions, next_due_at, frozen, error_code, attempts,
-                           lag_seconds, tail_ledger, tail_ledger_version, updated_at)
+                           lag_seconds, tail_ledger, tail_ledger_version,
+                           episode_reactions, episode_views,
+                           discounted_reactions, discounted_views_full,
+                           promotion_kind, promotion_meta,
+                           updated_at)
                        VALUES (%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s::jsonb,%s,%s,NULL,0,%s,
-                               %s::jsonb,%s,transaction_timestamp())
+                               %s::jsonb,%s,%s,%s,NULLIF(%s,0),NULLIF(%s,0),%s,%s::jsonb,transaction_timestamp())
                        ON CONFLICT (publication_id) DO UPDATE SET
                            published_at=excluded.published_at, level=excluded.level,
                            signals=excluded.signals, quality=excluded.quality,
@@ -653,13 +664,27 @@ class PostgresAnomalyStore:
                            error_code=NULL, attempts=0, lag_seconds=excluded.lag_seconds,
                            tail_ledger=coalesce(excluded.tail_ledger, state.tail_ledger),
                            tail_ledger_version=coalesce(excluded.tail_ledger_version, state.tail_ledger_version),
+                           episode_reactions=excluded.episode_reactions,
+                           episode_views=excluded.episode_views,
+                           discounted_reactions=NULLIF(GREATEST(
+                               COALESCE(excluded.episode_reactions, 0),
+                               COALESCE(state.account_discounted_reactions, 0)
+                           ), 0),
+                           discounted_views_full=NULLIF(GREATEST(
+                               COALESCE(excluded.episode_views, 0),
+                               COALESCE(state.discounted_views, 0)
+                           ), 0),
+                           promotion_kind=excluded.promotion_kind,
+                           promotion_meta=excluded.promotion_meta,
                            updated_at=excluded.updated_at""",
                     (item.publication_id, item.published_at, int(verdict.level), _json(signals),
                      _json(quality_payload(verdict.quality)), item.analyzed_at, item.analyzed_points,
                      item.last_point_observed_at, item.norm_version_id, _json(versions),
                      item.next_due_at, item.frozen, item.lag_seconds,
                      None if item.tail_ledger is None else _json(item.tail_ledger),
-                     None if item.tail_ledger is None else TAIL_LEDGER_VERSION))
+                     None if item.tail_ledger is None else TAIL_LEDGER_VERSION,
+                     episode_reactions, episode_views, episode_reactions, episode_views,
+                     promotion_kind, promotion_meta))
                 keys = frozenset((sign.pattern, sign.metric.value) for sign in verdict.signs)
                 kind = change_kind(before, int(verdict.level), keys)
                 if kind is None:
@@ -825,7 +850,8 @@ class PostgresAnomalyStore:
             return connection.execute(
                 """SELECT state.publication_id, publication.primary_account_id AS account_id,
                           account.platform::text AS platform, account.institution_id, state.published_at,
-                          publication.is_repost, publication.publication_type, state.tail_ledger
+                          publication.is_repost, publication.publication_type, state.tail_ledger,
+                          state.promotion_kind
                      FROM analytics.post_anomaly_state state
                      JOIN ingest.visible_publication publication ON publication.id = state.publication_id
                      JOIN catalog.visible_platform_account account ON account.id = publication.primary_account_id
@@ -913,13 +939,67 @@ class PostgresAnomalyStore:
 
     def write_view_discounts(self, discounts: Mapping[UUID, int | None]) -> None:
         """Просмотры вне суммы «без волн и всплесков»; пишутся только изменившиеся значения."""
+        if not discounts:
+            return
+        views = [None if not value else int(value) for value in discounts.values()]
         with self._factory() as connection:
             connection.execute(
-                """UPDATE analytics.post_anomaly_state state SET discounted_views = wanted.views
+                """UPDATE analytics.post_anomaly_state state
+                      SET discounted_views = wanted.views,
+                          discounted_views_full = NULLIF(GREATEST(
+                              COALESCE(state.episode_views, 0),
+                              COALESCE(wanted.views, 0)
+                          ), 0)
                      FROM unnest(%s::uuid[], %s::integer[]) AS wanted(publication_id, views)
                     WHERE state.publication_id = wanted.publication_id
-                      AND state.discounted_views IS DISTINCT FROM wanted.views""",
-                (list(discounts), list(discounts.values())))
+                      AND (state.discounted_views IS DISTINCT FROM wanted.views
+                           OR state.discounted_views_full IS DISTINCT FROM NULLIF(GREATEST(
+                               COALESCE(state.episode_views, 0),
+                               COALESCE(wanted.views, 0)
+                           ), 0))""",
+                (list(discounts), views))
+
+    def write_account_reaction_discounts(self, discounts: Mapping[UUID, int | None]) -> None:
+        """Реакции по устойчивой схеме аккаунта; пишутся только изменившиеся значения."""
+        if not discounts:
+            return
+        reactions = [None if not value else int(value) for value in discounts.values()]
+        with self._factory() as connection:
+            connection.execute(
+                """UPDATE analytics.post_anomaly_state state
+                      SET account_discounted_reactions = wanted.reactions,
+                          discounted_reactions = NULLIF(GREATEST(
+                              COALESCE(state.episode_reactions, 0),
+                              COALESCE(wanted.reactions, 0)
+                          ), 0)
+                     FROM unnest(%s::uuid[], %s::integer[]) AS wanted(publication_id, reactions)
+                    WHERE state.publication_id = wanted.publication_id
+                      AND (state.account_discounted_reactions IS DISTINCT FROM wanted.reactions
+                           OR state.discounted_reactions IS DISTINCT FROM NULLIF(GREATEST(
+                               COALESCE(state.episode_reactions, 0),
+                               COALESCE(wanted.reactions, 0)
+                           ), 0))""",
+                (list(discounts), reactions))
+
+    def read_mechanical_finding_accounts(self) -> tuple[dict[UUID, frozenset[str]], frozenset[UUID]]:
+        """Устойчивые находки аккаунтов (status = 2) и аккаунты с organized_response (status >= 1)."""
+        with self._factory() as connection:
+            rows = connection.execute(
+                """SELECT account_id, kind, status
+                     FROM analytics.account_anomaly_finding
+                    WHERE status = 2 OR (kind = 'organized_response' AND status >= 1)"""
+            ).fetchall()
+        kinds_by_account: dict[UUID, set[str]] = {}
+        organized: set[UUID] = set()
+        for row in rows:
+            account_id = row["account_id"]
+            kind = str(row["kind"])
+            if int(row["status"]) == 2:
+                kinds_by_account.setdefault(account_id, set()).add(kind)
+            if kind == "organized_response" and int(row["status"]) >= 1:
+                organized.add(account_id)
+        return ({account: frozenset(kinds) for account, kinds in kinds_by_account.items()},
+                frozenset(organized))
 
     def read_activity(self, accounts: Sequence[UUID], since: datetime, until: datetime,
                       published_since: datetime) -> dict[UUID, SiblingActivity]:

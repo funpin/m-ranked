@@ -172,3 +172,48 @@ def test_norm_floor_recheck_and_fresh_queue_on_the_real_schema(databases):
             connection.execute("UPDATE analytics.post_anomaly_state SET norm_version_id = NULL, frozen = true "
                                "WHERE norm_version_id = ANY(%s)", (versions,))
             connection.execute("DELETE FROM analytics.anomaly_norm_version WHERE id = ANY(%s)", (versions,))
+
+
+def test_worker_persists_episode_discounts_without_clobbering_nightly(databases):
+    published = datetime.now(timezone.utc) - timedelta(hours=40)
+    linear = _post(
+        databases["admin"], published,
+        lambda index: 300 if index >= 60 else max(1, int(400 / (1 + index) ** 1.3)), 150,
+    )
+    now = datetime.now(timezone.utc)
+    worker = _worker(databases, now)
+    assert worker.run_once() >= 1
+    with psycopg.connect(databases["admin"], row_factory=dict_row) as connection:
+        row = connection.execute(
+            """SELECT episode_views, episode_reactions, discounted_views, account_discounted_reactions,
+                      discounted_views_full, discounted_reactions
+                 FROM analytics.post_anomaly_state WHERE publication_id = %s""",
+            (linear,),
+        ).fetchone()
+    assert row["episode_views"] is not None and row["episode_views"] > 20_000
+    assert row["episode_reactions"] is not None and row["episode_reactions"] > 400
+    assert row["discounted_views"] is None and row["account_discounted_reactions"] is None
+    assert row["discounted_views_full"] == row["episode_views"]
+    assert row["discounted_reactions"] == row["episode_reactions"]
+
+    store = PostgresAnomalyStore(databases["worker"])
+    store.write_view_discounts({linear: 1200})
+    store.write_account_reaction_discounts({linear: 700})
+    with psycopg.connect(databases["admin"], autocommit=True) as connection:
+        connection.execute(
+            "UPDATE analytics.post_anomaly_state SET next_due_at = %s, "
+            "last_point_observed_at = last_point_observed_at - interval '3 hours' WHERE publication_id = %s",
+            (now + timedelta(minutes=1), linear),
+        )
+    _worker(databases, now + timedelta(minutes=2)).run_once()
+    with psycopg.connect(databases["admin"], row_factory=dict_row) as connection:
+        after = connection.execute(
+            """SELECT episode_views, episode_reactions, discounted_views, account_discounted_reactions,
+                      discounted_views_full, discounted_reactions
+                 FROM analytics.post_anomaly_state WHERE publication_id = %s""",
+            (linear,),
+        ).fetchone()
+    assert after["discounted_views"] == 1200
+    assert after["account_discounted_reactions"] == 700
+    assert after["discounted_views_full"] == after["episode_views"]
+    assert after["discounted_reactions"] == 700

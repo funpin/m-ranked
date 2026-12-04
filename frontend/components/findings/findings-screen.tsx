@@ -4,6 +4,7 @@ import { ArrowRight, Search, X } from "lucide-react";
 import Link from "@/components/native-link";
 import { CleanToggle } from "@/components/findings/clean-toggle";
 import { PromotionFilter } from "@/components/findings/promotion-filter";
+import { SourceFilter } from "@/components/findings/source-filter";
 import { FindingsFilterForm } from "@/components/findings/filter-form";
 import { FindingsViewTabs } from "@/components/findings/view-tabs";
 import { InstitutionPicker } from "@/components/findings/institution-picker";
@@ -92,9 +93,9 @@ export async function FindingsScreen({ raw, view, results }: {
     <PageHeader
       title="Находки"
       titleNote={anomalous
-        ? <MethodNote title="Как строится рейтинг"><p>В рейтинг входят посты периода с уровнем «выраженная аномалия» и выше. Порядок — уровень, затем доля необычного прироста: какая часть итогового значения метрики набрана в участке признака.</p><p>Это необычность счётчиков, а не доказательство накрутки: у каждого признака на странице поста названы честные объяснения.</p><p><Link href="/methodology/findings" prefetch={false} className="underline underline-offset-4">Подробнее о методике</Link></p></MethodNote>
+        ? <MethodNote title="Как строится рейтинг"><p>В рейтинг входят посты периода с уровнем «выраженная аномалия» и выше, а также посты, входящие в действующие устойчивые механические схемы аккаунта. Порядок по умолчанию — уровень и доля прироста в эпизодах; доступны также сортировки по оценкам реакций и просмотров в эпизодах.</p><p>Это статистическая необычность счётчиков, а не обвинение или доказательство нарушений: у каждого признака на странице поста названы честные объяснения.</p><p><Link href="/methodology/findings" prefetch={false} className="underline underline-offset-4">Подробнее о методике</Link></p></MethodNote>
         : <MethodNote title="Как считается индекс"><p>Индекс — взаимодействия поста на 24-м часу (у свежих — на последнем замере), делённые на типичное значение его аккаунта на том же часу за 30 дней.</p>{anomaliesVisible ? <p>Посты с выраженной аномалией не входят ни в норму, ни в выдачу.</p> : null}<p><Link href="/methodology/findings" prefetch={false} className="underline underline-offset-4">Подробнее о методике</Link></p></MethodNote>}
-      description={anomalous ? "Посты с самой необычной динамикой счётчиков: сильнейшие признаки первыми."
+      description={anomalous ? "Посты с необычной динамикой счётчиков и участники устойчивых схем аккаунта."
         : "Посты, которые сработали лучше обычного для своего аккаунта."}
       meta={page ? <span className="text-muted-foreground text-xs" title={`${formatDate(page.asOf)} · datasetRevision ${page.datasetRevision}`}>
         Обновлено {updated}<span className="block sm:inline"><span className="hidden sm:inline"> · </span>период {periodRange(page.asOf, query.period)}</span>
@@ -133,7 +134,10 @@ export async function FindingsScreen({ raw, view, results }: {
       </div>
       {anomaliesVisible && choosing && query.clean ? <input type="hidden" name="clean" value="1" /> : null}
       {anomaliesVisible && choosing && query.promotion !== "all" ? <input type="hidden" name="promotion" value={query.promotion} /> : null}
+      {anomaliesVisible && anomalous && choosing && query.source !== "all" ? <input type="hidden" name="source" value={query.source} /> : null}
     </FindingsFilterForm>
+    {anomaliesVisible && anomalous && page && !choosing
+      ? <SourceFilter key={query.source} form="findings-filters" value={query.source} /> : null}
     {anomaliesVisible && page && !choosing && (page.hiddenByFindings > 0 || query.clean)
       ? <CleanToggle key={String(query.clean)} form="findings-filters" clean={query.clean} count={page.hiddenByFindings} /> : null}
     {anomaliesVisible && page && !choosing && (query.platform === "all" || query.platform === "vk")

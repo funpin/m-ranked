@@ -206,3 +206,17 @@ def test_vk_video_reactions_ahead_of_wall_views_are_not_sign_six():
                                              DetectorContext("vk"))
     assert six("photo")
     assert six("video") == ()
+
+
+def test_confirmed_plateau_supports_new_l3_modes_and_version():
+    from anomaly_analysis.v2.detectors import joint_cliff, linear_feed, reaction_stream
+    assert levels.AGGREGATION_VERSION == "2.8.0"
+    for pat, fam, mode in (
+        (1, Family.VELOCITY, linear_feed.CONFIRMED_HOURLY_MODE),
+        (16, Family.VELOCITY, joint_cliff.CONFIRMED_CLIFF_MODE),
+        (17, Family.COMPOSITION, reaction_stream.CONFIRMED_STREAM_MODE),
+    ):
+        confirmed = replace(sign(pat, fam, 0.92), render={"plateauEvidence": mode})
+        assert level_for([confirmed]) is Level.ARTIFICIAL_ACTIVITY_SIGNS
+        weak_evidence = replace(sign(pat, fam, 0.92), render={"plateauEvidence": "other"})
+        assert level_for([weak_evidence]) is Level.PRONOUNCED_ANOMALY

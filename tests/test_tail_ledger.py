@@ -193,7 +193,38 @@ def test_version_three_ledgers_are_still_readable_without_hours():
     payload.pop("hours", None)
     old = ledger_from_payload(payload)
     assert old is not None and old.hours is None and old.early.views == 1000
-    assert build_ledger(_series(points)).payload()["v"] == 7
+    assert build_ledger(_series(points)).payload()["v"] == 8
+
+
+def test_far_window_requires_at_least_three_days_between_its_ends():
+    points = [(24 * HOUR, 1000, 30), *_daily(4 * DAY, 11, 1100, 35, 10, 0), (16 * DAY, 1300, 60)]
+    ledger = build_ledger(_series(points))
+    assert ledger.far_start is None and ledger.far_end is None and ledger.far_late is None
+    points.append((17 * DAY, 1320, 75))
+    ledger_three = build_ledger(_series(points))
+    assert ledger_three.far_start.age == 14 * DAY and ledger_three.far_end.age == 17 * DAY
+    assert ledger_three.far_late == (120, 40)
+
+
+def test_telegram_exact_through_14d_rounded_in_15_to_30d_keeps_pattern_13_and_tracks_far_rounded():
+    points = [(24 * HOUR, 400, 10), *_daily(3.5 * DAY, 10, 500, 12, 10, 6), (14 * DAY, 650, 72),
+              (20 * DAY, 1200, 76), (28 * DAY, 2000, 82)]
+    view_qualities = tuple("rounded" if v >= 1000 else "exact" for _, v, _ in points)
+    qualities = {Metric.VIEWS: view_qualities, Metric.REACTIONS: ("exact",) * len(points)}
+    series = _series(points, platform="telegram", qualities=qualities)
+    ledger = build_ledger(series)
+    assert ledger.rounded is False
+    assert ledger.far_rounded is True
+    assert ledger.payload()["farRounded"] is True
+    assert ledger_from_payload(ledger.payload()) == ledger
+    signs = _detect(series)
+    assert [sign.pattern for sign in signs] == [13]
+    # Exact posts omit farRounded from payload to keep serialization compact.
+    exact_series = _series([(24 * HOUR, 400, 10), *_daily(3.5 * DAY, 10, 500, 12, 10, 6), (14 * DAY, 650, 72),
+                            (20 * DAY, 700, 76), (28 * DAY, 800, 82)], platform="telegram")
+    exact_ledger = build_ledger(exact_series)
+    assert exact_ledger.far_rounded is False
+    assert "farRounded" not in exact_ledger.payload()
 
 
 def _old_post_with_wave(rounded=False):

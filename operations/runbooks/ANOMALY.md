@@ -472,3 +472,73 @@ MAX 06.10 12:00–18:00 UTC. Миграции нет; пробелы сбора 
 ('engagement_shift', 'night_reactions');` и прежний код. Сводки v4 прежний код
 не читает (`ledger_from_payload` ждёт v3) и пересчитает их сам; ограничение
 `0075` можно оставить — оно только шире прежнего.
+
+## Обновление v3: изоляция норм, оценки эпизодов, дальний хвост и продвижение ВК (`0099`, норма `2.3.0`)
+
+Что меняется:
+- миграция `db/migrations/0099_post_discounted_reactions_and_promotion.sql`
+  онлайн и без переписывания таблицы добавляет в `analytics.post_anomaly_state`
+  раздельные колонки владения (`episode_reactions`, `episode_views`,
+  `promotion_kind`, `promotion_meta` пишет только воркер;
+  `account_discounted_reactions` и `discounted_views` пишет только
+  `account_tail_job`), итоговые nullable-колонки `discounted_reactions` и
+  `discounted_views_full` (поддерживаются атомарно на `INSERT`/`UPDATE` в обоих
+  писателях как `NULLIF(GREATEST(...), 0)` без `GENERATED ALWAYS ... STORED`),
+  валидирует `NOT VALID` ограничения под `ShareUpdateExclusiveLock`, переносит
+  прежние ненулевые `discounted_views` и создаёт три частичных индекса с
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS` вне транзакции;
+- модель норм `NORM_MODEL_VERSION = 2.3.0` (`ALL` `ABSOLUTE_PATTERNS`,
+  `audience_offset` в `norms_job.absolutely_clean`, изоляция аккаунтов с
+  действующей механической находкой статуса 2 с исключением `organized_response`);
+- расширение детекторов (`linear_feed` постепенные и подтверждённые L3,
+  `joint_cliff` 1.1.0, `reaction_stream` 1.1.0, `early_fit` охрана второй
+  половины 24 ч, `vk_promotion.py` постовые `staircase`/`late_start`/`live_burst`);
+- реестр `tail_ledger` версии 8 (дальнее окно `farStart`/`farEnd` 14–30 суток)
+  и оценки объёма `v2/discount.py`;
+- API/UI `/findings` (`strong_lift`, `interactionP95`/`viewP95`, фильтр `source`,
+  сортировки по `discounted_reactions`/`discounted_views_full`), бейдж
+  продвижения на карточке поста и калибровка `_is_spike` в `telegram_bot`.
+
+Сборщики, перенос, колонка `discounted_views` (V1-семантика волн по стене и
+всплесков 19) и TTL не меняются.
+
+1. **Резервная копия и миграция `0099`.** Проверить свежесть дампа (`BACKUP_RESTORE.md`),
+   применить `db/migrations/0099_post_discounted_reactions_and_promotion.sql` от
+   имени владельца миграций (`SET LOCAL lock_timeout = '5s'` в транзакции
+   `ADD COLUMN` / `NOT VALID`, затем вне транзакции `VALIDATE CONSTRAINT` и
+   `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, без переписывания живой таблицы).
+2. **Остановить воркер и ночные таймеры** на время пересчёта окна:
+   `systemctl stop m-ranked-target-anomaly-analysis m-ranked-target-anomaly-norms.timer m-ranked-target-anomaly-tail.timer`.
+3. **Релиз кода** (`DEPLOY.md`): выкатить одновременно `anomaly_analysis`, `api`,
+   `frontend` и `telegram_bot` (новые эндпоинты и OpenAPI синхронизированы,
+   `NORM_MODEL_VERSION = 2.3.0`).
+4. **Пересчёт норм (`2.3.0`)** в штатном ограниченном окружении (`norms_job`):
+   `systemctl start m-ranked-target-anomaly-norms.service`.
+   Проверить по журналу и `analytics.anomaly_norm_version`, что
+   `model_version = '2.3.0'` и на каждой площадке число неизолированных
+   голосующих аккаунтов ≥ 15. Если при первом включении изоляции одна из
+   площадок ушла в `drift_review`, проверить поля `shift_mads`/`exponent_shift`
+   в `drift` и при корректности пересчёта принять вручную:
+   `UPDATE analytics.anomaly_norm_version SET status='accepted', decided_at=now() WHERE id=…`.
+5. **Перепроверка окна `--days 35` (`backfill`)** по процедуре раздела
+   «Перепроверка после смены методики» (при остановленном воркере, порциями через
+   `--max-accounts`/`--after-account`, чтобы сохранить согласованные агрегаты
+   синхронности, посчитать v3-сигналы, `episode_reactions`/`episode_views`,
+   `promotion_kind`/`promotion_meta` и `tail_ledger` версии 8).
+6. **Ночной профиль и аккаунтные оценки:** после завершения backfill запустить
+   `systemctl start m-ranked-target-anomaly-tail.service`, убедиться в журнале,
+   что рассчитаны `farTail`, `account_anomaly_finding` (включая расширенные
+   `members` `late_engagement` / `regular_reactions`), `account_discounted_reactions`
+   и `discounted_views`.
+7. **Запуск служб и пост-релизная проверка:** запустить
+   `m-ranked-target-anomaly-analysis`, `m-ranked-target-anomaly-norms.timer`,
+   `m-ranked-target-anomaly-tail.timer`. Проверить `BGTU #33249` (пометка
+   `promotion_kind = 'staircase'`, `level = 0`), выдачу `/findings` (`strong_lift`
+   и `view_index`), `/findings/anomalous?source=account_pattern`,
+   `/findings/anomalous?sort=discounted_reactions` и алерты бота (`_is_spike`).
+
+**Откат.** Скрыть отчёт — `ANOMALY_REPORT_VISIBLE=false`. Откат кода возвращает
+прежний анализатор; при возврате старого кода воркер не трогает новые колонки
+(их заполнение обнулится при следующем backfill окном). При необходимости удаления
+схемы `0099` выполнить `DROP INDEX` и `ALTER TABLE ... DROP COLUMN` из комментария
+в шапке миграции `0099`.

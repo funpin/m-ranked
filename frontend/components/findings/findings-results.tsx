@@ -103,7 +103,7 @@ export const MINE_ROW = "bg-[color-mix(in_oklch,var(--chart-2)_8%,transparent)] 
 export const MINE_CARD = "border-2 border-[var(--chart-2)] bg-[color-mix(in_oklch,var(--chart-2)_7%,var(--card))]";
 
 const INDEX_HEADERS: Partial<Record<ParsedFindingsQuery["sort"], string>> = {
-  view_index: "просмотры", comment_index: "комментарии", share_index: "репосты",
+  view_index: "просмотры", share_index: "репосты",
 };
 
 function FindingRows({ rows, query, anomaliesVisible, showInstitution, personal }: {
@@ -193,11 +193,11 @@ function IndexValue({ row, sort, prominent = false }: { row: Finding; sort: Pars
   const strong = (index.value ?? 0) >= 2;
   const text = formatIndex(index.value);
   const others = [
-    sort === "view_index" || sort === "comment_index" || sort === "share_index"
+    sort === "view_index" || sort === "share_index"
       ? `взаимодействия ${formatIndex(row.interactionIndex)}`
       : null,
     sort !== "view_index" ? `просмотры ${formatIndex(row.viewIndex)}` : null,
-    row.capabilities.comments && sort !== "comment_index" ? `комментарии ${formatIndex(row.commentIndex)}` : null,
+    row.capabilities.comments ? `комментарии ${formatIndex(row.commentIndex)}` : null,
     row.capabilities.shares && sort !== "share_index" ? `репосты ${formatIndex(row.shareIndex)}` : null,
   ].filter(Boolean).join(", ");
   const tip = index.value === null

@@ -193,13 +193,26 @@ test("findings switches to the anomalous ranking with its own sorts and keeps th
   await expect(rows.first()).toContainText("признаки искусственной активности");
   await expect(rows.first()).toContainText(/92\s%/);
   await expect(rows.first()).toContainText(/\+4\s900 просмотров/);
+  await expect(rows.nth(1)).toContainText("Повторяющийся стартовый пакет реакций");
+  await expect(rows.nth(1)).toContainText(/\+180 реакций/);
   // Доля ещё не посчитана — прочерк, а не ноль.
   await expect(rows.nth(3).getByRole("button", { name: /Доля ещё не посчитана/ })).toHaveText("—");
-  await page.locator('select[name="sort"]').selectOption("anomaly_volume");
-  await expect(page).toHaveURL(/\/findings\/anomalous\?.*sort=anomaly_volume/);
+  await page.locator('select[name="sort"]').selectOption("discounted_reactions");
+  await expect(page).toHaveURL(/\/findings\/anomalous\?.*sort=discounted_reactions/);
+  await expect(rows.first()).toContainText(/\+180 реакций/);
+  // Переключатель источника: по схеме аккаунта (включая посты L0–L1 с пилюлями).
+  const sourceFilter = page.getByTestId("findings-source-filter");
+  await sourceFilter.getByRole("radio", { name: "По схеме аккаунта" }).check({ force: true });
+  await expect(page).toHaveURL(/source=account_pattern/);
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1)).toContainText("нет признаков");
+  await expect(rows.nth(1)).toContainText("Волны просмотров по стене");
+  await sourceFilter.getByRole("radio", { name: "Все" }).check({ force: true });
+  await expect(page).not.toHaveURL(/source=/);
   await page.getByTestId("findings-view-tabs").getByRole("link", { name: "Выше нормы" }).click();
   await expect(page).not.toHaveURL(/anomalous/);
-  await expect(page.locator('select[name="sort"]')).toHaveValue("interaction_index");
+  await expect(page).not.toHaveURL(/source=/);
+  await expect(page.locator('select[name="sort"]')).toHaveValue("strong_lift");
 });
 
 test("findings shows the period window, growth curves, top reactions and per-platform sorts", async ({ page }, info) => {
@@ -213,9 +226,13 @@ test("findings shows the period window, growth curves, top reactions and per-pla
   await expect(rows.first().getByTestId("growth-sparkline")).toHaveAttribute("aria-label", /1 ч: 10 при норме 4/);
   await expect(rows.first().getByRole("button", { name: /Взаимодействия 99: .*Чаще всего: 🔥 40/ })).toBeVisible();
   const sort = page.locator('select[name="sort"]');
-  await expect(sort.locator("option")).toContainText(["Обсуждаемые"]);
+  await expect(sort).toHaveValue("strong_lift");
+  await expect(sort.locator("option")).toContainText(["Сильный взлёт", "Выше своей нормы (×)", "Охват выше нормы (×)"]);
+  await expect(sort.locator('option[value="comment_index"]')).toHaveCount(0);
+  await expect(sort.locator('option[value="erv24"]')).toHaveCount(0);
   await expect(sort.locator('option[value="share_index"]')).toHaveCount(0);
-  await page.goto("/findings?platform=max");
+  await page.goto("/findings?platform=max&sort=comment_index");
+  await expect(page.locator('select[name="sort"]')).toHaveValue("strong_lift");
   await expect(page.locator('select[name="sort"] option[value="comment_index"]')).toHaveCount(0);
   await page.goto("/findings?platform=vk&sort=share_index");
   await expect(page.locator('select[name="sort"]')).toHaveValue("share_index");

@@ -7,13 +7,15 @@ import { LevelIcon } from "@/components/anomaly-level-icon";
 import { Identity, MINE_CARD, MINE_ROW, Original, Pair, usePersonal, type Personal } from "@/components/findings/findings-results";
 import { RowLink } from "@/components/row-link";
 import { StatusPill } from "@/components/ui";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { buttonVariants } from "@/components/ui/button-variants";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { FINDING_TITLES } from "@/lib/compare-dashboard";
 import { publicationHref } from "@/lib/entity-routes";
-import { ANOMALOUS_SORT_OPTIONS, anomalyGrowthText, findingsHrefQuery, isNewSince, type ParsedFindingsQuery } from "@/lib/findings";
+import { ANOMALOUS_SORT_OPTIONS, anomalousEstimateSummary, findingsHrefQuery, isNewSince, type ParsedFindingsQuery } from "@/lib/findings";
 import { formatMetric } from "@/lib/format";
 import { queryHref } from "@/lib/params";
 import type { AnomalousFindingsPage, AnomalousPost } from "@/lib/types";
@@ -21,7 +23,12 @@ import { cn } from "@/lib/utils";
 
 const INITIAL_ROWS = 20;
 const SORT_LABELS = Object.fromEntries(ANOMALOUS_SORT_OPTIONS) as Record<string, string>;
-const LEVEL_LABELS: Record<number, string> = { 2: "выраженная аномалия", 3: "признаки искусственной активности" };
+const LEVEL_LABELS: Record<number, string> = {
+  0: "нет признаков",
+  1: "слабый сигнал",
+  2: "выраженная аномалия",
+  3: "признаки искусственной активности",
+};
 
 /** Рейтинг «Аномальные посты»: посты периода с выраженной аномалией, сильнейшие
  *  первыми. Мера — какая доля итогового значения метрики набрана в участке
@@ -77,8 +84,8 @@ function AnomalousRows({ rows, query, showInstitution, personal }: {
           className={cn("hover:bg-muted/50 focus-within:bg-muted/50 cursor-pointer", mine(row) && MINE_ROW)}>
           <TableCell className="min-w-64 whitespace-normal"><Identity row={row} showInstitution={showInstitution} badge={null} marks={marks(row)} linked /></TableCell>
           <TableCell><Level level={row.anomalyLevel} /></TableCell>
-          <TableCell><Growth row={row} /></TableCell>
-          <TableCell><Signals row={row} /></TableCell>
+          <TableCell><Growth row={row} sort={query.sort} /></TableCell>
+          <TableCell className="whitespace-normal"><Signals row={row} /></TableCell>
           <TableCell>{formatMetric(row.views)}</TableCell>
           <TableCell>{formatMetric(row.reactions)}</TableCell>
           <TableCell><Original row={row} /></TableCell>
@@ -89,7 +96,7 @@ function AnomalousRows({ rows, query, showInstitution, personal }: {
       <article key={row.publicationId} data-mine={mine(row) || undefined} className={cn("bg-card min-w-0 rounded-xl border p-4", mine(row) && MINE_CARD)}>
         <div className="flex items-start justify-between gap-3">
           <Identity row={row} showInstitution={showInstitution} badge={null} marks={marks(row)} />
-          <Growth row={row} prominent />
+          <Growth row={row} sort={query.sort} prominent />
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2"><Level level={row.anomalyLevel} /><Signals row={row} /></div>
         <dl className="mt-3 grid grid-cols-2 gap-2 text-sm">
@@ -106,38 +113,63 @@ function AnomalousRows({ rows, query, showInstitution, personal }: {
 }
 
 function Level({ level }: { level: number }) {
-  return <span className="inline-flex whitespace-nowrap"><StatusPill tone={level === 3 ? "red" : "amber"}>
+  const tone = level === 3 ? "red" : level === 0 ? "neutral" : "amber";
+  return <span className="inline-flex whitespace-nowrap"><StatusPill tone={tone}>
     <LevelIcon level={level} className="size-3.5" />{LEVEL_LABELS[level] ?? `уровень ${level}`}
   </StatusPill></span>;
 }
 
-function Growth({ row, prominent = false }: { row: AnomalousPost; prominent?: boolean }) {
-  const text = anomalyGrowthText(row.anomalyGrowth, row.anomalyShare, row.anomalyMetric, (value) => formatMetric(value));
-  const tip = text.detail
-    ? `${text.detail} пришло в участке признака — ${text.headline} итогового значения на момент анализа.`
-    : "Доля ещё не посчитана: пост проанализирован до появления этой меры и получит её при следующем анализе.";
-  return <Tooltip><TooltipTrigger render={<button type="button" className={cn("relative z-10 grid shrink-0 cursor-help justify-items-start text-left tabular-nums", prominent && "justify-items-end text-right")} aria-label={`Необычный прирост: ${tip}`} />}>
-      <span className={cn("font-bold", prominent && "font-heading text-xl")}>{text.headline}</span>
-      {text.detail ? <span className="text-muted-foreground text-xs">{text.detail}</span> : null}
+function Growth({ row, sort, prominent = false }: {
+  row: AnomalousPost; sort: ParsedFindingsQuery["sort"]; prominent?: boolean;
+}) {
+  const estimate = anomalousEstimateSummary(row, sort, (value) => formatMetric(value));
+  return <Tooltip><TooltipTrigger render={<button type="button" className={cn("relative z-10 grid shrink-0 cursor-help justify-items-start text-left tabular-nums", prominent && "justify-items-end text-right")} aria-label={`Необычный прирост: ${estimate.tooltip}`} />}>
+      <span className={cn("font-bold", prominent && "font-heading text-xl")}>{estimate.headline}</span>
+      {estimate.detail ? <span className="text-muted-foreground text-xs">{estimate.detail}</span> : null}
+      {estimate.secondary ? <span className="text-muted-foreground text-[11px]">{estimate.secondary}</span> : null}
     </TooltipTrigger>
-    <TooltipContent className="max-w-sm whitespace-normal leading-relaxed">{tip}</TooltipContent></Tooltip>;
+    <TooltipContent className="max-w-sm whitespace-normal leading-relaxed">{estimate.tooltip}</TooltipContent></Tooltip>;
+}
+
+function accountPatternLabel(kind: string): string {
+  return (FINDING_TITLES as Record<string, string>)[kind] ?? kind;
 }
 
 function Signals({ row }: { row: AnomalousPost }) {
-  if (!row.signals.length) return <span className="text-muted-foreground">—</span>;
+  const patternKinds = row.accountPatternKinds ?? [];
+  if (!row.signals.length && !patternKinds.length) return <span className="text-muted-foreground">—</span>;
   const titles = row.signals.map((signal) => signal.title);
-  return <span className="text-muted-foreground inline-flex items-center gap-1" title={titles.join("; ")} aria-label={`Признаки: ${titles.join("; ")}`} role="img">
-    {row.signals.slice(0, 4).map((signal, index) => <PatternIcon key={`${signal.pattern}-${index}`} pattern={signal.pattern} className="size-4" />)}
-    {row.signals.length > 4 ? <span className="text-xs">+{row.signals.length - 4}</span> : null}
-  </span>;
+  return <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+    {row.signals.length ? (
+      <span className="text-muted-foreground inline-flex shrink-0 items-center gap-1" title={titles.join("; ")} aria-label={`Признаки: ${titles.join("; ")}`} role="img">
+        {row.signals.slice(0, 4).map((signal, index) => <PatternIcon key={`${signal.pattern}-${index}`} pattern={signal.pattern} className="size-4" />)}
+        {row.signals.length > 4 ? <span className="text-xs">+{row.signals.length - 4}</span> : null}
+      </span>
+    ) : null}
+    {patternKinds.map((kind) => {
+      const label = accountPatternLabel(kind);
+      return <Badge key={kind} variant="outline" data-testid="anomalous-account-pattern-pill" title={`Схема аккаунта: ${label}`}
+        className="h-auto max-w-full whitespace-normal py-0.5 text-left text-[11px] font-normal leading-snug">
+        {label}
+      </Badge>;
+    })}
+  </div>;
 }
 
 function NoAnomalies({ query }: { query: ParsedFindingsQuery }) {
   const wider = query.period !== "30d";
+  const emptyTitle = query.q ? "Ничего не найдено"
+    : query.source === "account_pattern" ? "За период нет постов по устойчивой схеме аккаунта"
+      : "За период нет постов с выраженной аномалией";
+  const emptyDesc = query.source === "account_pattern"
+    ? "В этот срез попадают посты из действующих устойчивых механических схем аккаунта."
+    : query.source === "post"
+      ? "В этот срез попадают посты с уровнем «выраженная аномалия» и выше."
+      : "В рейтинг входят посты с уровнем «выраженная аномалия» и выше, а также посты по устойчивой схеме аккаунта.";
   return <Empty role="status" className="bg-card border py-10">
     <EmptyHeader>
-      <EmptyTitle><h2 className="font-heading text-lg font-semibold">{query.q ? "Ничего не найдено" : "За период нет постов с выраженной аномалией"}</h2></EmptyTitle>
-      <EmptyDescription className="text-sm">В рейтинг входят посты с уровнем «выраженная аномалия» и выше.</EmptyDescription>
+      <EmptyTitle><h2 className="font-heading text-lg font-semibold">{emptyTitle}</h2></EmptyTitle>
+      <EmptyDescription className="text-sm">{emptyDesc}</EmptyDescription>
     </EmptyHeader>
     {wider ? <EmptyContent><Link className={buttonVariants({ variant: "outline" })} prefetch={false}
       href={queryHref("/findings/anomalous", { ...findingsHrefQuery(query), period: "30d" })}>Расширить до 30 дней</Link></EmptyContent> : null}

@@ -195,3 +195,91 @@ def test_account_tail_words_match_the_module_and_the_glossary():
     for text in (*analysis.TAIL_LABELS.values(), analysis.TAIL_DISCLAIMER, analysis.TAIL_ABSTAINED,
                  *account_tail.ABSTAIN_TEXTS.values()):
         assert not any(word in text.lower() for word in FORBIDDEN), text
+
+
+def test_publication_analysis_returns_post_level_promotion_with_level_zero():
+    from datetime import datetime, timezone
+
+    moment = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    summary = ("Многодневный дневной рост просмотров 5 дн. с ночными паузами "
+               "(+19\xa0200 просм. после 1-х суток) при живых реакциях")
+    row = {
+        "level": 0, "original_level": 0, "recheck_reason": None,
+        "recheck_method_version": None, "recheck_evidence": None,
+        "signals": [],
+        "quality": {"coverage": 1, "summary": "замеры полные", "codes": [], "unanalyzable": []},
+        "analyzed_at": moment, "lag_seconds": 30, "norm_version_id": 3,
+        "detector_versions": {}, "review_status": "unreviewed",
+        "promotion_kind": "staircase",
+        "promotion_meta": {
+            "summary": summary, "days": 5, "lateViews": 19200,
+            "stopped": True, "reasons": ["staircase"],
+        },
+    }
+    body = analysis.analysis_body("99269506-1466-5e18-a215-a3db2688d786", 12, row)
+    _validate(body)
+    assert body["level"] == 0
+    assert body["promotion"]["kind"] == "staircase"
+    assert body["promotion"]["summary"] == summary
+    assert body["promotion"]["meta"]["days"] == 5
+    assert body["promotion"]["meta"]["lateViews"] == 19200
+    assert not any(word in body["promotion"]["summary"].lower() for word in FORBIDDEN)
+
+
+def test_publication_analysis_falls_back_to_account_promotion_finding():
+    from datetime import date, datetime, timezone
+
+    moment = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    row = {
+        "level": 0, "signals": [],
+        "quality": {"coverage": 1, "summary": "замеры полные", "codes": [], "unanalyzable": []},
+        "analyzed_at": moment, "lag_seconds": 30, "norm_version_id": 3,
+        "detector_versions": {}, "review_status": "unreviewed",
+        "promotion_kind": None, "promotion_meta": None,
+    }
+    finding_summary = ("У 3 пост. отмечена многодневная дневная лесенка просмотров с ночными паузами "
+                       "при живых реакциях (постов с лесенкой: 2). Пометка — контекст поста, а не уровень аномалии")
+    finding_row = {
+        "account_id": "0f0cb3a4-7b1e-5c43-9d44-1d5d0b1f5a01",
+        "account_username": "bstu_vk",
+        "kind": "promotion",
+        "platform": "vk",
+        "status": 1,
+        "window_start": date(2026, 10, 21),
+        "window_end": date(2026, 11, 20),
+        "computed_at": moment,
+        "method_version": "account-findings-v1",
+        "metrics": {
+            "title": "Похоже на продвижение или ленту",
+            "headline": "Похоже на продвижение или ленту: 3 пост.",
+            "summary": finding_summary,
+            "statusLabel": "необычный",
+            "alternatives": "Платное продвижение или рекомендации ленты.",
+            "members": 3,
+            "figure": None,
+            "posts": 3,
+            "staircasePosts": 2,
+        },
+    }
+    body = analysis.analysis_body("99269506-1466-5e18-a215-a3db2688d786", 12, row, [finding_row])
+    _validate(body)
+    assert body["promotion"] == {
+        "kind": "account_promotion",
+        "summary": finding_summary,
+        "meta": {"posts": 3, "staircasePosts": 2},
+    }
+    assert not any(word in body["promotion"]["summary"].lower() for word in FORBIDDEN)
+
+    plain = analysis.analysis_body("99269506-1466-5e18-a215-a3db2688d786", 12, row, [])
+    _validate(plain)
+    assert plain["promotion"] is None
+
+
+def test_state_and_account_levels_sql_include_post_level_promotion():
+    from api.sql import analysis as analysis_sql
+
+    state_sql = " ".join(analysis_sql.STATE.split())
+    levels_sql = " ".join(analysis_sql.ACCOUNT_LEVELS.split())
+    assert "state.promotion_kind" in state_sql
+    assert "state.promotion_meta" in state_sql
+    assert "state.promotion_kind IS NOT NULL OR publication.id IN (SELECT publication_id FROM promoted)" in levels_sql

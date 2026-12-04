@@ -28,6 +28,8 @@ COUNTER_DELAY_SECONDS = {"telegram": 15 * 60, "vk": 30 * 60, "max": 30 * 60, "ru
 # любой площадки основная волна внимания приходится на них (исследование, раздел 2).
 FIT_UNTIL_AGE = DAY
 FIT_MIN_CELLS = 8
+FIT_MIN_CLEAN_CELLS = 6
+FIT_MIN_LATE_CLEAN_CELLS = 3
 # Нижняя граница модельного разброса в лог-шкале: суточный ритм и шум
 # сбора не дают органике ложиться на кривую точнее чем на ±10 %.
 MODEL_SIGMA_FLOOR = 0.1
@@ -179,6 +181,7 @@ class DetectorContext:
     # Сдвиг времени аудитории от МСК (audience_rhythm), часы на восток; None —
     # пояс неизвестен, признаки ночи не считаются. По умолчанию — московская аудитория.
     audience_offset: int | None = 0
+    excluded_early_spans: dict[Metric, tuple[tuple[float, float], ...]] = field(default_factory=dict)
     _fits: dict = field(default_factory=dict)
 
     @property
@@ -196,9 +199,11 @@ class DetectorContext:
         return float(COUNTER_DELAY_SECONDS[self.platform])
 
     def early_fit(self, prepared: PreparedSeries, metric: Metric) -> EarlyFit | None:
-        if metric not in self._fits:
-            self._fits[metric] = _early_fit(prepared, metric, self.norm)
-        return self._fits[metric]
+        spans = self.excluded_early_spans.get(metric, ())
+        key = (metric, spans)
+        if key not in self._fits:
+            self._fits[key] = _early_fit(prepared, metric, self.norm, spans)
+        return self._fits[key]
 
     def subscriber_growth(self, start_age: float, end_age: float) -> float | None:
         """Относительный прирост подписчиков за окно; None — данных нет."""
@@ -216,7 +221,8 @@ class DetectorContext:
         return float((after - before - max(0.0, baseline)) / max(before, 1.0))
 
 
-def _early_fit(prepared: PreparedSeries, metric: Metric, norm: Norm | None) -> EarlyFit | None:
+def _early_fit(prepared: PreparedSeries, metric: Metric, norm: Norm | None,
+               excluded_spans: tuple[tuple[float, float], ...] = ()) -> EarlyFit | None:
     data = prepared.metrics.get(metric)
     if data is None or prepared.truncated_start:
         return None
@@ -227,6 +233,16 @@ def _early_fit(prepared: PreparedSeries, metric: Metric, norm: Norm | None) -> E
     keep = grid.usable & (middle < FIT_UNTIL_AGE) & (grid.rates > 0)
     if keep.sum() < FIT_MIN_CELLS:
         return None
+    if excluded_spans:
+        excluded = np.zeros(grid.rates.size, dtype=bool)
+        for span_start, span_end in excluded_spans:
+            excluded |= (grid.edges[:-1] < span_end) & (grid.edges[1:] > span_start)
+        clean_keep = keep & ~excluded
+        if (
+            clean_keep.sum() >= FIT_MIN_CLEAN_CELLS
+            and (middle[clean_keep] >= FIT_UNTIL_AGE / 2).sum() >= FIT_MIN_LATE_CLEAN_CELLS
+        ):
+            keep = clean_keep
     hours = middle[keep] / HOUR
     rates = grid.rates[keep] * HOUR
     bounds = DECAY_EXPONENT_BOUNDS
@@ -340,7 +356,7 @@ def expected_step(prepared: PreparedSeries, ages: np.ndarray) -> np.ndarray:
 def strongest(signs: Sequence[Sign]) -> list[Sign]:
     """Один участок на разных масштабах — один признак, с масштабом, где он сильнее."""
     kept: list[Sign] = []
-    for sign in sorted(signs, key=lambda item: -item.strength):
+    for sign in sorted(signs, key=lambda item: (not bool(item.render.get("plateauEvidence")), -item.strength)):
         if not any(item.metric is sign.metric and item.interval.start < sign.interval.end
                    and sign.interval.start < item.interval.end for item in kept):
             kept.append(sign)

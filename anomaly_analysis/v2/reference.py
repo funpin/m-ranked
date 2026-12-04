@@ -460,6 +460,34 @@ def cases() -> tuple[Case, ...]:
              "без реакций (поздний старт с пакетом, КБГУ, октябрь 2026).",
              Post("vk", _at(20, 11), (Wave(0, 150, 3 * HOUR, 0.6),), 4 * DAY, {V: (Ramp(26 * HOUR, 30 * HOUR, 6000),)}),
              Level.PRONOUNCED_ANOMALY, Level.ARTIFICIAL_ACTIVITY_SIGNS, (21,)),
+        Case("p01_gradual_linear_reactions_vk", "synthetic",
+             "ВК: с первого по седьмой час реакции идут ровным темпом (~18/ч, +108) на фоне "
+             "затухания просмотров и затем обрываются.",
+             Post("vk", _at(21, 10), (_vk(1500),), 2 * DAY, {R: (Ramp(1 * HOUR, 7 * HOUR, 108),)}),
+             Level.ARTIFICIAL_ACTIVITY_SIGNS, Level.ARTIFICIAL_ACTIVITY_SIGNS, (1,)),
+        Case("p01_hourly_linear_reactions_night_telegram", "synthetic",
+             "Telegram: реакции идут ровным часовым темпом (~25/ч) с 01:00 до 09:00 МСК сквозь "
+             "тихое ночное окно аудитории и затем обрываются.",
+             Post("telegram", _at(22, 18), (_tg(3000),), 3 * DAY, {R: (Ramp(7 * HOUR, 15 * HOUR, 200),)}),
+             Level.ARTIFICIAL_ACTIVITY_SIGNS, Level.ARTIFICIAL_ACTIVITY_SIGNS, (1,)),
+        Case("p16_joint_cliff_confirmed_vk", "synthetic",
+             "ВК: с часа до шести с половиной просмотры (~90/ч, +500) и лайки (~22/ч, +120) идут "
+             "ровно вместе и одновременно обрываются днём более чем в 10 раз.",
+             Post("vk", _at(23, 12), (_vk(300),), 2 * DAY,
+                  {V: (Ramp(1 * HOUR, 6.5 * HOUR, 500),), R: (Ramp(1 * HOUR, 6.5 * HOUR, 120),)}),
+             Level.ARTIFICIAL_ACTIVITY_SIGNS, Level.ARTIFICIAL_ACTIVITY_SIGNS, (16,)),
+        Case("p17_extreme_reaction_stream_telegram", "synthetic",
+             "Telegram: за два часа один вид реакции «🗿» набирает +70 почти без прочих реакций "
+             "и при нулевой доле вне окна.",
+             Post("telegram", _at(24, 11), (_tg(4000),), 2 * DAY, {R: (Ramp(1 * HOUR, 3 * HOUR, 70),)},
+                  stream_key="🗿"),
+             Level.ARTIFICIAL_ACTIVITY_SIGNS, Level.ARTIFICIAL_ACTIVITY_SIGNS, (17,)),
+        Case("p02_late_spike_after_early_pack_telegram", "synthetic",
+             "Telegram: в первые сутки участок линейной подачи реакций (+200 с 8 по 18 ч), "
+             "и на 36-м часу повторный подъём реакций (+150 за два часа).",
+             Post("telegram", _at(25, 10), (_tg(12000),), 3 * DAY,
+                  {R: (Ramp(8 * HOUR, 18 * HOUR, 200), Ramp(36 * HOUR, 38 * HOUR, 150))}),
+             Level.ARTIFICIAL_ACTIVITY_SIGNS, Level.ARTIFICIAL_ACTIVITY_SIGNS, (2,)),
         Case("honest_organic_telegram", "synthetic",
              "Telegram: органическое степенное затухание, 30 суток, шаг сбора по возрасту.",
              Post("telegram", _at(17, 9), (_tg(5200),), 30 * DAY), **HONEST),
@@ -515,6 +543,14 @@ def cases() -> tuple[Case, ...]:
              "Telegram: вечерний пост (21:30 МСК) с выраженным суточным ритмом — ночью "
              "почти стоит, утром добирает.",
              Post("telegram", _at(27, 21, 30), (_tg(5000),), 4 * DAY, rhythm=0.7), **HONEST),
+        Case("honest_siberian_morning_organic_vk", "synthetic",
+             "ВК: утренний пост сибирской аудитории (04:00 МСК / 08:00 местного времени) "
+             "с естественным степенным затуханием без искусственного плато.",
+             Post("vk", _at(29, 4), (_vk(10000),), 5 * DAY), **HONEST),
+        Case("honest_large_organic_early_vk", "synthetic",
+             "ВК: крупный органический пост (~80 000 просмотров) с быстрым ранним откликом, "
+             "пропорциональным просмотрам.",
+             Post("vk", _at(30, 12), (_vk(80000),), 5 * DAY), **HONEST),
     )
 
 

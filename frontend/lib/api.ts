@@ -231,6 +231,7 @@ export function createApiClient(options: ApiClientOptions = {}) {
         direction: input.direction, group: input.group, q: q || undefined,
         ...(input.clean ? { clean: "1" as const } : {}),
         ...(input.promotion && input.promotion !== "all" ? { promotion: input.promotion } : {}),
+        ...(input.source && input.source !== "all" ? { source: input.source } : {}),
         limit: Math.min(50, Math.max(1, input.limit ?? 50)),
         ...(input.cursor ? { cursor: input.cursor } : {}),
       } } }).then(unwrap);

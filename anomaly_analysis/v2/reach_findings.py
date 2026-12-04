@@ -127,7 +127,7 @@ PROMOTION_LATE_SHARE = 0.05
 PROMOTION_LATE_MIN_VIEWS = 2_000
 PROMOTION_STAIR_DAYS = 4
 PROMOTION_STAIR_MIN_VIEWS = 150
-PROMOTION_STAIR_DECAY = (0.45, 0.95)
+PROMOTION_STAIR_DECAY = (0.35, 1.05)
 PROMOTION_STAIR_NIGHT = 0.20
 PROMOTION_REASON_MIN_POSTS = 15
 PROMOTION_REASON_SHARE = 0.15
@@ -337,33 +337,101 @@ def _post_day_index(post: LedgerPost, day: str) -> int:
     return (date.fromisoformat(day) - post.published_at.astimezone(MOSCOW).date()).days
 
 
-def _promotion_days(items: Sequence[LedgerPost], start: date,
-                    computed_for: date) -> dict[UUID, list[tuple[int, str, int, int, float, float]]]:
-    """Сутки постов аккаунта, похожие на продвижение: (k, дата, просмотры, реакции, превышение,
-    ожидаемые реакции при отклике аккаунта)."""
+def _day_stats(
+    items: Sequence[LedgerPost],
+) -> tuple[dict[int, list[int]], dict[int, list[int]], dict[int, list[float]], dict[int, int], dict[int, float]]:
     views_by_k: dict[int, list[int]] = {}
     totals: dict[int, list[int]] = {}
+    shares_by_k: dict[int, list[float]] = {}
     for post in items:
+        early_views = post.ledger.early.views if post.ledger.early is not None and post.ledger.early.views > 0 else 0
         for day, views, reactions, _ in post.ledger.days:
             k = _post_day_index(post, day)
             views_by_k.setdefault(k, []).append(views)
             pair = totals.setdefault(k, [0, 0])
             pair[0] += views
             pair[1] += reactions
+            if early_views > 0:
+                shares_by_k.setdefault(k, []).append(views / early_views)
     base = {k: sorted(values)[len(values) // 2] for k, values in views_by_k.items()
             if len(values) >= PROMOTION_MIN_BASE_POSTS}
     response = {k: pair[1] / pair[0] for k, pair in totals.items() if pair[0] > 0}
+    return views_by_k, totals, shares_by_k, base, response
+
+
+def _platform_day_baselines(
+    stats_by_account: Mapping[UUID, tuple[dict[int, list[int]], dict[int, list[int]], dict[int, list[float]], dict[int, int], dict[int, float]]],
+    target: UUID,
+) -> tuple[dict[int, float], dict[int, float]]:
+    medians_by_k: dict[int, list[float]] = {}
+    counts_by_k: dict[int, int] = {}
+    resp_counts_by_k: dict[int, int] = {}
+    resp_by_k: dict[int, list[float]] = {}
+    for account, (views_by_k, totals, shares_by_k, _, _) in stats_by_account.items():
+        if account == target:
+            continue
+        for k, values in shares_by_k.items():
+            counts_by_k[k] = counts_by_k.get(k, 0) + len(values)
+            ordered = sorted(values)
+            medians_by_k.setdefault(k, []).append(ordered[len(ordered) // 2])
+        for k, pair in totals.items():
+            if pair[0] > 0:
+                resp_counts_by_k[k] = resp_counts_by_k.get(k, 0) + len(views_by_k.get(k, ()))
+                resp_by_k.setdefault(k, []).append(pair[1] / pair[0])
+    platform_share = {
+        k: float(sorted(values)[len(values) // 2])
+        for k, values in medians_by_k.items()
+        if counts_by_k.get(k, 0) >= PROMOTION_MIN_BASE_POSTS
+    }
+    platform_response = {
+        k: float(sorted(values)[len(values) // 2])
+        for k, values in resp_by_k.items()
+        if resp_counts_by_k.get(k, 0) >= PROMOTION_MIN_BASE_POSTS
+    }
+    return platform_share, platform_response
+
+
+def _promotion_days(
+    items: Sequence[LedgerPost],
+    start: date,
+    computed_for: date,
+    *,
+    platform_share: Mapping[int, float] | None = None,
+    platform_response: Mapping[int, float] | None = None,
+) -> dict[UUID, list[tuple[int, str, int, int, float, float]]]:
+    """Сутки постов аккаунта, похожие на продвижение: (k, дата, просмотры, реакции, превышение,
+    ожидаемые реакции при отклике аккаунта или площадки)."""
+    _, _, _, own_base, own_response = _day_stats(items)
+    response: dict[int, float] = {}
+    if platform_response:
+        response.update({k: float(value) for k, value in platform_response.items()})
+    response.update(own_response)
     night_limit = _promotion_night_limit(items)
     found: dict[UUID, list[tuple[int, str, int, int, float, float]]] = {}
     for post in items:
+        early_views = post.ledger.early.views if post.ledger.early is not None and post.ledger.early.views > 0 else 0
         days = []
         for day, views, reactions, night in post.ledger.days:
             k = _post_day_index(post, day)
-            if (k not in base or views < PROMOTION_MIN_VIEWS or not start <= date.fromisoformat(day) < computed_for
-                    or views < PROMOTION_EXCESS * max(base[k], 1) or night > night_limit * views):
+            own_k = float(own_base[k]) if k in own_base else None
+            expected_platform_k = (
+                early_views * float(platform_share[k])
+                if early_views > 0 and platform_share and k in platform_share
+                else None
+            )
+            if own_k is not None and expected_platform_k is not None:
+                base_k = min(own_k, expected_platform_k)
+            elif own_k is not None:
+                base_k = own_k
+            elif expected_platform_k is not None:
+                base_k = expected_platform_k
+            else:
                 continue
-            # Ожидаемые реакции на эти просмотры при отклике аккаунта того же возраста.
-            days.append((k, day, views, reactions, views / max(base[k], 1), response.get(k, 0.0) * views))
+            if (views < PROMOTION_MIN_VIEWS or not start <= date.fromisoformat(day) < computed_for
+                    or views < PROMOTION_EXCESS * max(base_k, 1.0) or night > night_limit * views):
+                continue
+            # Ожидаемые реакции на эти просмотры при отклике аккаунта (или площадки, если своего нет).
+            days.append((k, day, views, reactions, views / max(base_k, 1.0), response.get(k, 0.0) * views))
         if days:
             found[post.publication_id] = days
     return found
@@ -406,10 +474,12 @@ def _strong_run(run: list) -> bool:
 
 def promotion_reasons(post: LedgerPost, *, stair_night_limit: float = PROMOTION_STAIR_NIGHT) -> frozenset[str]:
     """Почему пост похож на продвижение или рекомендации: необычная форма при живых реакциях (ADR-019)."""
-    if post.platform not in PROMOTION_PLATFORMS or post.publication_type in EARLY_EXCLUDED_TYPES:
+    if post.platform not in PROMOTION_PLATFORMS or post.publication_type in EARLY_EXCLUDED_TYPES or post.is_repost:
         return frozenset()
     ledger, reasons = post.ledger, set()
     decoupled = ledger.burst is not None and ledger.burst[0] == "decoupled"
+    if post.promotion_kind in ("staircase", "late_start", "live_burst") and not decoupled:
+        reasons.add(post.promotion_kind)
     early, final = ledger.marks.get("h6"), ledger.marks.get("h72")
     if early and final and final.views >= PROMOTION_LATE_MIN_VIEWS and early.views < PROMOTION_LATE_SHARE * final.views and not decoupled:
         reasons.add("late_start")
@@ -492,8 +562,15 @@ def promotion_findings(posts: Sequence[LedgerPost], computed_for: date,
     start = computed_for - timedelta(days=WINDOW_DAYS)
     by_account = {account: [post for post in items if post.platform in PROMOTION_PLATFORMS and post.ledger.days]
                   for account, items in _own(posts, computed_for).items()}
-    candidates = {account: _promotion_days(items, start, computed_for)
-                  for account, items in by_account.items() if items}
+    stats_by_account = {account: _day_stats(items) for account, items in by_account.items() if items}
+    candidates = {}
+    for account, items in by_account.items():
+        if not items:
+            continue
+        p_share, p_resp = _platform_day_baselines(stats_by_account, account)
+        candidates[account] = _promotion_days(
+            items, start, computed_for, platform_share=p_share, platform_response=p_resp,
+        )
     # Сутки, когда «продвижение» видно у половины аккаунтов площадки, — событие
     # площадки (обновление счётчиков), а не аккаунта.
     busy: dict[str, int] = {}
@@ -504,7 +581,17 @@ def promotion_findings(posts: Sequence[LedgerPost], computed_for: date,
     vk_posts = {account: [post for post in items if post.platform in PROMOTION_PLATFORMS]
                 for account, items in _own(posts, computed_for).items() if items[0].platform in PROMOTION_PLATFORMS}
     by_reason = _reason_findings(vk_posts, subscribers or {})
+    responses = [value for items in vk_posts.values() if (value := _median_response(items)) is not None]
+    typical_response = sorted(responses)[len(responses) // 2] if responses else 0.0
+    post_promoted = {
+        account: [
+            post for post in items
+            if post.promotion_kind is not None and not post.is_repost and post.publication_type not in EARLY_EXCLUDED_TYPES
+        ]
+        for account, items in vk_posts.items()
+    }
     result = []
+    seen_accounts: set[UUID] = set()
     for account, found in candidates.items():
         members, days_all, views_in, reactions_in, excesses = set(), set(), 0, 0, []
         reasoned = by_reason.pop(account, None)
@@ -529,13 +616,43 @@ def promotion_findings(posts: Sequence[LedgerPost], computed_for: date,
         if reasoned is not None:
             members |= set(reasoned["members"])
             metrics.update({key: value for key, value in reasoned.items() if key != "members"})
-            metrics["posts"] = len(members)
+        promoted_items = post_promoted.get(account, ())
+        if promoted_items:
+            members |= {post.publication_id for post in promoted_items}
+            metrics["postPromoted"] = len(promoted_items)
+        metrics["posts"] = len(members)
+        seen_accounts.add(account)
         result.append(AccountFinding(account, by_account[account][0].platform, "promotion", 1, start, computed_for,
                                      metrics, tuple(sorted(members, key=str))))
     for account, reasoned in by_reason.items():
-        metrics = {**{key: value for key, value in reasoned.items() if key != "members"}, "posts": len(reasoned["members"])}
+        members = set(reasoned["members"])
+        metrics = {**{key: value for key, value in reasoned.items() if key != "members"}}
+        promoted_items = post_promoted.get(account, ())
+        if promoted_items:
+            members |= {post.publication_id for post in promoted_items}
+            metrics["postPromoted"] = len(promoted_items)
+        metrics["posts"] = len(members)
+        seen_accounts.add(account)
         result.append(AccountFinding(account, vk_posts[account][0].platform, "promotion", 1, start, computed_for,
-                                     metrics, tuple(sorted(reasoned["members"], key=str))))
+                                     metrics, tuple(sorted(members, key=str))))
+    for account, promoted_items in post_promoted.items():
+        if account in seen_accounts:
+            continue
+        staircases = [post for post in promoted_items if post.promotion_kind == "staircase"]
+        if len(staircases) < 2:
+            continue
+        own_response = _median_response(vk_posts[account])
+        if typical_response > 0 and own_response is not None and own_response > PROMOTION_MAX_RESPONSE * typical_response:
+            continue
+        metrics = {
+            "posts": len(promoted_items),
+            "postPromoted": len(promoted_items),
+            "staircasePosts": len(staircases),
+        }
+        result.append(AccountFinding(
+            account, vk_posts[account][0].platform, "promotion", 1, start, computed_for,
+            metrics, tuple(sorted((post.publication_id for post in promoted_items), key=str)),
+        ))
     return result
 
 
@@ -687,11 +804,15 @@ def summary(finding: AccountFinding) -> str:
         return (f"Связь реакций с просмотрами между {data['posts']} постами — {data['correlation']:g} при "
                 f"{data['cohortMedian']:g} у типичного аккаунта площадки. Отдельный признак слабый: разные форматы постов "
                 "тоже находят разную аудиторию")
-    if finding.kind == "promotion":
+    if finding.kind == "promotion" and "firstDay" in data:
         return (f"У {data['posts']} пост. в {data['days']} дн. ({_day(data['firstDay'])}–{_day(data['lastDay'])}) "
                 f"просмотров в {data['excessMedian']:g} раза больше, чем у постов аккаунта того же возраста, "
                 f"по суточному ритму аудитории и почти без реакций: +{_number(data['views'])} просмотров, "
                 f"{_number(data['reactions'])} реакций. Пометка — контекст поста, а не уровень аномалии")
+    if finding.kind == "promotion":
+        return (f"У {data['posts']} пост. отмечена многодневная дневная лесенка просмотров с ночными паузами "
+                f"при живых реакциях (постов с лесенкой: {data['staircasePosts']}). "
+                "Пометка — контекст поста, а не уровень аномалии")
     if finding.kind == "early_response":
         return (f"У {data['early']} из {data['posts']} постов за {WINDOW_DAYS} дней на первом замере, в первые "
                 f"полчаса, реакций было не меньше {_percent(data['ratio'])} просмотров (медиана — "
@@ -716,8 +837,10 @@ def headline(finding: AccountFinding) -> str:
         return f"Связь реакций с просмотрами {data['correlation']:g}"
     if finding.kind == "promotion" and "reach" in data:
         return f"Охват выше ожидаемого в {data['reachRatio']:g} раза: {data['posts']} пост."
-    if finding.kind == "promotion":
+    if finding.kind == "promotion" and "days" in data:
         return f"Похоже на продвижение: {data['posts']} пост. за {data['days']} дн."
+    if finding.kind == "promotion":
+        return f"Похоже на продвижение или ленту: {data['posts']} пост."
     if finding.kind == "early_response":
         return f"Реакций не меньше {_percent(data['ratio'])} просмотров в первые полчаса у {_percent(data['share'])} постов"
     if finding.kind == "level3_share":

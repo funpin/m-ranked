@@ -40,12 +40,12 @@ export const OPERATION_TEXT: Record<string, OperationText> = {
   },
   getFindings: {
     section: "overview", title: "Находки: выше нормы",
-    text: "Раздел «Выше нормы» страницы /findings: посты, сработавшие лучше обычного для своего аккаунта, с индексом к норме на возрасте до 24 часов. Все вузы или один вуз, группировка по вузам, скрытие аккаунтов с устойчивыми находками (clean=1), курсор.",
+    text: "Раздел «Выше нормы» страницы /findings: посты, сработавшие лучше обычного для своего аккаунта, с индексом к норме на возрасте до 24 часов и сортировкой по умолчанию «Сильный взлёт» (strong_lift). Все вузы или один вуз, группировка по вузам, скрытие аккаунтов с устойчивыми находками (clean=1), курсор.",
     example: "/api/v1/findings?platform=vk&period=7d&limit=20",
   },
   getAnomalousFindings: {
     section: "overview", title: "Находки: аномальные посты",
-    text: "Раздел «Аномальные посты» (страница /findings/anomalous): посты периода с выраженной аномалией (уровни 2–3), упорядоченные по уровню и доле необычного прироста — какая часть итогового значения набрана в участке признака. Те же фильтры, что у «Выше нормы».",
+    text: "Раздел «Аномальные посты» (страница /findings/anomalous): посты периода с выраженной аномалией (уровни 2–3) и участники устойчивых механических схем аккаунта (фильтр source: all, post, account_pattern), с оценками реакций и просмотров в эпизодах и сортировками по объёму и доле прироста. Те же фильтры, что у «Выше нормы».",
     example: "/api/v1/findings/anomalous?platform=vk&period=7d&limit=20",
   },
   getComparisonDashboard: {
@@ -95,7 +95,7 @@ export const OPERATION_TEXT: Record<string, OperationText> = {
   },
   getAccountTailProfile: {
     section: "accounts", title: "Отклик на старые публикации",
-    text: "Доля реакций на просмотры постов в возрасте 4–14 суток относительно первых суток — в сравнении с другими аккаунтами площадки за 28 суток. Уровень null — метод воздержался, причина в abstainReason.",
+    text: "Доля реакций на просмотры постов в возрасте 4–14 суток и дальнего окна 14–30 суток (farTail) относительно первых суток — в сравнении с другими аккаунтами площадки по постам за 4–30 суток. Уровень null — метод воздержался, причина в abstainReason.",
     example: "/api/v1/accounts/{uuid}/tail-profile",
   },
   getAccountAnomalyFindings: {
@@ -120,7 +120,7 @@ export const OPERATION_TEXT: Record<string, OperationText> = {
   },
   getPublicationAnomalyAnalysis: {
     section: "publications", title: "Анализ динамики публикации",
-    text: "Итоговый уровень, исходный уровень до контекстной проверки, признаки и качество данных. Поля recheckReason и recheckMethodVersion заполняются только после пересмотра. Пост без анализа — уровень null и статус pending.",
+    text: "Итоговый уровень, исходный уровень до контекстной проверки, признаки, качество данных и контекст продвижения или ленты ВК (promotion). Поля recheckReason и recheckMethodVersion заполняются только после пересмотра. Пост без анализа — уровень null и статус pending.",
     example: "/api/v1/publications/{uuid}/anomaly-analysis",
   },
   getRatingForecastMonths: {

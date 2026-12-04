@@ -109,7 +109,7 @@ def test_daily_breadth_is_described_with_its_denominator():
     metrics = _by_id(profiles(posts, accounts, COMPUTED_FOR))[UUID(int=94)].metrics
     [entry] = [item for item in metrics["days"] if item["day"] == day]
     assert entry["observed"] >= entry["active"] > 0 and entry["reactions"] == entry["active"]
-    assert len(metrics["days"]) == 21 and metrics["windowEnd"] == (END - timedelta(days=1)).date().isoformat()
+    assert len(metrics["days"]) == 28 and metrics["windowEnd"] == (END - timedelta(days=1)).date().isoformat()
     assert isinstance(END, datetime)
 
 
@@ -133,7 +133,8 @@ def test_nightly_job_writes_reach_findings_with_the_others():
         read_finding_ledgers=lambda start, end: [], read_late_members=lambda accounts, start, end: {},
         read_latest_subscribers=lambda accounts, since: {}, read_synchrony_events=lambda start, end: [], read_post_levels=lambda start, end: levels,
         write_account_findings=lambda found, version: written.update(found=found, version=version),
-        write_view_discounts=lambda discounts: written.update(discounts=discounts))
+        write_view_discounts=lambda discounts: written.update(discounts=discounts),
+        write_account_reaction_discounts=lambda discounts: written.update(reaction_discounts=discounts))
     run_findings(store, date(2026, 10, 8))
     assert written["version"] == "account-findings-v8"
     (finding,) = [item for item in written["found"] if item.kind == "level3_share"]
@@ -151,6 +152,93 @@ def test_nightly_job_does_not_publish_the_unconfirmed_rhythm_finding(monkeypatch
     store = SimpleNamespace(
         read_finding_ledgers=lambda start, end: [], read_late_members=lambda accounts, start, end: {},
         read_latest_subscribers=lambda accounts, since: {}, read_synchrony_events=lambda start, end: [], read_post_levels=lambda start, end: [],
-        write_account_findings=lambda found, version: None, write_view_discounts=lambda discounts: None)
+        write_account_findings=lambda found, version: None, write_view_discounts=lambda discounts: None,
+        write_account_reaction_discounts=lambda discounts: None)
     account_tail_job.run_findings(store, date(2026, 10, 8))
     assert called == []
+
+
+def test_far_tail_one_day_spike_is_unusual_not_persistent_and_small_far_cohort_does_not_abstain():
+    def far_post(account: int, age: int, *, far_reactions: int, growth_days=()) -> PostLedger:
+        published = END - timedelta(days=age)
+        covered = tuple((published + timedelta(days=offset)).date().isoformat()
+                        for offset in range(5, min(age, 30))
+                        if published + timedelta(days=offset + 1) <= END)
+        has_far = age >= 17
+        ledger = TailLedger(
+            Point(DAY, 1000, 30), Point(4 * DAY, 1100, 31), Point(min(age, 14) * DAY, 1200, 32),
+            covered=covered, growth={day: 2 for day in covered if day in growth_days},
+            far_start=Point(14 * DAY, 1200, 32) if has_far else None,
+            far_end=Point(min(age, 29) * DAY, 1300, 32 + far_reactions) if has_far else None,
+        )
+        return PostLedger(UUID(int=account * 1000 + age), UUID(int=account), "max", published, ledger)
+
+    # 20 cohort accounts have eligible 14-30d ledgers; account 98 has one far-tail archive day -> status 1.
+    posts, accounts = [], {}
+    for acc in range(1, 21):
+        accounts[UUID(int=acc)] = "max"
+        posts += [far_post(acc, age, far_reactions=1 + acc % 2) for age in range(4, 30)]
+    one_day = {(END - timedelta(days=2)).date().isoformat()}
+    accounts[UUID(int=98)] = "max"
+    posts += [far_post(98, age, far_reactions=30, growth_days=one_day) for age in range(4, 30)]
+    result = _by_id(profiles(posts, accounts, COMPUTED_FOR))
+    assert result[UUID(int=98)].status == 1
+
+    # When fewer than MIN_COHORT accounts have 14-30d ledgers, 4-14d still evaluates cleanly with farTail cohort=None.
+    small_far_posts, small_far_accounts = _cohort(size=16)
+    small_far_posts += [far_post(1, age, far_reactions=40, growth_days=one_day) for age in range(18, 28)]
+    small_res = _by_id(profiles(small_far_posts, small_far_accounts, COMPUTED_FOR))
+    assert small_res[UUID(int=1)].abstain_reason is None
+    assert small_res[UUID(int=1)].metrics["farTail"]["cohort"] is None
+
+    # A post rounded only in 14-30d (far_rounded=True, rounded=False) still counts in roundedPosts.
+    rounded_far = PostLedger(
+        UUID(int=777), UUID(int=2), "max", END - timedelta(days=20),
+        TailLedger(Point(DAY, 400, 10), Point(4 * DAY, 500, 12), Point(14 * DAY, 650, 13),
+                   rounded=False, far_start=Point(14 * DAY, 650, 13), far_end=Point(20 * DAY, 1200, 15),
+                   far_rounded=True),
+    )
+    rounded_res = _by_id(profiles(small_far_posts + [rounded_far], small_far_accounts, COMPUTED_FOR))
+    assert rounded_res[UUID(int=2)].metrics["roundedPosts"] == 1
+
+
+def test_nightly_job_writes_account_reaction_discounts_for_status2_findings():
+    from datetime import timezone
+    from types import SimpleNamespace
+    from anomaly_analysis.account_tail_job import run_findings
+    from anomaly_analysis.v2.account_tail import AccountTailProfile
+
+    computed_for = date(2026, 10, 8)
+    published_base = datetime(2026, 9, 10, 9, tzinfo=timezone.utc)
+    rows = []
+    for index in range(20):
+        ledger = TailLedger(
+            Point(DAY, 600, 64), None, None,
+            marks={"h2": Point(2 * 3600, 200, 60), "h24": Point(DAY, 600, 64)},
+        )
+        rows.append({
+            "publication_id": UUID(int=1000 + index),
+            "account_id": UUID(int=1),
+            "platform": "max",
+            "institution_id": None,
+            "published_at": published_base + timedelta(days=1, hours=24 * index),
+            "is_repost": False,
+            "publication_type": "post",
+            "tail_ledger": ledger.payload(),
+        })
+    written = {}
+    store = SimpleNamespace(
+        read_finding_ledgers=lambda start, end: rows,
+        read_late_members=lambda accounts, start, end: {},
+        read_latest_subscribers=lambda accounts, since: {},
+        read_synchrony_events=lambda start, end: [],
+        read_post_levels=lambda start, end: [],
+        write_account_findings=lambda found, version: written.update(found=found),
+        write_view_discounts=lambda discounts: written.update(view_discounts=discounts),
+        write_account_reaction_discounts=lambda discounts: written.update(reaction_discounts=discounts),
+    )
+    profiles_list = [AccountTailProfile(UUID(int=1), "max", computed_for, 0, None, {"cohort": {"median": 0.2}})]
+    run_findings(store, computed_for, profiles_list)
+    assert all(val is None for val in written["view_discounts"].values())
+    assert len(written["reaction_discounts"]) == 20
+    assert all(val == 58 for val in written["reaction_discounts"].values())

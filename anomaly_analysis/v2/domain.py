@@ -221,6 +221,9 @@ class PostVerdict:
     norm_version: int | None = None
     # Исход всплеска просмотров для сводки поста: (исход, доля, просмотры, −log₁₀ p).
     burst: tuple[str, float, int, float] | None = None
+    episode_reactions: int | None = None
+    episode_views: int | None = None
+    promotion: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "level", Level(self.level))
@@ -228,3 +231,9 @@ class PostVerdict:
         object.__setattr__(self, "detector_versions", MappingProxyType(dict(self.detector_versions)))
         if self.level is not Level.NONE and not self.signs:
             raise ValueError("a non-zero level needs at least one sign")
+        if self.episode_reactions is not None and self.episode_reactions < 0:
+            raise ValueError("episode_reactions must be non-negative")
+        if self.episode_views is not None and self.episode_views < 0:
+            raise ValueError("episode_views must be non-negative")
+        if self.promotion is not None:
+            object.__setattr__(self, "promotion", MappingProxyType(dict(self.promotion)))
