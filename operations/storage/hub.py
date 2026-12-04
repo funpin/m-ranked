@@ -188,6 +188,45 @@ def clean_samples(report: Mapping[str, Any], now: float) -> list[dict[str, Any]]
     return result
 
 
+MAX_TRANSFERS = 64
+MAX_TRANSFER_FIELDS = 16
+
+
+def _clean_transfers(value: Any) -> dict[str, Any]:
+    """Ограничить структуру transfers: словарь до 64 записей с примитивными значениями."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for raw_key, raw_item in list(value.items())[:MAX_TRANSFERS]:
+        if not isinstance(raw_key, str) or not raw_key:
+            continue
+        key = raw_key[:80]
+        if isinstance(raw_item, dict):
+            entry: dict[str, Any] = {}
+            for field_key, field_val in list(raw_item.items())[:MAX_TRANSFER_FIELDS]:
+                if not isinstance(field_key, str) or not field_key:
+                    continue
+                fk = field_key[:40]
+                if isinstance(field_val, bool):
+                    entry[fk] = field_val
+                elif isinstance(field_val, (int, float)):
+                    num = _number(field_val)
+                    if num is not None:
+                        entry[fk] = num
+                elif isinstance(field_val, str):
+                    entry[fk] = field_val[:200]
+            cleaned[key] = entry
+        elif isinstance(raw_item, bool):
+            cleaned[key] = raw_item
+        elif isinstance(raw_item, (int, float)):
+            num = _number(raw_item)
+            if num is not None:
+                cleaned[key] = num
+        elif isinstance(raw_item, str):
+            cleaned[key] = raw_item[:200]
+    return cleaned
+
+
 def _clean_report(report: Mapping[str, Any]) -> dict[str, Any]:
     metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
     numeric = {key: metrics.get(key) for key in (
@@ -201,7 +240,7 @@ def _clean_report(report: Mapping[str, Any]) -> dict[str, Any]:
     inventory = report.get("inventory") if isinstance(report.get("inventory"), list) else []
     files = [{"name": str(item.get("name"))[:200], "size": int(item.get("size") or 0)}
              for item in inventory[:2000] if isinstance(item, dict)]
-    return {"metrics": numeric, "units": units, "files": files, "transfers": report.get("transfers") or {},
+    return {"metrics": numeric, "units": units, "files": files, "transfers": _clean_transfers(report.get("transfers")),
             "processes": _clean_processes(report.get("processes"))}
 
 

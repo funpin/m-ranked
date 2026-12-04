@@ -227,7 +227,11 @@ class VkClient:
             filter="owner",
         )
         items = response.get("items", []) if isinstance(response, dict) else []
-        return [parse_vk_post(item) for item in items if not item.get("is_pinned")]
+        # Закреплённые записи не отсекаем здесь: свежие закреплённые публикации
+        # (анонсы, приёмная кампания) должны попадать в мониторинг, а старые
+        # закреплённые посты старше окна слежения уже отфильтровываются в
+        # PostgresCollectorRepository._without_stale_discoveries.
+        return [parse_vk_post(item) for item in items]
 
     async def posts(self, post_ids: list[str]) -> list[VkPost]:
         """Refresh exact counters for already known posts outside wall.get's first page."""

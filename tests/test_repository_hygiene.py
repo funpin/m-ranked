@@ -24,11 +24,33 @@ def test_templates_are_allowed_but_runtime_secrets_and_dumps_are_not_tracked() -
         if not (ROOT / path).exists():
             continue
         name = Path(path).name.casefold()
-        if name.endswith(".env") and not name.endswith(".env.example"):
+        if (name == ".env" or name.startswith(".env.") or name.endswith(".env")) and not name.endswith(".example"):
             forbidden.append(path)
         if name.endswith(BLOCKED_SUFFIXES) or "private-key" in name:
             forbidden.append(path)
     assert forbidden == []
+
+
+def test_workflow_docker_images_are_pinned_by_digest() -> None:
+    """Образы контейнеров, указанные в workflow, должны быть закреплены sha256-digest-ом."""
+    unpinned: list[str] = []
+    digest_re = re.compile(r"@sha256:[0-9a-f]{64}$")
+    for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for lineno, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            env_image = re.match(r"^(?:[A-Z0-9_]*IMAGE|image):\s*['\"]?([^\s'\"]+)['\"]?", stripped)
+            if env_image:
+                ref = env_image.group(1)
+                if not ref.startswith("$") and not digest_re.search(ref):
+                    unpinned.append(f"{workflow.name}:{lineno}: {ref}")
+            pull_match = re.search(r"\bdocker\s+pull\s+([^\s'\"]+)", stripped)
+            if pull_match:
+                ref = pull_match.group(1)
+                if not ref.startswith("$") and not digest_re.search(ref):
+                    unpinned.append(f"{workflow.name}:{lineno}: {ref}")
+    assert unpinned == []
 
 
 def test_every_workflow_action_is_pinned_to_a_commit() -> None:

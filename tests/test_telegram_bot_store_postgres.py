@@ -97,6 +97,9 @@ def test_telegram_bot_role_is_nologin_with_exact_grants(connection):
     crud = {"SELECT", "INSERT", "UPDATE", "DELETE"}
     expected = {("ops_and_admin", name): crud for name in BOT_TABLES}
     expected[("ops_and_admin", "host_sample")] = {"SELECT"}
+    expected[("ops_and_admin", "server_node")] = {"SELECT"}
+    expected[("ops_and_admin", "server_node_sample")] = {"SELECT"}
+    expected[("ingest", "collection_run")] = {"SELECT"}
     assert tables == expected
     sequences = [row["relname"] for row in connection.execute(
         "SELECT relname FROM (SELECT c.oid, c.relname FROM pg_class c WHERE c.relkind = 'S' OFFSET 0) s "

@@ -8,7 +8,11 @@ export interface PublicResponseCache {
   load(key: string[], tags: string[], produce: () => Promise<PublicRepresentation>): Promise<PublicRepresentation>;
 }
 
-const PUBLIC_DOMAINS = /^\/api\/v1\/(overview|statistics|findings|compare(?:\/candidates)?|institutions\/\d+(?:\/accounts)?|accounts\/\d+(?:\/publications)?|publications\/\d+(?:\/history)?)$/;
+const ENTITY_ID = "(?:\\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
+const PUBLIC_DOMAINS = new RegExp(
+  `^/api/v1/(overview|statistics|findings(?:/anomalous)?|compare(?:/(?:candidates|dashboard))?|site/summary|rating/(?:forecast|clean|own)(?:/months)?|sitemap(?:/publications/\\d+)?|institutions/\\d+(?:/accounts)?|accounts/${ENTITY_ID}(?:/publications)?|publications/${ENTITY_ID}(?:/history)?)$`,
+  "i",
+);
 
 /**
  * Как долго один и тот же снимок обслуживает читателей.

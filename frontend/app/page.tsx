@@ -12,6 +12,7 @@ import {
 import { ScrollChrome } from "@/components/landing/scroll-chrome";
 import { landingFontVariables } from "./fonts/landing-fonts";
 import { api } from "@/lib/api";
+import { anomalyReportVisible } from "@/lib/anomaly-visibility";
 import { publicOrigin } from "@/lib/deployment";
 import { KNOWN_PLATFORMS, corridorModel, landingDashboard, phoneSummary, platformsFromSummary, type SiteSummary } from "@/lib/landing";
 
@@ -57,29 +58,33 @@ async function PhoneScreen() {
   return data ? <PhoneDashboard {...phoneSummary(data)} /> : null;
 }
 
-async function RhythmCharts() {
+async function RhythmCharts({ anomaliesVisible }: { anomaliesVisible: boolean }) {
   const data = await dashboard();
-  return data ? <LandingRhythm data={data} /> : <ChartUnavailable />;
+  return data ? <LandingRhythm data={data} anomaliesVisible={anomaliesVisible} /> : <ChartUnavailable />;
 }
 
 const chartFallback = (height: number) => <Skeleton className="w-full rounded-lg" style={{ height }} aria-label="График загружается" role="status" />;
 
 /** Главная: что делает проект, как устроен сбор и где всё проверить. */
 export default async function HomePage() {
+  const anomaliesVisible = anomalyReportVisible();
   const site = await summary();
   // Без сводки площадки всё равно перечислены — просто без числа аккаунтов.
   const platforms: LandingPlatform[] = site
     ? platformsFromSummary(site)
     : Object.keys(KNOWN_PLATFORMS).map((platform) => ({ platform, accounts: null }));
+  const sections = anomaliesVisible
+    ? LANDING_SECTIONS
+    : LANDING_SECTIONS.filter((section) => section.id !== "landing-analysis");
   return (
     <div className="landing" style={landingFontVariables} data-testid="landing">
-      <ScrollChrome sections={LANDING_SECTIONS} />
+      <ScrollChrome sections={sections} />
       <Hero platforms={platforms} />
       {site && <Stats summary={site} />}
       <Platforms platforms={platforms} phone={<PhoneShowcase><Suspense fallback={null}><PhoneScreen /></Suspense></PhoneShowcase>} />
       <Pipeline chart={<Suspense fallback={chartFallback(340)}><Reach /></Suspense>} />
-      <Rhythm chart={<Suspense fallback={chartFallback(380)}><RhythmCharts /></Suspense>} />
-      <Analysis corridor={<LazyCorridor model={corridorModel()} />} />
+      <Rhythm anomaliesVisible={anomaliesVisible} chart={<Suspense fallback={chartFallback(380)}><RhythmCharts anomaliesVisible={anomaliesVisible} /></Suspense>} />
+      {anomaliesVisible ? <Analysis corridor={<LazyCorridor model={corridorModel()} />} /> : null}
       <Verify summary={site} origin={publicOrigin().origin} />
       <Closing />
       <LandingFooter />

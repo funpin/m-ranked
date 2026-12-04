@@ -262,25 +262,29 @@ def test_not_modified_is_ignored():
     assert _run(go) is None
 
 
-@pytest.mark.parametrize("response", [
-    fail(403, "Forbidden: bot was blocked by the user"),
-    fail(400, "Bad Request: chat not found"),
+@pytest.mark.parametrize(("chat_id", "response"), [
+    (42, fail(403, "Forbidden: bot was blocked by the user")),
+    (-500, fail(400, "Bad Request: chat not found")),
 ])
-def test_forbidden_raises_bot_blocked(response):
+def test_forbidden_raises_bot_blocked(chat_id, response):
     recorder = Recorder(response)
 
     async def go():
         async with _client(recorder) as client:
-            await client.send_message(42, "x")
+            await client.send_message(chat_id, "x")
 
     with pytest.raises(BotBlocked) as raised:
         _run(go)
-    assert raised.value.chat_id == 42
+    assert raised.value.chat_id == chat_id
     assert isinstance(raised.value, TelegramError)
 
 
-def test_cannot_initiate_is_not_blocked():
-    recorder = Recorder(fail(403, "Forbidden: bot can't initiate conversation with a user"))
+@pytest.mark.parametrize("response", [
+    fail(403, "Forbidden: bot can't initiate conversation with a user"),
+    fail(400, "Bad Request: chat not found"),
+])
+def test_cannot_initiate_is_not_blocked(response):
+    recorder = Recorder(response)
 
     async def go():
         async with _client(recorder) as client:
@@ -412,26 +416,27 @@ def test_send_photo_by_file_id():
     assert body == {"chat_id": 5, "photo": "file-id-1", "caption": "подпись", "parse_mode": "HTML"}
 
 
-@pytest.mark.parametrize(("response", "error"), [
-    (fail(403, "Forbidden: bot was blocked by the user"), BotBlocked),
-    (fail(400, "Bad Request: chat not found"), BotBlocked),
-    (fail(403, "Forbidden: bot can't initiate conversation with a user"), CannotInitiate),
-    (fail(400, "Bad Request: wrong file identifier"), TelegramError),
+@pytest.mark.parametrize(("chat_id", "response", "error"), [
+    (42, fail(403, "Forbidden: bot was blocked by the user"), BotBlocked),
+    (-500, fail(400, "Bad Request: chat not found"), BotBlocked),
+    (42, fail(400, "Bad Request: chat not found"), CannotInitiate),
+    (42, fail(403, "Forbidden: bot can't initiate conversation with a user"), CannotInitiate),
+    (42, fail(400, "Bad Request: wrong file identifier"), TelegramError),
 ])
 @pytest.mark.parametrize("photo", [PNG, "file-id-1"])
-def test_send_photo_errors_like_send_message(response, error, photo):
+def test_send_photo_errors_like_send_message(chat_id, response, error, photo):
     recorder = Recorder(response)
 
     async def go():
         async with _client(recorder) as client:
-            await client.send_photo(42, photo, "x")
+            await client.send_photo(chat_id, photo, "x")
 
     with pytest.raises(error) as raised:
         _run(go)
     if error is TelegramError:
         assert not isinstance(raised.value, (BotBlocked, CannotInitiate))
     else:
-        assert raised.value.chat_id == 42
+        assert raised.value.chat_id == chat_id
 
 
 def test_send_photo_upload_retries_after_429_with_same_file():

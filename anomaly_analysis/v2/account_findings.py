@@ -58,6 +58,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from uuid import UUID
 
 from .audience_rhythm import account_rhythm
+from .series import NOT_AUDIENCE_TYPES
 from .tail_ledger import MOSCOW, Point, TailLedger
 
 METHOD_VERSION = "account-findings-v8"
@@ -242,6 +243,10 @@ def _reach():
     return reach_findings
 
 
+def _views_ratio_unreliable(post: LedgerPost) -> bool:
+    return post.publication_type in NOT_AUDIENCE_TYPES.get(post.platform, ())
+
+
 def pack_ratio(ledger: TailLedger) -> tuple[float, int, int, int, int] | None:
     """Во сколько раз доля реакций в первые 2 или 6 ч выше доли за остаток суток; None — мало данных."""
     day = ledger.marks.get("h24")
@@ -273,7 +278,7 @@ def findings(posts: Iterable[LedgerPost], computed_for: date,
     start = computed_for - timedelta(days=WINDOW_DAYS)
     by_account: dict[UUID, list[LedgerPost]] = {}
     for post in posts:
-        if start <= post.published_at.date() < computed_for:
+        if start <= post.published_at.astimezone(MOSCOW).date() < computed_for:
             by_account.setdefault(post.account_id, []).append(post)
     result: list[AccountFinding] = []
     pack_cohort = _cohort(by_account, _pack_stats, "median")
@@ -353,7 +358,7 @@ def findings(posts: Iterable[LedgerPost], computed_for: date,
             # по сводке доля поздних реакций хотя бы вдвое выше ранней (в том
             # числе округлённые счётчики Telegram, где признак поста не ставится).
             from_ledgers = [post.publication_id for post in by_account.get(account, ())
-                            if _late_member(post.ledger)]
+                            if not _views_ratio_unreliable(post) and _late_member(post.ledger)]
             members = tuple(dict.fromkeys([*(late_members or {}).get(account, ()), *from_ledgers]))
             result.append(AccountFinding(account, platform, "late_engagement", 2, start, computed_for,
                                          dict(metrics), members))
@@ -374,7 +379,8 @@ def _late_member(ledger: TailLedger) -> bool:
 
 
 def _pack_stats(items: Sequence[LedgerPost], min_posts: int = PACK_MIN_POSTS) -> dict[str, Any] | None:
-    rows = [(post.publication_id, value) for post in items if (value := pack_ratio(post.ledger)) is not None]
+    rows = [(post.publication_id, value) for post in items
+            if not _views_ratio_unreliable(post) and (value := pack_ratio(post.ledger)) is not None]
     if len(rows) < min_posts:
         return None
     ratios = [value[0] for _, value in rows]
@@ -510,7 +516,8 @@ def _wave_stats(items: Sequence[LedgerPost], events: Iterable[SynchronyEvent], s
 def _shift_stats(items: Sequence[LedgerPost]) -> dict[str, Any] | None:
     """Лучший срез: наибольшие рост медианы R72/V72 после даты и отделимость при сопоставимых просмотрах."""
     rows = sorted(((post.published_at.astimezone(MOSCOW).date(), post.publication_id, mark.reactions, mark.views)
-                   for post in items if not post.is_repost and (mark := post.ledger.marks.get("h72")) is not None
+                   for post in items if not post.is_repost and not _views_ratio_unreliable(post)
+                   and (mark := post.ledger.marks.get("h72")) is not None
                    and mark.views >= SHIFT_MIN_VIEWS), key=lambda row: (row[0], str(row[1])))
     if len(rows) < SHIFT_MIN_BEFORE + SHIFT_MIN_AFTER:
         return None
@@ -584,7 +591,9 @@ def _h72_erv(post: LedgerPost) -> float | None:
 
 
 def _median_erv(items: Sequence[LedgerPost]) -> float | None:
-    values = [value for post in items if not post.is_repost and (value := _h72_erv(post)) is not None]
+    values = [value for post in items
+              if not post.is_repost and not _views_ratio_unreliable(post)
+              and (value := _h72_erv(post)) is not None]
     return median(values) if values else None
 
 
@@ -603,19 +612,25 @@ def _organized_base(by_account: Mapping[UUID, Sequence[LedgerPost]]) -> dict[str
             for platform, values in ervs.items()}
 
 
-def _workday_wave_days(items: Sequence[LedgerPost], events: Iterable[SynchronyEvent]) -> int:
+def _workday_waves(items: Sequence[LedgerPost], events: Iterable[SynchronyEvent]) -> tuple[int, set[UUID]]:
     rhythm = account_rhythm(post.ledger for post in items)
     if rhythm is None or not rhythm.clock_known:
-        return 0
+        return 0, set()
     by_hour: dict[datetime, set[UUID]] = {}
     for event in events:
         by_hour.setdefault(event.hour, set()).add(event.publication_id)
     days = set()
+    members: set[UUID] = set()
     for hour, posts in by_hour.items():
         moment = hour.astimezone(MOSCOW)
         if len(posts) >= ORGANIZED_WAVE_POSTS and ORGANIZED_HOURS[0] <= (moment.hour + rhythm.offset_hours) % 24 <= ORGANIZED_HOURS[1]:
             days.add(moment.date())
-    return len(days)
+            members |= posts
+    return len(days), members
+
+
+def _workday_wave_days(items: Sequence[LedgerPost], events: Iterable[SynchronyEvent]) -> int:
+    return _workday_waves(items, events)[0]
 
 
 def _organized_stats(items: Sequence[LedgerPost], events: Iterable[SynchronyEvent],
@@ -626,23 +641,33 @@ def _organized_stats(items: Sequence[LedgerPost], events: Iterable[SynchronyEven
         return None
     known = [post.ledger.comments72 for post in own if post.ledger.comments72 is not None]
     comments = median(known) if known else 0.0
-    wave_days = _workday_wave_days(own, events)
-    high = sum(post.ledger.burst is not None and post.ledger.burst[1] >= ORGANIZED_HIGH_SHARE for post in own)
-    checks = (comments >= ORGANIZED_MIN_COMMENTS and base["comments"] <= ORGANIZED_PLATFORM_COMMENTS,
-              wave_days >= ORGANIZED_WAVE_DAYS, high >= ORGANIZED_HIGH_POSTS)
-    if sum(checks) < ORGANIZED_NEEDED:
+    wave_days, wave_members = _workday_waves(own, events)
+    burst_members = {post.publication_id for post in own
+                     if post.ledger.burst is not None and post.ledger.burst[1] >= ORGANIZED_HIGH_SHARE}
+    high = len(burst_members)
+    comments_ok = comments >= ORGANIZED_MIN_COMMENTS and base["comments"] <= ORGANIZED_PLATFORM_COMMENTS
+    waves_ok = wave_days >= ORGANIZED_WAVE_DAYS
+    high_ok = high >= ORGANIZED_HIGH_POSTS
+    if sum((comments_ok, waves_ok, high_ok)) < ORGANIZED_NEEDED:
         return None
+    member_ids: set[UUID] = set()
+    if comments_ok:
+        member_ids |= {post.publication_id for post in own if (post.ledger.comments72 or 0) >= ORGANIZED_MIN_COMMENTS}
+    if waves_ok:
+        member_ids |= wave_members
+    if high_ok:
+        member_ids |= burst_members
     return {"posts": len(own), "erv": round(erv, 4), "cohortErv": round(base["erv"], 4),
             "ervRatio": round(erv / base["erv"], 2), "comments": comments, "workdayWaveDays": wave_days,
             "highResponseBursts": high,
-            "members": [post.publication_id for post in own
-                        if (post.ledger.comments72 or 0) >= ORGANIZED_MIN_COMMENTS]}
+            "members": [post.publication_id for post in own if post.publication_id in member_ids]}
 
 
 def _night_stats(items: Sequence[LedgerPost], night_start: int | None = None,
                  min_reactions: int = NIGHT_MIN_REACTIONS) -> dict[str, Any] | None:
     """Доли позднего прироста реакций и просмотров в ночь аудитории; None — мало данных или нет ночи."""
-    posts = [post for post in items if not post.is_repost and post.ledger.hours is not None]
+    posts = [post for post in items
+             if not post.is_repost and not _views_ratio_unreliable(post) and post.ledger.hours is not None]
     views, reactions = [0] * 24, [0] * 24
     for post in posts:
         for hour in range(24):
@@ -705,8 +730,8 @@ def _halves(items: Sequence[LedgerPost]) -> tuple[list[LedgerPost], list[LedgerP
 def _halves_by_time(items: Sequence[Any], start: date, end: date) -> tuple[list[Any], list[Any]]:
     """Посты первой и второй половины окна по дате публикации (по 15 суток)."""
     middle = start + (end - start) / 2
-    return ([post for post in items if post.published_at.date() < middle],
-            [post for post in items if post.published_at.date() >= middle])
+    return ([post for post in items if post.published_at.astimezone(MOSCOW).date() < middle],
+            [post for post in items if post.published_at.astimezone(MOSCOW).date() >= middle])
 
 
 def _public(stats: Mapping[str, Any]) -> dict[str, Any]:

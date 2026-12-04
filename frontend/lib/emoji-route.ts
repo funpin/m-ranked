@@ -3,6 +3,7 @@ const CACHE_CONTROL = "public, max-age=2592000, immutable";
 const NOT_FOUND_DETAIL = "Реакция не найдена";
 // Временный отказ API (Telegram недоступен) помнится не дольше часа.
 const NOT_FOUND_MAX_AGE_SECONDS = 3600;
+const MAX_EMOJI_BYTES = 2_000_000;
 const ALLOWED_MEDIA_TYPES = new Set([
   "image/webp",
   "image/png",
@@ -46,21 +47,56 @@ export function createEmojiRoute(options: EmojiRouteOptions = {}) {
     if (upstream.status !== 200 || upstream.body === null) return internalError();
 
     const contentType = normalizedMediaType(upstream.headers.get("content-type"));
-    const headers = new Headers({
-      "Cache-Control": CACHE_CONTROL,
-      "Content-Type": contentType,
-    });
     const contentLength = upstream.headers.get("content-length");
     if (contentLength !== null && /^[0-9]+$/.test(contentLength)) {
       const byteLength = Number(contentLength);
-      if (!Number.isSafeInteger(byteLength) || byteLength > 2_000_000) return internalError();
-      headers.set("Content-Length", contentLength);
+      if (!Number.isSafeInteger(byteLength) || byteLength > MAX_EMOJI_BYTES) {
+        await upstream.body.cancel();
+        return internalError();
+      }
     }
-    return new Response(upstream.body, {
+    const payload = await readBoundedBytes(upstream.body, MAX_EMOJI_BYTES);
+    if (payload === null) return internalError();
+    const headers = new Headers({
+      "Cache-Control": CACHE_CONTROL,
+      "Content-Type": contentType,
+      "Content-Length": String(payload.byteLength),
+      "X-Content-Type-Options": "nosniff",
+    });
+    return new Response(payload, {
       status: 200,
       headers,
     });
   };
+}
+
+async function readBoundedBytes(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
 }
 
 function normalizedBaseUrl(value: string): URL {
@@ -102,6 +138,7 @@ function fixedTextResponse(body: string, status: number, contentType: string,
   const headers = new Headers({
     "Content-Length": String(new TextEncoder().encode(body).byteLength),
     "Content-Type": contentType,
+    "X-Content-Type-Options": "nosniff",
   });
   if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
   return new Response(body, { status, headers });

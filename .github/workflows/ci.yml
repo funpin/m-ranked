@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y gawk jq
+      - run: sudo apt-get update && sudo apt-get install -y gawk jq redis-server
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
@@ -83,24 +83,75 @@ jobs:
             "SELECT to_regclass('analytics.site_summary') IS NOT NULL AND \
                     to_regclass('analytics.bounded_poll_growth_daily') IS NOT NULL AND \
                     to_regclass('analytics.publication_history_page') IS NOT NULL")" = t
-      - name: Anomaly worker and public API against disposable PostgreSQL roles
+      - name: Python gates with disposable PostgreSQL databases, Redis and protected release-fixture directory
         run: |
           set -euo pipefail
           container="$(docker compose -f infra/compose.yaml ps -q postgres)"
-          db=mranked_anomaly_it
-          docker exec "$container" createdb -U mranked_bootstrap "$db"
-          trap 'docker exec "$container" dropdb -U mranked_bootstrap --force "$db"' EXIT
-          for migration in db/migrations/*.sql; do
-            docker exec "$container" psql -U mranked_bootstrap -d "$db" \
-              --no-psqlrc -v ON_ERROR_STOP=1 -f "/m-ranked-schema/${migration##*/}" >/dev/null
+          dbs=(mranked_pytest_it mranked_findings_it mranked_bot_it mranked_anomaly_it overview_it)
+          redis_pid=""
+          cleanup_ci() {
+            if [ -n "$redis_pid" ]; then
+              kill "$redis_pid" 2>/dev/null || true
+            fi
+            for db in "${dbs[@]}"; do
+              docker exec "$container" dropdb -U mranked_bootstrap --if-exists --force "$db" >/dev/null 2>&1 || true
+            done
+          }
+          trap cleanup_ci EXIT
+
+          # Клонируем готовую мигрированную базу mranked; короткий повтор защищает от
+          # пересечения с 5-секундным healthcheck контейнера PostgreSQL.
+          clone_db() {
+            local target="$1"
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if docker exec "$container" createdb -U mranked_bootstrap -T mranked "$target" 2>/dev/null; then
+                docker exec "$container" psql -U mranked_bootstrap -d "$target" --no-psqlrc -v ON_ERROR_STOP=1 -c \
+                  "ALTER DATABASE \"$target\" SET timezone TO 'UTC';
+                   GRANT CONNECT ON DATABASE \"$target\" TO migration_owner, api_read, api_write_admin, collector_ingest, backup, maintenance, analytics_worker, outbox_worker, telegram_bot;" >/dev/null
+                return 0
+              fi
+              sleep 1
+            done
+            docker exec "$container" createdb -U mranked_bootstrap -T mranked "$target"
+            docker exec "$container" psql -U mranked_bootstrap -d "$target" --no-psqlrc -v ON_ERROR_STOP=1 -c \
+              "ALTER DATABASE \"$target\" SET timezone TO 'UTC';
+               GRANT CONNECT ON DATABASE \"$target\" TO migration_owner, api_read, api_write_admin, collector_ingest, backup, maintenance, analytics_worker, outbox_worker, telegram_bot;" >/dev/null
+          }
+
+          for db in mranked_pytest_it mranked_findings_it mranked_bot_it mranked_anomaly_it; do
+            clone_db "$db"
           done
-          export MRANKED_ANOMALY_TEST_ADMIN_DSN="postgresql://mranked_bootstrap:${POSTGRES_SUPERUSER_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/$db"
-          export MRANKED_ANOMALY_TEST_WORKER_DSN="postgresql://analytics_worker:${ANALYTICS_WORKER_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/$db"
-          export MRANKED_ANOMALY_TEST_API_DSN="postgresql://api_read:${API_READ_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/$db"
-          .venv/bin/pytest -q tests/test_anomaly_store_postgres.py \
-            tests/test_anomaly_worker_postgres.py tests/test_anomaly_norms_job_postgres.py
-      - name: Python gates with a protected release-fixture directory
-        run: |
+          # overview_it — пустая база без миграций: тест строит собственный макет схемы чтения.
+          docker exec "$container" createdb -U mranked_bootstrap overview_it
+
+          redis-server --bind 127.0.0.1 --port 6379 --save "" --appendonly no --loglevel warning &
+          redis_pid="$!"
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            redis-cli -h 127.0.0.1 -p 6379 ping >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          redis-cli -h 127.0.0.1 -p 6379 ping | grep -qx PONG
+
+          export MRANKED_TEST_POSTGRES_ADMIN_DSN="postgresql://mranked_bootstrap:${POSTGRES_SUPERUSER_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_pytest_it"
+          export MRANKED_TEST_POSTGRES_DSN="postgresql://collector_ingest:${COLLECTOR_INGEST_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_pytest_it"
+          export MRANKED_TEST_PACKED_ADMIN_DSN="$MRANKED_TEST_POSTGRES_ADMIN_DSN"
+          export MRANKED_TEST_STORAGE_MAINTENANCE_DSN="postgresql://maintenance:${MAINTENANCE_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_pytest_it"
+          export MRANKED_TEST_METRICS_MONITOR_DSN="postgresql://backup:${BACKUP_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_pytest_it"
+          export MRANKED_TEST_METRICS_APPLICATION_DSN="$MRANKED_TEST_STORAGE_MAINTENANCE_DSN"
+          export MRANKED_FINDINGS_TEST_DSN="postgresql://mranked_bootstrap:${POSTGRES_SUPERUSER_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_findings_it"
+          export MRANKED_OVERVIEW_TEST_DSN="postgresql://mranked_bootstrap:${POSTGRES_SUPERUSER_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/overview_it"
+          export MRANKED_TEST_TELEGRAM_BOT_DSN="postgresql://mranked_bootstrap:${POSTGRES_SUPERUSER_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_bot_it"
+          export MRANKED_TEST_TELEGRAM_BOT_DESTRUCTIVE=1
+          export MRANKED_ANOMALY_TEST_ADMIN_DSN="postgresql://mranked_bootstrap:${POSTGRES_SUPERUSER_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_anomaly_it"
+          export MRANKED_ANOMALY_TEST_WORKER_DSN="postgresql://analytics_worker:${ANALYTICS_WORKER_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_anomaly_it"
+          export MRANKED_ANOMALY_TEST_API_DSN="postgresql://api_read:${API_READ_DB_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/mranked_anomaly_it"
+          export API_WRITE_ADMIN_DB_HOST=127.0.0.1
+          export API_WRITE_ADMIN_DB_PORT="${POSTGRES_PORT}"
+          export API_WRITE_ADMIN_DB_USER=api_write_admin
+          export API_WRITE_ADMIN_DB_NAME=mranked_pytest_it
+          export MRANKED_TEST_REDIS_URL="redis://127.0.0.1:6379/0"
+
           # Provenance tests validate every ancestor's permissions; /tmp is
           # world-writable and cannot represent a protected release root.
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /opt/m-ranked-ci-tests

@@ -40,7 +40,9 @@ PLATFORM_NAMES = {"telegram": "Telegram", "vk": "ВКонтакте", "max": "MA
 PLATFORM_BUTTONS = (("telegram", "ТГ"), ("vk", "ВК"), ("max", "MAX"), ("rutube", "Рутуб"))
 PUBLICATION_TYPES = {"text": "текст", "photo": "фото", "album": "альбом", "video": "видео"}
 # Страница поста на нашем сайте: /publications/<uuid публикации>.
-SITE_ORIGIN = "https://m.funpin.ru"
+SITE_ORIGIN = "https://m.funpin.org"
+# Порог «выше нормы» совпадает с api.findings.FINDING_MIN_INDEX (1.5).
+ABOVE_NORM_MIN_INDEX = 1.5
 _PUBLICATION_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PERIOD_BUTTONS = (("1d", "Сутки"), ("7d", "Неделя"), ("30d", "Месяц"))
 MONTHS = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
@@ -213,12 +215,13 @@ def post_head(item: dict[str, Any]) -> str:
     return f"{_platform_icon(item.get('platform'))} {_post_link(item)}"
 
 
-def site_line(item: dict[str, Any]) -> str | None:
+def site_line(item: dict[str, Any], site_origin: str = SITE_ORIGIN) -> str | None:
     """Отдельная строка со ссылкой на разбор поста у нас; без uuid строки нет."""
     publication = item.get("publicationId")
     if not isinstance(publication, str) or not _PUBLICATION_UUID.fullmatch(publication):
         return None
-    return f'{icon("logo")} <a href="{SITE_ORIGIN}/publications/{publication}">Разбор на сайте</a>'
+    origin = site_origin.rstrip("/")
+    return f'{icon("logo")} <a href="{esc(origin)}/publications/{publication}">Разбор на сайте</a>'
 
 
 ENGAGEMENT = (("reactions", ("реакция", "реакции", "реакций")),
@@ -279,13 +282,22 @@ def _mixed_list(items: list[dict[str, Any]], count: int, our_id: int | None,
     return lines
 
 
+def _is_above_norm(item: dict[str, Any]) -> bool:
+    index = item.get("interactionIndex")
+    return (
+        isinstance(index, (int, float))
+        and not isinstance(index, bool)
+        and index >= ABOVE_NORM_MIN_INDEX
+    )
+
+
 def _own_list(items: list[dict[str, Any]], platform: str, count: int) -> list[str]:
     """Посты одного вуза плоским списком в порядке площадок, без подзаголовков.
 
-    API в режиме вуза отдаёт все его посты; пост без индекса (у счёта мало
-    истории для нормы) выше нормы не считается. Площадку, где у вуза постов
-    нет вовсе, не рисуем, если её не просили явно; где есть, но выше нормы
-    ни одного — одна строка «выше нормы постов нет».
+    API в режиме вуза отдаёт все его посты; выше нормы считаются только посты
+    с индексом не ниже ABOVE_NORM_MIN_INDEX (как на странице «Находки»).
+    Площадку, где у вуза постов нет вовсе, не рисуем, если её не просили явно;
+    где есть, но выше нормы ни одного — одна строка «выше нормы постов нет».
     """
     lines: list[str] = []
     wanted = PLATFORM_ORDER if platform == "all" else (platform,)
@@ -293,7 +305,7 @@ def _own_list(items: list[dict[str, Any]], platform: str, count: int) -> list[st
         present = [item for item in items if item.get("platform") == code]
         if not present and platform == "all":
             continue
-        above = [item for item in present if item.get("interactionIndex") is not None]
+        above = [item for item in present if _is_above_norm(item)]
         if not above:
             lines.append(f"{icon(code)} <i>выше нормы постов нет</i>")
             continue
