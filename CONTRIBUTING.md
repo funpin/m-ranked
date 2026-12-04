@@ -7,7 +7,9 @@
 | `api/` | FastAPI public/admin API |
 | `collector_target/` | PostgreSQL ingestion pipeline |
 | `collector_runtime/` | provider clients and parsers used by collectors |
-| `anomaly_analysis/` | anomaly worker |
+| `transfer_ingest/` | mTLS receiver for collector batches and node-agent hub (Profile B) |
+| `anomaly_analysis/` | anomaly worker, norm/tail/context-recheck jobs |
+| `telegram_bot/` | operational and digest Telegram bot |
 | `db/migrations/` | ordered declarative PostgreSQL bootstrap |
 | `frontend/` | Next.js application and browser tests |
 | `contracts/` | frozen OpenAPI specification and generated client |
@@ -64,10 +66,21 @@ The ruleset cannot say *from which* branch a PR may come, so
 workflow, to judge itself more leniently. `.github/`, `operations/deploy/`
 and `operations/github/` are listed in `.github/CODEOWNERS`, so GitHub asks
 their owners for review, but since 2026-11-12 neither ruleset requires that
-approval (owner's decision: one person must be able to ship). Read such diffs
-before merging; ordinary task PRs need no review.
-(`pull_request_target` is not an option: it always runs the default branch's
-workflow, and GitHub disables it for public repositories by default.)
+approval (owner's decision: one person must be able to ship without
+self-approval deadlock). Read such diffs carefully before merging; ordinary
+task PRs need no review.
+
+Compensating controls for this solo-owner model:
+- `tests/test_repository_hygiene.py` asserts that security gates stay in
+  `ci.yml`, `release-gates.yml`, and `deploy.yml`, that every GitHub Action is
+  pinned to a commit SHA, and that workflow/Dockerfile base images are pinned
+  to `@sha256:` digests.
+- Production deployment (`deploy.yml`) still requires explicit approval in the
+  GitHub `production` environment, verifies artifact provenance (`gh
+  attestation verify`) and SHA-256, and invokes server-side `deploy-release`
+  through a forced SSH command.
+- (`pull_request_target` is not an option: it always runs the default branch's
+  workflow, and GitHub disables it for public repositories by default.)
 
 ## Checks
 
@@ -77,8 +90,8 @@ it changes in the workflow, not in the repository settings.
 | Check | Workflow | Runs on | Contents |
 |---|---|---|---|
 | `branch-policy` | `policy.yml` | every PR | source/target branch and title |
-| `develop-gate` | `ci.yml` | PRs into `develop` and `main`, pushes | schema and migrations on PostgreSQL, all Python tests, frontend lint/types/unit/build, secrets in new commits |
-| `release-gate` | `release-gates.yml` | PRs into `main`, pushes to `main`, nightly, manual | browser e2e and the packaged site, Python 3.11 production environments, built images with Trivy, dependency audit, SAST, secrets across history, SBOM |
+| `develop-gate` | `ci.yml` | PRs into `develop` and `main`, pushes | schema and migrations on PostgreSQL, Python unit + PostgreSQL integration suites (on disposable databases `mranked_pytest_it`, `mranked_findings_it`, `mranked_bot_it`, `mranked_anomaly_it`, `overview_it`) and local Redis cache tests, frontend lint/types/unit/build, secrets in new commits |
+| `release-gate` | `release-gates.yml` | PRs into `main`, pushes to `main`, nightly, manual | browser e2e and the packaged site, Python 3.11 production environments, all four built images (`api`, `collector`, `anomaly`, `web`) with smoke checks, Trivy and SBOM, dependency audit with VEX validation, SAST, secrets across history |
 
 The two tiers are separate workflows on purpose: GitHub counts a skipped job
 as passed, so a light run must never be able to satisfy the release check.
@@ -91,14 +104,16 @@ release PR is blocked by them.
    (the next version after the latest tag; N counts from 0 within the month).
 2. Merging it runs `release.yml`: the version comes from the PR title, the
    artifact is the commit tree plus the standalone site built in the
-   production Node image, with build provenance; then the tag and the GitHub
-   Release with generated notes.
+   digest-pinned production Node image, with build provenance; then the tag
+   and the GitHub Release with generated notes.
 3. `deploy.yml` waits for a reviewer in the `production` environment, checks
    the provenance and SHA-256, and calls `deploy-release` on Server 2 through a
-   forced SSH command. The server script refuses, before switching, a release
-   with unapplied migrations or changed systemd/nginx/env files unless the
-   run says they were reviewed (`apply_migrations`, `config_reviewed`); after
-   switching it checks health and the new build id and rolls back on failure.
+   forced SSH command. Before creating `.venv` or executing any code from the
+   release archive, the server script checks for changed systemd/nginx/env
+   files, unapplied or `-- deploy: manual` migrations, and backup freshness,
+   stopping unless matching flags (`apply_migrations`, `config_reviewed`) are
+   supplied; smoke imports run as unprivileged `m-ranked-api`. After switching
+   it checks health and the new build id and rolls back on failure.
 4. Rollback: run `Deploy` with the previous version. Migrations are never
    rolled back, so they must be expand-only: the previous code keeps working
    on the new schema. A migration that needs manual steps carries a line

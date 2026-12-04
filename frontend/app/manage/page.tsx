@@ -81,8 +81,8 @@ export default async function ManagePage({ searchParams }: { searchParams: Promi
         <p className="text-muted-foreground mt-2 text-sm">{meta.description}</p>
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        {/* Мониторинг — каждые 15 с, каталог — каждые 30 с. */}
-        <LiveRefresh intervalMs={tab === "channels" ? 30_000 : 15_000} />
+        {/* Мониторинг обновляется автоматически; каталог обновляется после команд без фонового SSR-перерендера. */}
+        {tab !== "channels" ? <LiveRefresh intervalMs={15_000} /> : null}
         {counts !== undefined ? <div className="bg-muted flex items-baseline gap-2 rounded-full px-4 py-2 text-xs [&>b]:text-lg">
           <b>{counts.institutions}</b><span>{plural(counts.institutions, "вуз", "вуза", "вузов")}</span>
           <b>{counts.accounts}</b><span>{plural(counts.accounts, "аккаунт", "аккаунта", "аккаунтов")}</span>

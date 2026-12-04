@@ -373,24 +373,28 @@ function partialConfig(config: ChartConfig) {
 }
 
 /** Динамика по дням: каждая линия показывает свою площадку, без накопления. */
-export function DailyChart({ data, platform }: { data: Dashboard; platform: DashboardPlatform }) {
+export function DailyChart({ data, platform, anomaliesVisible = true }: {
+  data: Dashboard; platform: DashboardPlatform; anomaliesVisible?: boolean;
+}) {
   const rows = useMemo(() => dailyRows(data), [data]);
   const partial = incompleteDay(data);
   const networks: readonly Network[] = platform === "all" ? NETWORKS : [platform];
   const anomaly = `anomaly_${platform}`;
-  const config: ChartConfig = { [anomaly]: { label: "Доля аномалий", color: "var(--chart-10)" } };
+  const config: ChartConfig = anomaliesVisible
+    ? { [anomaly]: { label: "Доля аномалий", color: "var(--chart-10)" } }
+    : {};
   for (const network of networks) config[`posts_${network}`] = { label: PLATFORM_NAMES[network], color: PLATFORM_COLORS[network] };
   partialConfig(config);
   if (!rows.length) return <EmptyChart />;
   return (
     <ChartContainer config={config} className="aspect-auto h-[300px] w-full" data-testid="daily-chart" role="img"
-      aria-label="Публикации и доля аномалий по дням">
+      aria-label={anomaliesVisible ? "Публикации и доля аномалий по дням" : "Публикации по дням"}>
       <ComposedChart data={rows} margin={{ left: 4, right: 4, top: 14 }}>
         <CartesianGrid vertical={false} />
         <XAxis dataKey="day" tickFormatter={dayLabel} tickLine={false} axisLine={false} minTickGap={16} />
         <YAxis yAxisId="posts" tickLine={false} axisLine={false} width={40 + AXIS_TITLE_GUTTER} label={yTitle("Публикаций в день")} />
-        <YAxis yAxisId="share" orientation="right" tickFormatter={(value) => `${value}%`} tickLine={false} axisLine={false}
-          width={40 + AXIS_TITLE_GUTTER} label={yTitle("Доля аномалий", "right", "var(--chart-10)")} />
+        {anomaliesVisible ? <YAxis yAxisId="share" orientation="right" tickFormatter={(value) => `${value}%`} tickLine={false} axisLine={false}
+          width={40 + AXIS_TITLE_GUTTER} label={yTitle("Доля аномалий", "right", "var(--chart-10)")} /> : null}
         <ChartTooltip content={(props) => <ChartTooltipContent active={props.active} label={props.label} payload={withoutPartialEchoes(props.payload)}
           labelFormatter={(value) => `${dayLabel(String(value))}${value === partial ? `, ${PARTIAL_LABEL}` : ""}`}
           valueFormatter={(value, name) => String(name).startsWith("anomaly") ? formatPercent(Number(value)) : formatInteger(Number(value))} />} />
@@ -401,10 +405,10 @@ export function DailyChart({ data, platform }: { data: Dashboard; platform: Dash
           <Line key={network} yAxisId="posts" dataKey={`posts_${network}`} type="monotone"
             stroke={`var(--color-posts_${network})`} strokeWidth={2} dot={false} isAnimationActive={false} />
         ))}
-        <Line yAxisId="share" dataKey={anomaly} stroke={`var(--color-${anomaly})`} strokeWidth={2}
-          strokeDasharray="5 4" dot={false} type="monotone" connectNulls isAnimationActive={false} />
+        {anomaliesVisible ? <Line yAxisId="share" dataKey={anomaly} stroke={`var(--color-${anomaly})`} strokeWidth={2}
+          strokeDasharray="5 4" dot={false} type="monotone" connectNulls isAnimationActive={false} /> : null}
         {partial ? partialLines([...networks.map((network) => ({ key: `posts_${network}`, yAxisId: "posts" })),
-          { key: anomaly, yAxisId: "share", dashed: true }]) : null}
+          ...(anomaliesVisible ? [{ key: anomaly, yAxisId: "share", dashed: true }] : [])]) : null}
         <ChartLegend content={<ChartLegendContent />} />
       </ComposedChart>
     </ChartContainer>
@@ -517,11 +521,14 @@ const RADAR_AXES: { metric: Metric; label: string; inverse?: boolean }[] = [
   { metric: "anomalyShare", label: "Чистота динамики", inverse: true },
 ];
 
-/** Профиль вуза: место среди всех вузов по шести мерам, 100 — лучший. Меры
+/** Профиль вуза: место среди всех вузов по пяти–шести мерам, 100 — лучший. Меры
  *  разного масштаба приведены к процентилям, поэтому их можно сравнивать. */
-export function RadarProfile({ rows, highlights, onPick }: { rows: readonly InstitutionRow[]; highlights: Highlights; onPick: () => void }) {
+export function RadarProfile({ rows, highlights, onPick, anomaliesVisible = true }: {
+  rows: readonly InstitutionRow[]; highlights: Highlights; onPick: () => void; anomaliesVisible?: boolean;
+}) {
   const chosen = rows.filter((row) => highlights.has(row.id));
-  const data = RADAR_AXES.map((axis) => {
+  const axes = anomaliesVisible ? RADAR_AXES : RADAR_AXES.filter((axis) => axis.metric !== "anomalyShare");
+  const data = axes.map((axis) => {
     const point: Record<string, string | number | null> = { axis: axis.label };
     for (const row of chosen) point[row.id] = percentileRank(rows, row, axis.metric, axis.inverse);
     return point;
@@ -533,7 +540,7 @@ export function RadarProfile({ rows, highlights, onPick }: { rows: readonly Inst
       <Empty className="h-[300px] rounded-lg border p-4" data-testid="radar-empty">
         <EmptyDescription className="text-sm">{highlights.size
           ? "У выделенных вузов нет публикаций на этой площадке за период."
-          : "Выберите до шести вузов, чтобы сравнить их профили по шести мерам."}</EmptyDescription>
+          : `Выберите до шести вузов, чтобы сравнить их профили по ${anomaliesVisible ? "шести" : "пяти"} мерам.`}</EmptyDescription>
         <EmptyContent><Button variant="outline" size="sm" onClick={onPick}>Выбрать вуз</Button></EmptyContent>
       </Empty>
     );

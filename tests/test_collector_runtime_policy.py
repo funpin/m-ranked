@@ -35,8 +35,9 @@ def test_policy_overrides_environment_until_the_file_disappears(tmp_path):
     settings.apply(overlay.state.overrides)
     assert settings.track_post_for_hours == 14 * 24
     assert settings.poll_interval_minutes == 10
-    # Лимит обновления не превышает лимит обхода окружения.
-    assert settings.collector_refresh_limit == 400
+    # Лимит обхода расширяется вслед за refreshLimit из панели, не обрезая его молча.
+    assert settings.collector_refresh_limit == 900
+    assert settings.collector_refresh_scan_limit == 900
     assert overlay.state.membership.startswith("server-1")
     assert overlay.refresh() is False
     path.unlink()

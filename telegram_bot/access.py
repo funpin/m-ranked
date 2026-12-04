@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from .store import Recipient
@@ -30,8 +30,17 @@ class Access:
         return self.known_person or self.known_chat
 
 
-def access_for(message: dict, recipients: Iterable[Recipient]) -> Access:
-    """Права для сообщения (или для сообщения под нажатой кнопкой с её «from»)."""
+def access_for(
+    message: dict,
+    recipients: Iterable[Recipient],
+    *,
+    admin_ids: Collection[int] = (),
+) -> Access:
+    """Права для сообщения (или для сообщения под нажатой кнопкой с её «from»).
+
+    Администраторы из ``TELEGRAM_BOT_ADMIN_IDS`` сохраняют права администратора
+    независимо от состояния таблицы получателей.
+    """
     chat = message.get("chat") or {}
     chat_id = int(chat["id"])
     private = chat.get("type") == "private"
@@ -41,14 +50,15 @@ def access_for(message: dict, recipients: Iterable[Recipient]) -> Access:
     person = by_id.get(user_id) if isinstance(user_id, int) else None
     if person is not None and person.kind != "person":
         person = None
+    is_config_admin = isinstance(user_id, int) and not isinstance(user_id, bool) and user_id in admin_ids
     connected = by_id.get(chat_id) if not private else None
     return Access(
         user_id=user_id if isinstance(user_id, int) else None,
         chat_id=chat_id,
         private=private,
-        admin=bool(person and person.is_admin),
-        alerts=bool(person and person.alerts),
-        known_person=person is not None,
+        admin=is_config_admin or bool(person and person.is_admin),
+        alerts=bool(person.alerts) if person is not None else is_config_admin,
+        known_person=is_config_admin or person is not None,
         known_chat=connected is not None and connected.kind == "chat",
     )
 

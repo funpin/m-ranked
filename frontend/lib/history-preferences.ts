@@ -28,5 +28,11 @@ export function useHistoryPreferences(platform: string, delta: boolean, keys: Ke
     try {localStorage.setItem(storageKey,JSON.stringify(value));}catch {volatile.set(storageKey,JSON.stringify(value));}
     window.dispatchEvent(new Event(changed));
   }
-  return {hidden,scale,setHidden:(update:(old:Set<Key>)=>Set<Key>)=>save(update(hidden),scale),setScale:(value:Scale)=>save(hidden,value)};
+  return {
+    hidden,
+    scale,
+    setHidden: (update: (old: Set<Key>) => Set<Key>) => save(update(hidden), scale),
+    setScale: (value: Scale) => save(hidden, value),
+    setPreferences: (updateHidden: (old: Set<Key>) => Set<Key>, nextScale: Scale) => save(updateHidden(hidden), nextScale),
+  };
 }

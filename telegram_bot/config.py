@@ -7,6 +7,7 @@ from pathlib import Path
 
 DEFAULT_API_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_SPOOL_DIR = "/var/lib/m-ranked/telegram-bot/inbox"
+DEFAULT_SITE_ORIGIN = "https://m.funpin.org"
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -58,10 +59,15 @@ class BotConfig:
     dsn: str = field(repr=False)
     spool_dir: Path
     timezone: str = "Europe/Moscow"
+    site_origin: str = DEFAULT_SITE_ORIGIN
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "BotConfig":
         token = _read_token(Path(_required(environ, "TELEGRAM_BOT_TOKEN_FILE")))
+        site_origin = (
+            environ.get("TELEGRAM_BOT_SITE_ORIGIN", "").strip().rstrip("/")
+            or DEFAULT_SITE_ORIGIN
+        )
         return cls(
             token=token,
             admin_ids=_parse_admin_ids(environ.get("TELEGRAM_BOT_ADMIN_IDS", "")),
@@ -73,4 +79,5 @@ class BotConfig:
             spool_dir=Path(
                 environ.get("TELEGRAM_BOT_SPOOL_DIR", "").strip() or DEFAULT_SPOOL_DIR
             ),
+            site_origin=site_origin,
         )

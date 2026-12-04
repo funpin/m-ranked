@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
@@ -232,8 +233,13 @@ def _is_public_repost(node: Tag, username: str) -> bool:
     source = forwarded.select_one(".tgme_widget_message_forwarded_from_name[href]")
     if source is None:
         return True
-    href = str(source.get("href") or "").split("?", 1)[0].rstrip("/")
-    source_username = href.rsplit("/", 1)[-1].lstrip("@").casefold()
+    href = str(source.get("href") or "").strip()
+    parts = [part for part in urlsplit(href).path.split("/") if part]
+    if parts and parts[0].casefold() == "s":
+        parts = parts[1:]
+    if not parts or parts[0].casefold() == "c":
+        return True
+    source_username = parts[0].lstrip("@").casefold()
     return not source_username or source_username != username.casefold()
 
 

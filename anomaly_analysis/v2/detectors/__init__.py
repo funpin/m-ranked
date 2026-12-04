@@ -25,7 +25,7 @@ NORM_RELATIVE_DETECTORS = (late_spike, gap_growth, reactions_catch_up, erv_outli
 # которые сравнивают пост с самим собой.
 REPOST_DETECTORS = (linear_feed, burst_plateau, bounded_reaction_burst, reactions_before_views,
                     reactions_exceed_views, engagement_regime, reaction_write_off, joint_cliff, reaction_stream,
-                    view_burst_response, view_packet)
+                    view_burst_response, view_packet, view_late_start)
 
 __all__ = ["ABSOLUTE_DETECTORS", "Detector", "DetectorContext", "NORM_RELATIVE_DETECTORS",
            "REPOST_DETECTORS", "SiblingActivity"]

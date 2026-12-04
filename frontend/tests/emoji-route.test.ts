@@ -21,6 +21,7 @@ test("emoji facade preserves bytes, MIME, cache header, and target URL", async (
   assert.equal(response.headers.get("content-type"), "image/png");
   assert.equal(response.headers.get("cache-control"), "public, max-age=2592000, immutable");
   assert.equal(response.headers.get("content-length"), "4");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array([0, 1, 2, 255]));
   assert.equal(
     requests[0]?.url,
@@ -132,5 +133,18 @@ test("emoji facade fails closed on upstream errors and normalizes unknown MIME",
       headers: { "Content-Type": "image/png", "Content-Length": "2000001" },
     }),
   });
-  assert.equal((await oversized("42")).status, 500);
+  const oversizedResponse = await oversized("42");
+  assert.equal(oversizedResponse.status, 500);
+  assert.equal(oversizedResponse.headers.get("x-content-type-options"), "nosniff");
+
+  let cancelled = false;
+  const unannouncedOversized = createEmojiRoute({
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) { controller.enqueue(new Uint8Array(600_000)); },
+      cancel() { cancelled = true; },
+    }), { headers: { "Content-Type": "image/png" } }),
+  });
+  const streamResponse = await unannouncedOversized("42");
+  assert.equal(streamResponse.status, 500);
+  assert.equal(cancelled, true);
 });

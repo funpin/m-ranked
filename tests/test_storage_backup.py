@@ -1,19 +1,110 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 SCRIPTS = Path(__file__).parents[1]/'operations/scripts'
 
+
+def _disk_shim_env(tmp_path: Path, *, total_bytes: int = 100 * 1024**3, free_bytes: int = 50 * 1024**3,
+                   bindir: Path | None = None, **extra: str) -> dict[str, str]:
+    """Deterministic disk geometry for backup-stream.py, storage_guard.py and dump-backup.sh."""
+    pyshim = tmp_path / 'pyshim'
+    pyshim.mkdir(exist_ok=True)
+    (pyshim / 'sitecustomize.py').write_text(
+        'import os, shutil\n'
+        'if "MRANKED_TEST_DISK_TOTAL" in os.environ and "MRANKED_TEST_DISK_FREE" in os.environ:\n'
+        '    _t = int(os.environ["MRANKED_TEST_DISK_TOTAL"])\n'
+        '    _f = int(os.environ["MRANKED_TEST_DISK_FREE"])\n'
+        '    shutil.disk_usage = lambda _path: shutil._ntuple_diskusage(_t, max(0, _t - _f), _f)\n',
+        encoding='utf-8',
+    )
+    existing_pythonpath = os.environ.get('PYTHONPATH', '')
+    pythonpath = f'{pyshim}:{existing_pythonpath}' if existing_pythonpath else str(pyshim)
+    env = dict(
+        os.environ,
+        PYTHONPATH=pythonpath,
+        MRANKED_TEST_DISK_TOTAL=str(total_bytes),
+        MRANKED_TEST_DISK_FREE=str(free_bytes),
+    )
+    if bindir is not None:
+        # Provide portable GNU-compatible shims for df/stat/numfmt/flock so tests run without skipping on macOS or low-disk hosts.
+        (bindir / 'df').write_text(
+            '#!/usr/bin/env bash\n'
+            'echo "1B-blocks"\n'
+            'echo "${MRANKED_TEST_DISK_TOTAL}"\n',
+            encoding='utf-8',
+        )
+        (bindir / 'df').chmod(0o755)
+        (bindir / 'stat').write_text(
+            f'#!{sys.executable}\n'
+            'import os, sys\n'
+            'if len(sys.argv) >= 4 and sys.argv[1] == "-c" and sys.argv[2] == "%s":\n'
+            '    print(os.stat(sys.argv[3]).st_size)\n'
+            'elif len(sys.argv) >= 4 and sys.argv[1] == "-c" and sys.argv[2] == "%Y":\n'
+            '    print(int(os.stat(sys.argv[3]).st_mtime))\n'
+            'else:\n'
+            '    os.execvp("/usr/bin/stat", ["stat", *sys.argv[1:]])\n',
+            encoding='utf-8',
+        )
+        (bindir / 'stat').chmod(0o755)
+        (bindir / 'numfmt').write_text(
+            '#!/usr/bin/env bash\n'
+            'echo "${@: -1}"\n',
+            encoding='utf-8',
+        )
+        (bindir / 'numfmt').chmod(0o755)
+        (bindir / 'python3').write_text(
+            f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n',
+            encoding='utf-8',
+        )
+        (bindir / 'python3').chmod(0o755)
+        env['PATH'] = f'{bindir}:{os.environ["PATH"]}'
+    env.update(extra)
+    return env
+
+
 def test_stream_size_cap_never_overwrites_existing_file(tmp_path):
     target = tmp_path/'dump.partial'
     cmd=[sys.executable,str(SCRIPTS/'backup-stream.py'),str(target),'10','1']
-    assert subprocess.run(cmd,input=b'01234567890',capture_output=True).returncode != 0
+    env = _disk_shim_env(tmp_path)
+    assert subprocess.run(cmd,input=b'01234567890',capture_output=True,env=env).returncode != 0
     assert target.stat().st_size == 0
     target.write_bytes(b'protected')
-    assert subprocess.run(cmd,input=b'new',capture_output=True).returncode != 0
+    assert subprocess.run(cmd,input=b'new',capture_output=True,env=env).returncode != 0
     assert target.read_bytes() == b'protected'
+
+
+def test_stream_honors_configured_reserve_below_twenty_percent(tmp_path):
+    """backup-stream.py follows the configured reserve instead of imposing a hardcoded 20% floor (AUD-019)."""
+    total = 100 * 1024**3
+    reserve_15 = 15 * 1024**3
+    # 17% free with 15% reserve must succeed.
+    ok_target = tmp_path / 'ok.partial'
+    ok_env = _disk_shim_env(tmp_path, total_bytes=total, free_bytes=17 * 1024**3)
+    ok = subprocess.run(
+        [sys.executable, str(SCRIPTS / 'backup-stream.py'), str(ok_target), str(10**8), str(reserve_15)],
+        input=b'payload',
+        capture_output=True,
+        env=ok_env,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert ok_target.read_bytes() == b'payload'
+
+    # 14% free with 15% reserve must fail closed.
+    low_target = tmp_path / 'low.partial'
+    low_env = _disk_shim_env(tmp_path, total_bytes=total, free_bytes=14 * 1024**3)
+    low = subprocess.run(
+        [sys.executable, str(SCRIPTS / 'backup-stream.py'), str(low_target), str(10**8), str(reserve_15)],
+        input=b'payload',
+        capture_output=True,
+        env=low_env,
+    )
+    assert low.returncode != 0
+    assert b'reserved disk space' in low.stderr
+
 
 def test_rotation_keeps_verified_and_newest_until_new_restore(tmp_path):
     old=tmp_path/'mranked-20260921T010000Z.dump'
@@ -42,11 +133,8 @@ def test_stream_rate_cap_slows_the_reader(tmp_path):
     payload = b'x' * (3 * 1024 * 1024)
     started = time.monotonic()
     cmd=[sys.executable,str(SCRIPTS/'backup-stream.py'),str(target),str(10**9),'1',str(2 * 1024 * 1024)]
-    # The reserve check uses 20% of the filesystem; allow it on a test host.
-    result = subprocess.run(cmd,input=payload,capture_output=True)
-    if result.returncode:
-        assert b'reserved disk space' in result.stderr
-        return
+    result = subprocess.run(cmd,input=payload,capture_output=True,env=_disk_shim_env(tmp_path))
+    assert result.returncode == 0, result.stderr
     assert target.read_bytes() == payload
     # 3 MiB at 2 MiB/s: at least a second.
     assert time.monotonic() - started >= 1.0
@@ -65,7 +153,7 @@ def _start_streaming_dump(tmp_path, on_kill=''):
     Ждать надо сам файл: строка run в журнале docker появляется раньше, чем
     писатель успевает создать файл, — сигнал тогда приходит не посреди потока.
     """
-    import os, time, pytest
+    import time
     bindir = tmp_path/'bin'; bindir.mkdir()
     # macOS lacks flock; the lock itself is not what this test checks.
     (bindir/'flock').write_text('#!/usr/bin/env bash\nexit 0\n'); (bindir/'flock').chmod(0o755)
@@ -80,17 +168,24 @@ esac
 ''')
     (bindir/'docker').chmod(0o755)
     backups = tmp_path/'backups'
-    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', BACKUP_DATABASE='db', BACKUP_DB_USER='u',
-               BACKUP_DIR=str(backups), MRANKED_DB_CONTAINER='pg', BACKUP_MAX_DUMP_BYTES='1000000',
-               BACKUP_RESERVE_BYTES='1')
+    env = _disk_shim_env(
+        tmp_path,
+        bindir=bindir,
+        BACKUP_DATABASE='db',
+        BACKUP_DB_USER='u',
+        BACKUP_DIR=str(backups),
+        MRANKED_DB_CONTAINER='pg',
+        BACKUP_MAX_DUMP_BYTES='1000000',
+        BACKUP_RESERVE_BYTES='1',
+        BACKUP_RESERVE_PERCENT='15',
+    )
     process = subprocess.Popen(['bash', str(SCRIPTS/'dump-backup.sh')], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.time() + 10
     while time.time() < deadline and not list(backups.glob('mranked-*.dump.partial')):
         if process.poll() is not None:
             break
         time.sleep(0.05)
-    if process.poll() is not None:
-        pytest.skip(f'guard refused on this host: {process.stderr.read()[:200]!r}')
+    assert process.poll() is None, f'dump-backup exited prematurely: {process.stderr.read()!r}'
     assert list(backups.glob('mranked-*.dump.partial')), 'stream writer never opened its file'
     return process, log, backups
 
@@ -154,49 +249,119 @@ def test_verified_copy_held_on_another_server_is_not_kept_locally(tmp_path):
     assert subprocess.run(cmd,capture_output=True).returncode == 75
 
 
-def _fake_docker(tmp_path):
+def _fake_docker(tmp_path, *, offsite_reply: str = '', offsite_fail: bool = False):
+    import shlex
     bindir = tmp_path/'bin'; bindir.mkdir()
     (bindir/'flock').write_text('#!/usr/bin/env bash\nexit 0\n'); (bindir/'flock').chmod(0o755)
     log = tmp_path/'docker.log'
+    stdin_log = tmp_path/'docker-stdin.log'
+    exec_body = (
+        'echo "db connection refused" >&2; exit 1'
+        if offsite_fail
+        else f'cat > {stdin_log}; printf "%s" {shlex.quote(offsite_reply)}'
+    )
     (bindir/'docker').write_text(f'''#!/usr/bin/env bash
 echo "$*" >> {log}
 case "$1" in
   inspect) echo sha256:image ;;
   run) case "$*" in *pg_dump*) head -c 2000000 /dev/zero ;; esac ;;
+  exec)
+    if [[ "$2" == "-i" ]]; then
+      {exec_body}
+    fi
+    ;;
 esac
 ''')
     (bindir/'docker').chmod(0o755)
-    return bindir, log
+    return bindir, log, stdin_log
 
 def _dump_env(tmp_path, bindir, **extra):
-    import os
-    return dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', BACKUP_DATABASE='db', BACKUP_DB_USER='u',
-                BACKUP_DIR=str(tmp_path/'backups'), MRANKED_DB_CONTAINER='pg', BACKUP_MAX_DUMP_BYTES='100000000',
-                BACKUP_RESERVE_BYTES='1', BACKUP_RESERVE_PERCENT='0', **extra)
+    return _disk_shim_env(
+        tmp_path,
+        bindir=bindir,
+        BACKUP_DATABASE='db',
+        BACKUP_DB_USER='u',
+        BACKUP_DIR=str(tmp_path/'backups'),
+        MRANKED_DB_CONTAINER='pg',
+        BACKUP_MAX_DUMP_BYTES='100000000',
+        BACKUP_RESERVE_BYTES='1',
+        BACKUP_RESERVE_PERCENT='0',
+        **extra,
+    )
 
 def _pg_dump_call(log):
-    """Аргументы pg_dump; сам поток может упереться в запас места этой машины — здесь важна команда."""
-    import pytest
-    if not log.exists() or 'pg_dump' not in log.read_text():
-        pytest.skip('guard refused before the dump started on this host')
+    assert log.exists() and 'pg_dump' in log.read_text(), 'dump-backup never invoked pg_dump'
     return next(line for line in log.read_text().splitlines() if 'pg_dump' in line)
 
 def test_dump_leaves_out_rebuildable_cache_rows_by_default(tmp_path):
     """Готовая выдача истории (0043) — кэш: в снимок идёт её структура, а не строки."""
-    bindir, log = _fake_docker(tmp_path)
-    subprocess.run(['bash', str(SCRIPTS/'dump-backup.sh')], env=_dump_env(tmp_path, bindir), capture_output=True, text=True)
+    bindir, log, _ = _fake_docker(tmp_path)
+    result = subprocess.run(['bash', str(SCRIPTS/'dump-backup.sh')], env=_dump_env(tmp_path, bindir), capture_output=True, text=True)
+    # Without a prior restore-verified copy, rotate-dumps refuses deletion with exit 75 after pg_dump succeeds.
+    assert result.returncode == 75, result.stderr + result.stdout
     assert '--exclude-table-data=analytics.publication_history_page' in _pg_dump_call(log)
 
 def test_dump_can_be_taken_whole(tmp_path):
-    bindir, log = _fake_docker(tmp_path)
-    subprocess.run(['bash', str(SCRIPTS/'dump-backup.sh')], env=_dump_env(tmp_path, bindir, BACKUP_EXCLUDE_TABLE_DATA=''),
-                   capture_output=True, text=True)
+    bindir, log, _ = _fake_docker(tmp_path)
+    result = subprocess.run(['bash', str(SCRIPTS/'dump-backup.sh')], env=_dump_env(tmp_path, bindir, BACKUP_EXCLUDE_TABLE_DATA=''),
+                            capture_output=True, text=True)
+    assert result.returncode == 75, result.stderr + result.stdout
     assert '--exclude-table-data' not in _pg_dump_call(log)
 
 def test_dump_rejects_odd_excluded_table_names(tmp_path):
-    bindir, log = _fake_docker(tmp_path)
+    bindir, log, _ = _fake_docker(tmp_path)
     odd = subprocess.run(['bash', str(SCRIPTS/'dump-backup.sh')],
                          env=_dump_env(tmp_path, bindir, BACKUP_EXCLUDE_TABLE_DATA='analytics.x;drop'),
                          capture_output=True, text=True)
     assert odd.returncode == 64 and 'schema.table' in odd.stderr
     assert not log.exists() or 'pg_dump' not in log.read_text()
+
+
+def test_dump_passes_stdin_flag_for_offsite_query_and_rotates_offsite_verified_copy(tmp_path):
+    """Offsite verified-backup SQL must reach psql via docker exec -i (AUD-018)."""
+    backups = tmp_path / 'backups'
+    backups.mkdir()
+    verified = backups / 'mranked-20260921T010000Z.dump'
+    verified.write_bytes(b'old-verified-backup' * 100)
+    verified.with_suffix('.restore-verified.json').write_text(json.dumps({
+        'dump': verified.name,
+        'restore_exit_code': 0,
+        'sha256': hashlib.sha256(verified.read_bytes()).hexdigest(),
+    }))
+    bindir, log, stdin_log = _fake_docker(tmp_path, offsite_reply=f'{verified.name}\n')
+    result = subprocess.run(
+        ['bash', str(SCRIPTS / 'dump-backup.sh')],
+        env=_dump_env(tmp_path, bindir),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'exec -i pg sh -c' in log.read_text()
+    assert 'ops_and_admin.storage_object' in stdin_log.read_text()
+    # Verified copy confirmed offsite is rotated out locally, leaving only the new dump.
+    assert not verified.exists()
+    assert len(list(backups.glob('mranked-*.dump'))) == 1
+
+
+def test_dump_warns_and_keeps_local_verified_copy_when_offsite_query_fails(tmp_path):
+    backups = tmp_path / 'backups'
+    backups.mkdir()
+    verified = backups / 'mranked-20260921T010000Z.dump'
+    verified.write_bytes(b'old-verified-backup' * 100)
+    verified.with_suffix('.restore-verified.json').write_text(json.dumps({
+        'dump': verified.name,
+        'restore_exit_code': 0,
+        'sha256': hashlib.sha256(verified.read_bytes()).hexdigest(),
+    }))
+    bindir, _, _ = _fake_docker(tmp_path, offsite_fail=True)
+    result = subprocess.run(
+        ['bash', str(SCRIPTS / 'dump-backup.sh')],
+        env=_dump_env(tmp_path, bindir),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'warning: offsite verified-backup query failed' in result.stderr
+    assert 'db connection refused' in result.stderr
+    # Fail closed: local verified backup stays on disk.
+    assert verified.exists()

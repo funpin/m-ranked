@@ -85,7 +85,8 @@ def test_reposts_compare_with_themselves_but_skip_norms_and_late_engagement():
     _, versions = run_detectors(prepared, DetectorContext("telegram"))
     assert set(versions) == {"preparation", "aggregation", "linear_feed", "burst_plateau", "bounded_reaction_burst",
                              "reactions_before_views", "reactions_exceed_views", "engagement_regime",
-                             "reaction_write_off", "joint_cliff", "reaction_stream", "view_burst_response", "view_packet"}
+                             "reaction_write_off", "joint_cliff", "reaction_stream", "view_burst_response",
+                             "view_packet", "view_late_start"}
     # Просмотры репоста — собственные: оговорки о чужом счётчике нет.
     assert "repost_source_counter" not in assess(prepared.series).quality.codes
 

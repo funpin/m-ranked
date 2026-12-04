@@ -17,6 +17,7 @@ from collector_runtime.collector import (
 from collector_runtime.config import Settings
 from collector_runtime.public_web import (
     PublicChannel,
+    metadata_is_due,
     older_page_before,
     parse_exact_subscriber_count,
     parse_public_channel,
@@ -225,6 +226,7 @@ def telegram_public_batch(
     complete_history_max_first_age_seconds: int = 360,
     source_name: str = "telegram_public_web",
     source_version: str = "t.me-preview-v1",
+    include_account_observation: bool = True,
 ) -> RawCollectionBatch:
     observed = utc(observed_at, "observed_at")
     collected = utc(collected_at, "collected_at")
@@ -266,7 +268,7 @@ def telegram_public_batch(
                 "reactions": ObservationQuality(public_reaction_quality(post.reactions)),
                 "comments": (
                     ObservationQuality.EXACT
-                    if post.message_id in comment_counts
+                    if comment_counts.get(post.message_id) is not None
                     else ObservationQuality.UNKNOWN
                 ),
                 "shares": ObservationQuality.UNKNOWN,
@@ -321,8 +323,7 @@ def telegram_public_batch(
         ObservationQuality.EXACT
         if exact_subscriber_count is not None else ObservationQuality.ROUNDED
     )
-    return RawCollectionBatch(
-        account,
+    account_observation = (
         RawAccountObservation(
             observed,
             collected,
@@ -336,7 +337,12 @@ def telegram_public_batch(
             channel.title,
             f"https://t.me/{username}",
             source={"gateway": source_name, "username": username},
-        ),
+        )
+        if include_account_observation else None
+    )
+    return RawCollectionBatch(
+        account,
+        account_observation,
         publications,
         source_name,
         source_version,
@@ -387,29 +393,17 @@ class TelegramMtprotoCollector:
             )
         ]
         observed, collected = _times(self.clock)
-        initial = telegram_batch(
-            account=account,
-            messages=messages,
-            observed_at=observed,
-            collected_at=collected,
-            subscriber_count=getattr(entity, "participants_count", None),
-            channel_id=getattr(entity, "id", None),
-            channel_title=getattr(entity, "title", account.current_title),
-            channel_username=getattr(entity, "username", account.current_username),
-            sampling_interval_seconds=_interval(self.settings, observed),
-            complete_history_max_first_age_seconds=(
-                self.settings.complete_history_max_first_age_minutes * 60
-            ),
-        )
+        discovered_external_ids = {
+            telegram_publication_external_id(logical.message_ids[0], logical.grouped_id)
+            for logical in group_logical_posts(messages)
+        }
         plan = plan_refresh(
             tracking=self.tracking,
             account=account,
             context=context,
             settings=self.settings,
             observed_at=observed,
-            discovered_external_ids={
-                publication.external_id for publication in initial.publications
-            },
+            discovered_external_ids=discovered_external_ids,
         )
         message_ids = {
             publication.id: _telegram_ids(publication)
@@ -475,14 +469,15 @@ class TelegramMtprotoCollector:
                 continue
             refreshed_messages.extend(available)
 
-        if not plan.publications:
-            return replace(initial, refresh_cursor=plan.next_cursor)
-        final_collected = utc(self.clock.now(), "gateway.collected_at")
+        final_collected = (
+            utc(self.clock.now(), "gateway.collected_at")
+            if plan.publications else collected
+        )
         if final_collected < observed:
             raise ValueError("gateway clock moved backwards")
-        combined = _deduplicate(
-            [*messages, *refreshed_messages],
-            lambda message: int(message.id),
+        combined = (
+            _deduplicate([*messages, *refreshed_messages], lambda message: int(message.id))
+            if refreshed_messages else messages
         )
         final = telegram_batch(
             account=account,
@@ -537,6 +532,9 @@ class TelegramPublicWebCollector:
         self._closed = False
         # Каналы, чью историю уже дочитали в этом процессе.
         self._history_walked: set[str] = set()
+        # Последнее точное чтение подписчиков на https://t.me/{username} для
+        # троттлинга по SUBSCRIBER_REFRESH_HOURS.
+        self._subscribers_refreshed_at: dict[str, datetime] = {}
 
     async def _with_history(self, channel: Any, username: str, html: str) -> Any:
         """Дочитать страницы назад, если обход просят вести вглубь.
@@ -583,12 +581,26 @@ class TelegramPublicWebCollector:
         username = normalize_channel_ref(
             account.current_username or account.canonical_external_id,
         )
-        feed_response, exact_response = await asyncio.gather(
-            self.client.get(f"https://t.me/s/{username}"),
-            self.client.get(f"https://t.me/{username}"),
+        now = utc(self.clock.now(), "gateway.observed_at")
+        refresh_hours = int(getattr(self.settings, "subscriber_refresh_hours", 24))
+        last_refreshed = self._subscribers_refreshed_at.get(username)
+        subscribers_due = metadata_is_due(
+            last_refreshed.isoformat() if last_refreshed is not None else None,
+            now,
+            refresh_hours,
         )
-        feed_response.raise_for_status()
-        exact_response.raise_for_status()
+        exact_subscriber_count: int | None = None
+        if subscribers_due:
+            feed_response, exact_response = await asyncio.gather(
+                self.client.get(f"https://t.me/s/{username}"),
+                self.client.get(f"https://t.me/{username}"),
+            )
+            feed_response.raise_for_status()
+            exact_response.raise_for_status()
+            exact_subscriber_count = parse_exact_subscriber_count(exact_response.text)
+        else:
+            feed_response = await self.client.get(f"https://t.me/s/{username}")
+            feed_response.raise_for_status()
         channel = parse_public_channel(feed_response.text, username)
         if not channel.posts:
             raise ValueError("Telegram public preview returned no posts")
@@ -606,13 +618,15 @@ class TelegramPublicWebCollector:
                     sanitize_error_code(error),
                 )
         observed, collected = _times(self.clock)
+        if subscribers_due:
+            self._subscribers_refreshed_at[username] = observed
         initial = telegram_public_batch(
             account=account,
             channel=channel,
             observed_at=observed,
             collected_at=collected,
             username=username,
-            exact_subscriber_count=parse_exact_subscriber_count(exact_response.text),
+            exact_subscriber_count=exact_subscriber_count,
             comments=comments,
             sampling_interval_seconds=_interval(self.settings, observed),
             complete_history_max_first_age_seconds=(
@@ -622,6 +636,7 @@ class TelegramPublicWebCollector:
                 "telegram_web"
                 if self.comments_reader is not None else "telegram_public_web"
             ),
+            include_account_observation=subscribers_due,
         )
         plan = plan_refresh(
             tracking=self.tracking,
@@ -648,52 +663,67 @@ class TelegramPublicWebCollector:
                     self.settings,
                     "telegram_public_identity_unsupported",
                 )
-            message_id = ids[0]
-            try:
-                async with semaphore:
-                    response = await self.client.get(
-                        f"https://t.me/{username}/{message_id}?embed=1&mode=tme"
-                    )
-                if response.status_code in {404, 410}:
-                    return publication, None, missing_probe(
-                        publication,
+            missing_result: RawDeletionProbe | None = None
+            transient_result: RawDeletionProbe | None = None
+            # Для альбома (g:...) проверяем все известные message_id: удаление
+            # первого кадра при живых остальных не означает удаления поста.
+            for message_id in ids:
+                try:
+                    async with semaphore:
+                        response = await self.client.get(
+                            f"https://t.me/{username}/{message_id}?embed=1&mode=tme"
+                        )
+                    if response.status_code in {404, 410}:
+                        if missing_result is None:
+                            missing_result = missing_probe(
+                                publication,
+                                observed,
+                                self.settings,
+                                f"telegram_public_http_{response.status_code}",
+                            )
+                        continue
+                    response.raise_for_status()
+                except Exception as error:
+                    if transient_result is None:
+                        transient_result = transient_probe(
+                            publication,
+                            observed,
+                            self.settings,
+                            "telegram_public",
+                            error,
+                        )
+                    continue
+                parsed = next(
+                    (
+                        post
+                        for post in parse_public_page(response.text, username)
+                        if post.message_id == message_id
+                    ),
+                    None,
+                )
+                if parsed is not None:
+                    return publication, parsed, None
+                if public_post_is_deleted(response.text):
+                    if missing_result is None:
+                        missing_result = missing_probe(
+                            publication,
+                            observed,
+                            self.settings,
+                            "telegram_public_deleted_marker",
+                        )
+                    continue
+                if transient_result is None:
+                    transient_result = RawDeletionProbe(
+                        publication.id,
                         observed,
-                        self.settings,
-                        f"telegram_public_http_{response.status_code}",
+                        DeletionProbeOutcome.TRANSIENT_ERROR,
+                        "telegram_public_ambiguous_response",
+                        deletion_confirmation_threshold(self.settings),
                     )
-                response.raise_for_status()
-            except Exception as error:
-                return publication, None, transient_probe(
-                    publication,
-                    observed,
-                    self.settings,
-                    "telegram_public",
-                    error,
-                )
-            parsed = next(
-                (
-                    post
-                    for post in parse_public_page(response.text, username)
-                    if post.message_id == message_id
-                ),
-                None,
-            )
-            if parsed is not None:
-                return publication, parsed, None
-            if public_post_is_deleted(response.text):
-                return publication, None, missing_probe(
-                    publication,
-                    observed,
-                    self.settings,
-                    "telegram_public_deleted_marker",
-                )
-            return publication, None, RawDeletionProbe(
-                publication.id,
-                observed,
-                DeletionProbeOutcome.TRANSIENT_ERROR,
-                "telegram_public_ambiguous_response",
-                deletion_confirmation_threshold(self.settings),
-            )
+            if transient_result is not None:
+                return publication, None, transient_result
+            assert missing_result is not None
+            return publication, None, missing_result
 
         lookups = await asyncio.gather(*(
             point_lookup(publication) for publication in plan.publications
