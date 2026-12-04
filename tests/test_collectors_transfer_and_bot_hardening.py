@@ -585,6 +585,8 @@ def test_aud043_payload_retention_zero_loads_and_still_prunes_receipts(monkeypat
             return 1
 
     monkeypatch.setattr(ingest_main, "_purge_evidence", lambda repo, cfg: (calls.append("evidence"), 0)[1])
+    # Simulate a freshly booted host whose monotonic uptime is below evidence_purge_interval_seconds.
+    monkeypatch.setattr(ingest_main.time, "monotonic", lambda: 45.0)
     original_sleep = asyncio.sleep
 
     async def fast_sleep(_delay):

@@ -141,7 +141,7 @@ async def _release_payloads(
     """
     if settings.payload_retention_hours <= 0:
         logger.info("inbox payload release disabled")
-    last_evidence_purge = 0.0
+    last_evidence_purge: float | None = None
     while not stop.is_set():
         try:
             await asyncio.sleep(settings.payload_release_interval_seconds)
@@ -185,7 +185,10 @@ async def _release_payloads(
         # строки в базе уже нет. Шаг здесь свой и редкий: проход стоит запроса
         # на каждый объект, а удалять обычно нечего.
         now = time.monotonic()
-        if now - last_evidence_purge < settings.evidence_purge_interval_seconds:
+        if (
+            last_evidence_purge is not None
+            and now - last_evidence_purge < settings.evidence_purge_interval_seconds
+        ):
             continue
         last_evidence_purge = now
         try:
