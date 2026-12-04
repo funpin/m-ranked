@@ -239,6 +239,8 @@ def test_profile_a_transfer_is_durable_idempotent_and_recovers_lost_ack() -> Non
         replay_ack = adapter.receive(replay)
         replay_again = adapter.receive(replay)
         assert replay_ack == replay_again
+        assert replay_ack.duplicate is False
+        assert replay_again.duplicate is True
         replay_row = admin.execute(
             """SELECT state,accepted_count,duplicate_count,applied_cursor
                  FROM ops_and_admin.transfer_inbox WHERE receipt_id=%s""",
