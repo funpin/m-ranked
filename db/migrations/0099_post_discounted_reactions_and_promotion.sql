@@ -127,6 +127,12 @@ COMMENT ON COLUMN analytics.post_anomaly_state.promotion_meta IS
 
 COMMIT;
 
+-- Сбрасываем сессионный lock_timeout (например, 10s из deploy-release.sh):
+-- VALIDATE CONSTRAINT (ShareUpdateExclusiveLock) и CREATE INDEX CONCURRENTLY
+-- (VirtualXactLock) не блокируют трафик, но на долгом чтении с коротким
+-- lock_timeout могли бы оборваться и оставить индекс в состоянии INVALID.
+RESET lock_timeout;
+
 -- Проверка новых ограничений без блокировки чтений/записей (ShareUpdateExclusiveLock).
 ALTER TABLE analytics.post_anomaly_state
     VALIDATE CONSTRAINT post_anomaly_state_episode_reactions_check,

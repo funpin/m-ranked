@@ -216,13 +216,15 @@ def test_0099_migration_defines_race_free_columns_and_partial_indexes():
     assert "NOT VALID;" in code
     assert "VALIDATE CONSTRAINT" in code
     commit_pos = code.index("COMMIT;")
+    reset_pos = code.index("RESET lock_timeout;")
+    assert commit_pos < reset_pos < code.index("VALIDATE CONSTRAINT")
     for idx in (
         "post_anomaly_state_discounted_reactions_idx",
         "post_anomaly_state_discounted_views_full_idx",
         "post_anomaly_state_promotion_idx",
     ):
         assert f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {idx}" in code
-        assert code.index(idx) > commit_pos
+        assert code.index(idx) > reset_pos
     assert "COMMENT ON COLUMN analytics.post_anomaly_state.discounted_reactions" in sql
 
 
