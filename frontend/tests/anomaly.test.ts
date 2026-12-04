@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { AnomalyAnalysis } from "../components/anomaly-analysis";
 import {
   SIGNAL_LEGEND, boundarySnapshotIds, intervalText, miniChart, referenceExplanation, scaleText, signalCount, signalMarkers, summaryLine,
 } from "../lib/anomaly";
@@ -201,4 +204,93 @@ test("late engagement compares the same post's early and late reaction shares", 
   assert.equal(chart.percent, true);
   assert.deepEqual(chart.bars.map((bar) => [bar.label, bar.value, bar.highlight]),
     [["первые сутки", 0.013, false], ["после 4 суток", 0.33, true]]);
+});
+
+test("level 0 post with promotion renders blue VK promotion pill, summary, and ADR-019 disclaimer", () => {
+  const promoSummary = "Многодневный дневной рост просмотров 5 дн. с ночными паузами (+19 200 просм. после 1-х суток) при живых реакциях";
+  const promoAnalysis = analysis({
+    level: 0,
+    originalLevel: 0,
+    levelLabel: "нет признаков",
+    levelSymbol: "○",
+    signals: [],
+    promotion: {
+      kind: "staircase",
+      summary: promoSummary,
+      meta: { days: 5, lateViews: 19200, stopped: true },
+    },
+  });
+
+  const collapsed = renderToStaticMarkup(
+    React.createElement(AnomalyAnalysis, { analysis: promoAnalysis, rows: [], publishedAt: PUBLISHED }),
+  );
+  assert.match(collapsed, /Нет признаков у поста/);
+  assert.doesNotMatch(collapsed, />Нет признаков<\/b>/);
+  assert.match(collapsed, /Похоже на продвижение или ленту ВК/);
+  assert.match(collapsed, /bg-chart-2\/12[^>]*text-chart-2/);
+
+  const expanded = renderToStaticMarkup(
+    React.createElement(AnomalyAnalysis, { analysis: promoAnalysis, rows: [], publishedAt: PUBLISHED, defaultOpen: true }),
+  );
+  assert.ok(expanded.includes(promoSummary), "expanded panel must render promotion summary");
+  assert.match(expanded, /Счётчики не различают платное продвижение и рекомендации ленты ВК; это контекст поста, а не признак искусственной активности/);
+  assert.doesNotMatch(expanded, /накрут/i);
+
+  const accountFallback = analysis({
+    level: 0,
+    originalLevel: 0,
+    levelLabel: "нет признаков",
+    levelSymbol: "○",
+    signals: [],
+    promotion: { kind: "account_promotion", summary: "Сводка продвижения аккаунта", meta: { posts: 3 } },
+    accountFindings: [{
+      accountId: "10000000-0000-4000-8000-000000000002",
+      accountUsername: "vk_acc",
+      kind: "promotion",
+      platform: "vk",
+      status: 1,
+      statusLabel: "необычный",
+      title: "Похоже на продвижение или ленту",
+      headline: "Похоже на продвижение или ленту: 3 пост.",
+      summary: "Сводка продвижения аккаунта",
+      alternatives: null,
+      figure: null,
+      membersCount: 3,
+      windowStart: "2026-06-01",
+      windowEnd: "2026-07-01",
+      computedAt: PUBLISHED,
+      methodologyVersion: "account-findings-v1",
+      metrics: { posts: 3 },
+    }],
+  });
+  const deduped = renderToStaticMarkup(
+    React.createElement(AnomalyAnalysis, { analysis: accountFallback, rows: [], publishedAt: PUBLISHED }),
+  );
+  assert.match(deduped, /data-testid="post-promotion-summary"/);
+  assert.doesNotMatch(deduped, /data-testid="account-finding-summary"/);
+  assert.doesNotMatch(deduped, /data-testid="findings-promotion-mark"/);
+
+  const levelTwoPromo = analysis({
+    level: 2,
+    promotion: { kind: "live_burst", summary: "Крупный всплеск просмотров (+1 500 просм.) со сцепленными живыми реакциями" },
+  });
+  const levelTwoHtml = renderToStaticMarkup(
+    React.createElement(AnomalyAnalysis, { analysis: levelTwoPromo, rows: [], publishedAt: PUBLISHED, defaultOpen: true }),
+  );
+  assert.match(levelTwoHtml, /выраженная аномалия/);
+  assert.match(levelTwoHtml, /data-testid="findings-promotion-mark"/);
+  assert.match(levelTwoHtml, /Крупный всплеск просмотров/);
+
+  const plainAnalysis = analysis({
+    level: 0,
+    originalLevel: 0,
+    levelLabel: "нет признаков",
+    levelSymbol: "○",
+    signals: [],
+  });
+  const plain = renderToStaticMarkup(
+    React.createElement(AnomalyAnalysis, { analysis: plainAnalysis, rows: [], publishedAt: PUBLISHED }),
+  );
+  assert.match(plain, />Нет признаков<\/b>/);
+  assert.doesNotMatch(plain, /Похоже на продвижение или ленту ВК/);
 });

@@ -120,7 +120,7 @@ export const OPERATION_TEXT: Record<string, OperationText> = {
   },
   getPublicationAnomalyAnalysis: {
     section: "publications", title: "Анализ динамики публикации",
-    text: "Итоговый уровень, исходный уровень до контекстной проверки, признаки и качество данных. Поля recheckReason и recheckMethodVersion заполняются только после пересмотра. Пост без анализа — уровень null и статус pending.",
+    text: "Итоговый уровень, исходный уровень до контекстной проверки, признаки, качество данных и контекст продвижения или ленты ВК (promotion). Поля recheckReason и recheckMethodVersion заполняются только после пересмотра. Пост без анализа — уровень null и статус pending.",
     example: "/api/v1/publications/{uuid}/anomaly-analysis",
   },
   getRatingForecastMonths: {

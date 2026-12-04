@@ -1,5 +1,5 @@
 {
-  "sourceSha256": "94eb6d30acc979471b0c686edec320facad83a728a1ffcd23e585e71128bf2ba",
+  "sourceSha256": "42636ae10e96872f8a1d5b08d5d7297f279583e49d926f1f69d299a20050faba",
   "version": "1.0.0",
   "operations": [
     {
@@ -465,6 +465,10 @@
         {
           "name": "accountFindings",
           "type": "object[]"
+        },
+        {
+          "name": "promotion",
+          "type": "object | null"
         },
         {
           "name": "methodologyVersion",

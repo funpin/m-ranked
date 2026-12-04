@@ -6970,6 +6970,17 @@ components:
           maxItems: 7
           description: 'Аккаунтные находки, в которые входит пост; уровень поста они не меняют.'
           items: { $ref: '#/components/schemas/AccountAnomalyFinding' }
+        promotion:
+          description: 'Контекст продвижения или рекомендаций ленты ВК; не повышает уровень аномалии.'
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [kind, summary]
+              properties:
+                kind: { type: string }
+                summary: { type: string }
+                meta: { type: object, additionalProperties: true }
+            - type: 'null'
         methodologyVersion: { type: string, const: anomaly-dynamics-v2 }
         disclaimer: { type: string }
     ComparisonDashboard:

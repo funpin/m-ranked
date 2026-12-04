@@ -213,6 +213,29 @@ def levels_body(account_id: str, dataset_revision: int, rows: list[dict[str, Any
     }
 
 
+def _promotion_body(
+    row: dict[str, Any] | None,
+    analyzed: bool,
+    account_findings: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Постовой контекст продвижения ВК (ADR-019), с фоллбеком на аккаунтную находку."""
+    if analyzed and row is not None and row.get("promotion_kind"):
+        meta = dict(row.get("promotion_meta") or {})
+        return {
+            "kind": str(row["promotion_kind"]),
+            "summary": str(meta.get("summary") or ""),
+            "meta": meta,
+        }
+    for finding in account_findings:
+        if finding.get("kind") == "promotion":
+            return {
+                "kind": "account_promotion",
+                "summary": str(finding.get("summary") or finding.get("headline") or ""),
+                "meta": dict(finding.get("metrics") or {}),
+            }
+    return None
+
+
 def analysis_body(publication_id: str, dataset_revision: int, row: dict[str, Any] | None,
                   findings: list[dict[str, Any]] = ()) -> dict[str, Any]:
     """Тело ответа. Пост без анализа — не ошибка, а «ещё не проанализирован».
@@ -223,6 +246,7 @@ def analysis_body(publication_id: str, dataset_revision: int, row: dict[str, Any
     analyzed = row is not None and row["analyzed_at"] is not None
     level = int(row["level"]) if analyzed else None
     insufficient = analyzed and level == 0 and "no_precise_metrics" in (row.get("quality") or {}).get("codes", [])
+    account_findings = [finding_body(item) for item in findings]
     return {
         "publicationId": publication_id, "datasetRevision": dataset_revision,
         "status": "analyzed" if analyzed else "pending",
@@ -240,7 +264,8 @@ def analysis_body(publication_id: str, dataset_revision: int, row: dict[str, Any
         "normVersion": row["norm_version_id"] if analyzed else None,
         "detectorVersions": dict(row["detector_versions"] or {}) if analyzed else {},
         "reviewStatus": row["review_status"] if row is not None else "unreviewed",
-        "accountFindings": [finding_body(item) for item in findings],
+        "accountFindings": account_findings,
+        "promotion": _promotion_body(row, analyzed, account_findings),
         "methodologyVersion": METHODOLOGY_VERSION, "disclaimer": DISCLAIMER,
     }
 

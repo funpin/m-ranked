@@ -1,7 +1,7 @@
 "use client";
 import dynamic from "next/dynamic";
 import { use, useState } from "react";
-import { ArrowUpRight, ChevronRight, CircleHelp, LocateFixed, UsersRound } from "lucide-react";
+import { ArrowUpRight, ChevronRight, CircleHelp, LocateFixed, Megaphone, UsersRound } from "lucide-react";
 import Link from "@/components/native-link";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
@@ -17,7 +17,7 @@ import { LevelIcon, PatternIcon } from "@/components/anomaly-icons";
 import { legacyDate } from "@/lib/format";
 import { accountHref, publicationHref } from "@/lib/entity-routes";
 import { FAMILY_NAMES, METRIC_NAMES, intervalText, markerId, miniChart, referenceExplanation, scaleText, summaryLine, type AnalysisLoad } from "@/lib/anomaly";
-import type { AccountAnomalyFinding, AnomalySignal, HistorySnapshot, PublicationAnomalyAnalysis } from "@/lib/types";
+import type { AccountAnomalyFinding, AnomalySignal, HistorySnapshot, PublicationAnomalyAnalysis, PublicationPromotion } from "@/lib/types";
 import type { NeighborContextLoad } from "@/lib/neighbor-context-loader";
 import type { ContextWindow } from "@/lib/neighbor-context";
 import { cn } from "@/lib/utils";
@@ -29,13 +29,22 @@ const MiniChart = dynamic(() => import("./anomaly-mini-chart"), {
 
 function Summary({ analysis }: { analysis: PublicationAnomalyAnalysis }) {
   const line = summaryLine(analysis);
-  const findings = analysis.accountFindings ?? [];
+  const promotion = analysis.promotion ?? null;
+  const showPromotionPill = line.level === 0 && promotion !== null;
+  const findings = (analysis.accountFindings ?? []).filter(
+    (item) => !(showPromotionPill && item.kind === "promotion"),
+  );
+  const hasContext = findings.length > 0 || showPromotionPill;
   return (
     <span className="inline-flex flex-wrap items-center gap-2" data-testid="saved-anomaly-status">
       <LevelIcon level={line.level} className={cn("size-4 shrink-0", line.calm ? "text-muted-foreground" : line.tone === "red" ? "text-destructive" : "text-chart-3")} />
-      {line.calm ? <b className="font-semibold">{line.label.replace(/^./, (letter) => letter.toUpperCase())}{findings.length && line.level === 0 ? " у поста" : ""}</b>
+      {line.calm ? <b className="font-semibold">{line.label.replace(/^./, (letter) => letter.toUpperCase())}{hasContext && line.level === 0 ? " у поста" : ""}</b>
         : <><span className="text-muted-foreground text-xs font-normal">Итоговая оценка</span>
           <StatusPill tone={line.tone === "red" ? "red" : "amber"}>{line.label}</StatusPill></>}
+      {showPromotionPill ? <span className="inline-flex items-center gap-1.5" data-testid="post-promotion-summary">
+        <Megaphone className="text-chart-2 size-3.5 shrink-0" aria-hidden="true" />
+        <StatusPill tone="blue">Похоже на продвижение или ленту ВК</StatusPill>
+      </span> : null}
       {/* Пост без собственных признаков, но из аккаунтной находки: сама
           закономерность видна только на многих постах, и «нет признаков» без
           неё читалось бы как «всё обычно». */}
@@ -191,6 +200,21 @@ function AccountFindingRefs({ findings }: { findings: readonly AccountAnomalyFin
   </section>;
 }
 
+function PromotionContext({ promotion }: { promotion: PublicationPromotion }) {
+  return (
+    <div className="border-chart-2/30 bg-chart-2/8 mt-2 rounded-lg border px-3 py-2.5 text-xs" data-testid="post-promotion-context">
+      <div className="text-chart-2 flex items-center gap-1.5 font-semibold">
+        <Megaphone className="size-3.5 shrink-0" aria-hidden="true" />
+        <span>Похоже на продвижение или ленту ВК</span>
+      </div>
+      {promotion.summary ? <p className="text-foreground mt-1 leading-relaxed">{promotion.summary}</p> : null}
+      <p className="text-muted-foreground mt-1 leading-relaxed">
+        Счётчики не различают платное продвижение и рекомендации ленты ВК; это контекст поста, а не признак искусственной активности.
+      </p>
+    </div>
+  );
+}
+
 export function AnomalyAnalysisSkeleton() {
   return (
     <section className="bg-muted/40 border-border mb-4 rounded-xl border px-4 py-3 text-sm" aria-busy="true" aria-label="Анализ динамики загружается" data-testid="anomaly-card-skeleton">
@@ -214,10 +238,10 @@ export function DeferredAnomalyAnalysis({ load, ...props }: {
 /** Карточка анализа на странице поста — свёрнута по умолчанию: одна строка с
  *  уровнем, числом признаков и временем анализа. Развёрнутая объясняет каждый
  *  признак формулой, мини-графиком и честными альтернативами. */
-export function AnomalyAnalysis({ analysis, loadFailed = false, neighborContext, neighborContextFailed = false, rows, publishedAt, onShow }: {
+export function AnomalyAnalysis({ analysis, loadFailed = false, neighborContext, neighborContextFailed = false, rows, publishedAt, onShow, defaultOpen = false }: {
   analysis: PublicationAnomalyAnalysis | null; loadFailed?: boolean; rows: readonly HistorySnapshot[];
   neighborContext?: NeighborContextLoad | null; neighborContextFailed?: boolean;
-  publishedAt: string; onShow?: (id: string) => void;
+  publishedAt: string; onShow?: (id: string) => void; defaultOpen?: boolean;
 }) {
   if (loadFailed) {
     return (
@@ -229,11 +253,14 @@ export function AnomalyAnalysis({ analysis, loadFailed = false, neighborContext,
   }
   if (!analysis) return null;
   const summary = summaryLine(analysis);
+  const promotion = analysis.promotion ?? null;
+  const hasAccountPromotion = Boolean(analysis.accountFindings?.some((item) => item.kind === "promotion"));
+  const showInlinePromotionMark = Boolean(promotion || hasAccountPromotion) && !(summary.level === 0 && promotion !== null);
   const contextByInterval = new Map<string, ContextWindow>(neighborContext?.windows.map((window): [string, ContextWindow] =>
     [`${window.startAt}|${window.endAt}`, window]) ?? []);
   return (
     <TooltipProvider><section className="bg-muted/40 border-border mb-4 rounded-xl border text-sm" aria-labelledby="anomaly-title" data-testid="anomaly-card">
-      <Collapsible>
+      <Collapsible defaultOpen={defaultOpen}>
         {/* Кнопка внутри заголовка, а не наоборот: так раскрывающийся блок
             читается скринридером как заголовок раздела с состоянием. */}
         <div className="flex items-center gap-1 pr-3">
@@ -244,7 +271,7 @@ export function AnomalyAnalysis({ analysis, loadFailed = false, neighborContext,
                 <span className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                   <span className="font-heading font-semibold">Анализ динамики</span>
                   <Summary analysis={analysis} />
-                  <PromotionMark promoted={Boolean(analysis.accountFindings?.some((item) => item.kind === "promotion"))} />
+                  <PromotionMark promoted={showInlinePromotionMark} />
                 </span>
                 {summary.count || summary.analyzedAt ? <span className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs tabular-nums">
                   {summary.count ? <span>{summary.count}</span> : null}
@@ -267,6 +294,7 @@ export function AnomalyAnalysis({ analysis, loadFailed = false, neighborContext,
               Скачок есть; общий рост после новых постов ослабляет вывод. Источник просмотров неизвестен.
             </p> : null}
           {neighborContextFailed ? <p className="text-muted-foreground text-xs">Контекст временно недоступен; исходные сигналы сохранены.</p> : null}
+          {promotion ? <PromotionContext promotion={promotion} /> : null}
           {analysis.signals.length ? <>
             <p className="text-muted-foreground pt-1 text-xs">Сигналы аномалий · {analysis.signals.length}</p>
             <ol className="mt-1" aria-label="Сигналы аномалий">
