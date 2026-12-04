@@ -339,40 +339,46 @@ def _post_day_index(post: LedgerPost, day: str) -> int:
 
 def _day_stats(
     items: Sequence[LedgerPost],
-) -> tuple[dict[int, list[int]], dict[int, list[int]], dict[int, int], dict[int, float]]:
+) -> tuple[dict[int, list[int]], dict[int, list[int]], dict[int, list[float]], dict[int, int], dict[int, float]]:
     views_by_k: dict[int, list[int]] = {}
     totals: dict[int, list[int]] = {}
+    shares_by_k: dict[int, list[float]] = {}
     for post in items:
+        early_views = post.ledger.early.views if post.ledger.early is not None and post.ledger.early.views > 0 else 0
         for day, views, reactions, _ in post.ledger.days:
             k = _post_day_index(post, day)
             views_by_k.setdefault(k, []).append(views)
             pair = totals.setdefault(k, [0, 0])
             pair[0] += views
             pair[1] += reactions
+            if early_views > 0:
+                shares_by_k.setdefault(k, []).append(views / early_views)
     base = {k: sorted(values)[len(values) // 2] for k, values in views_by_k.items()
             if len(values) >= PROMOTION_MIN_BASE_POSTS}
     response = {k: pair[1] / pair[0] for k, pair in totals.items() if pair[0] > 0}
-    return views_by_k, totals, base, response
+    return views_by_k, totals, shares_by_k, base, response
 
 
 def _platform_day_baselines(
-    stats_by_account: Mapping[UUID, tuple[dict[int, list[int]], dict[int, list[int]], dict[int, int], dict[int, float]]],
+    stats_by_account: Mapping[UUID, tuple[dict[int, list[int]], dict[int, list[int]], dict[int, list[float]], dict[int, int], dict[int, float]]],
     target: UUID,
 ) -> tuple[dict[int, float], dict[int, float]]:
-    medians_by_k: dict[int, list[int]] = {}
+    medians_by_k: dict[int, list[float]] = {}
     counts_by_k: dict[int, int] = {}
+    resp_counts_by_k: dict[int, int] = {}
     resp_by_k: dict[int, list[float]] = {}
-    for account, (views_by_k, totals, _, _) in stats_by_account.items():
+    for account, (views_by_k, totals, shares_by_k, _, _) in stats_by_account.items():
         if account == target:
             continue
-        for k, values in views_by_k.items():
+        for k, values in shares_by_k.items():
             counts_by_k[k] = counts_by_k.get(k, 0) + len(values)
             ordered = sorted(values)
             medians_by_k.setdefault(k, []).append(ordered[len(ordered) // 2])
         for k, pair in totals.items():
             if pair[0] > 0:
+                resp_counts_by_k[k] = resp_counts_by_k.get(k, 0) + len(views_by_k.get(k, ()))
                 resp_by_k.setdefault(k, []).append(pair[1] / pair[0])
-    platform_base = {
+    platform_share = {
         k: float(sorted(values)[len(values) // 2])
         for k, values in medians_by_k.items()
         if counts_by_k.get(k, 0) >= PROMOTION_MIN_BASE_POSTS
@@ -380,9 +386,9 @@ def _platform_day_baselines(
     platform_response = {
         k: float(sorted(values)[len(values) // 2])
         for k, values in resp_by_k.items()
-        if counts_by_k.get(k, 0) >= PROMOTION_MIN_BASE_POSTS
+        if resp_counts_by_k.get(k, 0) >= PROMOTION_MIN_BASE_POSTS
     }
-    return platform_base, platform_response
+    return platform_share, platform_response
 
 
 def _promotion_days(
@@ -390,31 +396,42 @@ def _promotion_days(
     start: date,
     computed_for: date,
     *,
-    platform_base: Mapping[int, float] | None = None,
+    platform_share: Mapping[int, float] | None = None,
     platform_response: Mapping[int, float] | None = None,
 ) -> dict[UUID, list[tuple[int, str, int, int, float, float]]]:
     """Сутки постов аккаунта, похожие на продвижение: (k, дата, просмотры, реакции, превышение,
     ожидаемые реакции при отклике аккаунта или площадки)."""
-    _, _, own_base, own_response = _day_stats(items)
-    base: dict[int, float] = {k: float(value) for k, value in own_base.items()}
-    if platform_base:
-        for k, value in platform_base.items():
-            base[k] = min(base[k], float(value)) if k in base else float(value)
-    response: dict[int, float] = dict(own_response)
+    _, _, _, own_base, own_response = _day_stats(items)
+    response: dict[int, float] = {}
     if platform_response:
-        for k, value in platform_response.items():
-            response[k] = max(response.get(k, 0.0), float(value))
+        response.update({k: float(value) for k, value in platform_response.items()})
+    response.update(own_response)
     night_limit = _promotion_night_limit(items)
     found: dict[UUID, list[tuple[int, str, int, int, float, float]]] = {}
     for post in items:
+        early_views = post.ledger.early.views if post.ledger.early is not None and post.ledger.early.views > 0 else 0
         days = []
         for day, views, reactions, night in post.ledger.days:
             k = _post_day_index(post, day)
-            if (k not in base or views < PROMOTION_MIN_VIEWS or not start <= date.fromisoformat(day) < computed_for
-                    or views < PROMOTION_EXCESS * max(base[k], 1.0) or night > night_limit * views):
+            own_k = float(own_base[k]) if k in own_base else None
+            expected_platform_k = (
+                early_views * float(platform_share[k])
+                if early_views > 0 and platform_share and k in platform_share
+                else None
+            )
+            if own_k is not None and expected_platform_k is not None:
+                base_k = min(own_k, expected_platform_k)
+            elif own_k is not None:
+                base_k = own_k
+            elif expected_platform_k is not None:
+                base_k = expected_platform_k
+            else:
                 continue
-            # Ожидаемые реакции на эти просмотры при отклике аккаунта/площадки того же возраста.
-            days.append((k, day, views, reactions, views / max(base[k], 1.0), response.get(k, 0.0) * views))
+            if (views < PROMOTION_MIN_VIEWS or not start <= date.fromisoformat(day) < computed_for
+                    or views < PROMOTION_EXCESS * max(base_k, 1.0) or night > night_limit * views):
+                continue
+            # Ожидаемые реакции на эти просмотры при отклике аккаунта (или площадки, если своего нет).
+            days.append((k, day, views, reactions, views / max(base_k, 1.0), response.get(k, 0.0) * views))
         if days:
             found[post.publication_id] = days
     return found
@@ -550,9 +567,9 @@ def promotion_findings(posts: Sequence[LedgerPost], computed_for: date,
     for account, items in by_account.items():
         if not items:
             continue
-        p_base, p_resp = _platform_day_baselines(stats_by_account, account)
+        p_share, p_resp = _platform_day_baselines(stats_by_account, account)
         candidates[account] = _promotion_days(
-            items, start, computed_for, platform_base=p_base, platform_response=p_resp,
+            items, start, computed_for, platform_share=p_share, platform_response=p_resp,
         )
     # Сутки, когда «продвижение» видно у половины аккаунтов площадки, — событие
     # площадки (обновление счётчиков), а не аккаунта.

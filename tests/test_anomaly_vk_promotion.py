@@ -335,6 +335,113 @@ def test_late_start_and_live_burst_detected_without_raising_level() -> None:
     assert promo_burst["reasons"] == ["live_burst"]
 
 
+def test_coupled_burst_with_single_stray_reaction_returns_none() -> None:
+    norms = _vk_norm()
+    published = datetime(2026, 10, 1, 9, 0, tzinfo=timezone.utc)
+    # 1 600 просмотров с 0 реакций в первые 2 часа (outside_reactions == 0), затем всплеск +1 000
+    # просмотров на 3–5 ч с единственной случайной реакцией -> burst_response даёт outcome == "coupled",
+    # но живых реакций недостаточно (1 < 2, ERV = 1 / 1000).
+    at = []
+    views = []
+    reacts = []
+    for step in range(1, 75 * 4):  # шаг 15 мин для ровной почасовой сетки
+        age_sec = step * 15 * 60
+        at.append(published + timedelta(seconds=age_sec))
+        if age_sec <= 2 * 3600:
+            v = round(1600 * (age_sec / (2 * 3600)))
+            r = 0
+        elif age_sec <= 3 * 3600:
+            v = 1600 + round(1000 * ((age_sec - 2 * 3600) / 3600))
+            r = 1 if age_sec >= int(2.5 * 3600) else 0
+        else:
+            v = 2600
+            r = 1
+        views.append(v)
+        reacts.append(r)
+    stray_series = PostSeries(
+        UUID(int=33252),
+        UUID(int=7004),
+        "vk",
+        published,
+        False,
+        tuple(at),
+        {Metric.VIEWS: tuple(views), Metric.REACTIONS: tuple(reacts)},
+        publication_type="photo",
+    )
+    prepared = prepare(stray_series, stray_series.observed_at[-1], CADENCE)
+    burst = burst_response(prepared)
+    assert burst is not None
+    assert burst.outside_reactions == 0.0
+    assert burst.reactions == 1.0
+    assert burst.outcome == "coupled"
+    assert detect_promotion(
+        prepared,
+        platform_norm=norms.platform,
+        audience_offset=0,
+        burst=burst,
+    ) is None
+
+    # То же для порога по ERV: 2 реакции на всплеск 2 500 просм. (0.8 / 1000 < 1.5 / 1000) при outside_reactions == 0 -> None.
+    two_reacts_burst = BurstResponse(
+        start_age=2 * HOUR,
+        end_age=4 * HOUR,
+        views=2500.0,
+        reactions=2.0,
+        outside_views=1600.0,
+        outside_reactions=0.0,
+        reference_views=4100.0,
+        share=(2.0 / 2500.0) / (0.5 / 1601.0),
+        surprise=0.0,
+    )
+    assert two_reacts_burst.outcome == "coupled"
+    assert detect_promotion(
+        prepared,
+        platform_norm=norms.platform,
+        audience_offset=0,
+        burst=two_reacts_burst,
+    ) is None
+
+    # Поздний старт (< 5 % к 6 ч: 100 из 5 000) с outcome == "coupled", но всего 1 реакцией -> None.
+    late_at = tuple(published + timedelta(minutes=15 * i) for i in range(1, 75 * 4))
+    late_v = []
+    late_r = []
+    for i in range(1, 75 * 4):
+        age_sec = i * 15 * 60
+        if age_sec <= 6 * 3600:
+            v = round(100 * (age_sec / (6 * 3600)))
+            r = 0
+        elif age_sec <= 9 * 3600:
+            v = 100 + round(3000 * ((age_sec - 6 * 3600) / (3 * 3600)))
+            r = 1 if age_sec >= 8 * 3600 else 0
+        else:
+            v = 3100 + round(1900 * min(1.0, (age_sec - 9 * 3600) / (63 * 3600)))
+            r = 1
+        late_v.append(v)
+        late_r.append(r)
+    late_stray = PostSeries(
+        UUID(int=33253),
+        UUID(int=7005),
+        "vk",
+        published,
+        False,
+        late_at,
+        {Metric.VIEWS: tuple(late_v), Metric.REACTIONS: tuple(late_r)},
+        publication_type="photo",
+    )
+    prepared_late = prepare(late_stray, late_stray.observed_at[-1], CADENCE)
+    late_burst = burst_response(prepared_late)
+    assert late_burst is not None
+    assert late_burst.outside_reactions == 0.0
+    assert late_burst.reactions == 1.0
+    assert late_burst.outcome == "coupled"
+    assert detect_promotion(
+        prepared_late,
+        platform_norm=norms.platform,
+        audience_offset=0,
+        burst=late_burst,
+    ) is None
+
+
 def test_organic_high_v24_decay_and_worker_promotion_persistence() -> None:
     norms = _vk_norm()
     # Органический крупный пост с V24 = 20 000 и нормальным затуханием (ниже 3× нормы) — не лесенка.

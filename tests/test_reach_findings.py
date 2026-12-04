@@ -309,10 +309,34 @@ def test_a_long_strong_lone_run_is_promotion():
 def test_promotion_days_not_blinded_when_account_promotes_most_posts():
     others = [p for a in range(2, 12) for p in campaign(a)]
     promoted_indices = set(range(28))  # 28 из 40 (70 %) постов продвигаются в дни 2..5
-    items = campaign(1, promoted=promoted_indices, response=0.2, night=0.1, excess=25.0)
+    items = campaign(1, promoted=promoted_indices, response=0.0, night=0.1, excess=25.0)
     (finding,) = of(promotion_findings(items + others, TODAY))
     assert finding.kind == "promotion" and finding.status == 1
     assert {member.int % 10_000 for member in finding.members} == promoted_indices
+
+
+def test_large_organic_vk_account_not_falsely_flagged_as_promotion():
+    others = [p for a in range(2, 12) for p in campaign(a)]
+    # Крупный органический федеральный вуз: V24 = 20 000 (в 20 раз выше мелких аккаунтов),
+    # нормальное затухание пропорционально V24 (4000, 2666, 2000, 1600 в дни 2..5) и более низкий
+    # естественный ERV 0,8 % (против 4 % у мелких аккаунтов). Ложных находок быть не должно.
+    start = datetime(2026, 9, 10, 9, tzinfo=timezone.utc)
+    large_organic = []
+    for i in range(40):
+        published = start + timedelta(hours=18 * i)
+        first = published.astimezone(MOSCOW_TZ).date()
+        days = []
+        for k in range(1, 15):
+            day = first + timedelta(days=k)
+            if day >= TODAY:
+                break
+            views = 8_000 // k
+            reactions = views * 8 // 1000
+            night_views = views * 8 // 100
+            days.append((day.isoformat(), views, reactions, night_views))
+        ledger = TailLedger(Point(86400, 20_000, 160), None, None, days=tuple(days))
+        large_organic.append(LedgerPost(UUID(int=99 * 10_000 + i), UUID(int=99), "vk", published, False, ledger))
+    assert not of(promotion_findings(large_organic + others, TODAY), account=99)
 
 
 def test_promotion_findings_include_post_level_promotion_kind_members():

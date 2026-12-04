@@ -95,8 +95,13 @@ def detect_promotion(
         return None
 
     stair = _detect_staircase(prepared, views, reactions, platform_norm, audience_offset)
-    late = _detect_late_start(views, reactions, platform_norm, burst)
-    live = burst is not None and burst.outcome == "coupled" and burst.reactions > 0
+    late = _detect_late_start(views, reactions, platform_norm)
+    live = False
+    if burst is not None and burst.outcome == "coupled":
+        burst_early_erv = _early_erv(
+            views, reactions, platform_norm, min(float(DAY), max(0.0, burst.start_age)),
+        )
+        live = _has_live_reactions(burst.views, burst.reactions, burst_early_erv)
 
     reasons: list[str] = []
     if stair is not None:
@@ -313,6 +318,19 @@ def _has_night_trough(day: _LocalDay) -> bool:
     return peak > 0.0 and min(night_windows) <= MAX_QUIET_OVER_PEAK * peak
 
 
+def _has_live_reactions(
+    delta_views: float,
+    delta_reactions: float,
+    early_erv: float,
+    *,
+    min_reactions: int = LATE_START_MIN_REACTIONS,
+) -> bool:
+    if delta_views <= 0.0 or delta_reactions < min_reactions:
+        return False
+    erv = delta_reactions / max(delta_views, 1.0)
+    return erv >= MIN_ERV_SHARE * early_erv or erv >= MIN_RUN_REACTIONS_PER_K / 1000.0
+
+
 def _run_valid(
     views: MetricSeries,
     reactions: MetricSeries,
@@ -325,9 +343,8 @@ def _run_valid(
     total_reactions = sum(day.reactions for day in run)
     if total_reactions <= 0.0:
         return False
-    run_erv = total_reactions / total_views
     early_erv = _early_erv(views, reactions, platform_norm, min(float(DAY), max(0.0, run[0].start_age)))
-    return run_erv >= MIN_ERV_SHARE * early_erv or run_erv >= MIN_RUN_REACTIONS_PER_K / 1000.0
+    return _has_live_reactions(total_views, total_reactions, early_erv, min_reactions=0)
 
 
 def _early_erv(
@@ -397,7 +414,6 @@ def _detect_late_start(
     views: MetricSeries,
     reactions: MetricSeries,
     platform_norm: Norm | None,
-    burst: BurstResponse | None,
 ) -> tuple[int, int] | None:
     if views.ages[-1] < LATE_START_HORIZON or reactions.ages[-1] < LATE_START_HORIZON:
         return None
@@ -413,15 +429,10 @@ def _detect_late_start(
         return None
     late_views = max(0.0, v72 - v6)
     late_reactions = max(0.0, r72 - r6)
-    if burst is not None and burst.outcome == "coupled" and burst.reactions > 0:
-        return round(late_views), round(v72)
-    if late_reactions < LATE_START_MIN_REACTIONS:
-        return None
-    late_erv = late_reactions / max(late_views, 1.0)
     early_erv = _platform_erv(platform_norm)
     if v6 >= 50.0 and r6 >= 3.0:
         early_erv = r6 / v6
-    if late_erv < MIN_ERV_SHARE * early_erv and late_erv < MIN_RUN_REACTIONS_PER_K / 1000.0:
+    if not _has_live_reactions(late_views, late_reactions, early_erv):
         return None
     return round(late_views), round(v72)
 
