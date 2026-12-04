@@ -304,3 +304,33 @@ def test_a_long_strong_lone_run_is_promotion():
     others = [p for a in range(2, 12) for p in campaign(a)]
     (finding,) = of(promotion_findings(campaign(1, promoted={30}, excess=30.0) + others, TODAY))
     assert {member.int % 10_000 for member in finding.members} == {30}
+
+
+def test_promotion_days_not_blinded_when_account_promotes_most_posts():
+    others = [p for a in range(2, 12) for p in campaign(a)]
+    promoted_indices = set(range(28))  # 28 из 40 (70 %) постов продвигаются в дни 2..5
+    items = campaign(1, promoted=promoted_indices, response=0.2, night=0.1, excess=25.0)
+    (finding,) = of(promotion_findings(items + others, TODAY))
+    assert finding.kind == "promotion" and finding.status == 1
+    assert {member.int % 10_000 for member in finding.members} == promoted_indices
+
+
+def test_promotion_findings_include_post_level_promotion_kind_members():
+    from anomaly_analysis.v2.account_findings import with_texts
+    others = [p for a in range(2, 12) for p in campaign(a)]
+    base_items = campaign(1)
+    # 3 поста помечены на уровне поста (promotion_kind="staircase"), без заполненных ledger.days-волн.
+    items = [
+        LedgerPost(
+            post.publication_id, post.account_id, post.platform, post.published_at,
+            post.is_repost, post.ledger, post.institution_id, post.publication_type,
+            promotion_kind="staircase" if idx in (4, 8, 12) else None,
+        )
+        for idx, post in enumerate(base_items)
+    ]
+    (finding,) = of(promotion_findings(items + others, TODAY))
+    assert finding.kind == "promotion" and finding.status == 1
+    assert {member.int % 10_000 for member in finding.members} == {4, 8, 12}
+    metrics = with_texts(finding).metrics
+    assert metrics["summary"] and metrics["headline"]
+    assert "накрут" not in metrics["summary"].lower() and "бот" not in metrics["summary"].lower()

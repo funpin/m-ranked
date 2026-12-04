@@ -240,6 +240,7 @@ class LedgerPost:
     ledger: TailLedger
     institution_id: UUID | None = None
     publication_type: str | None = None
+    promotion_kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
