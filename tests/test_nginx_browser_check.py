@@ -216,10 +216,15 @@ def test_app_cache_lifetime_reaches_the_public_layer(site):
     assert Stub.renders["/accounts/k9"] == 1
 
 
-def test_rsc_navigation_without_cookie_is_challenged_and_prefetch_is_not(site):
+def test_rsc_and_prefetch_without_cookie_are_challenged_and_with_cookie_pass(site):
     base, _, _ = site
+    # AUD-004: без куки mr_pass ни RSC, ни Next-Router-Prefetch не обходят pass.js.
     assert get(base + "/institutions/4", headers={"RSC": "1"})[0] == 429
-    assert get(base + "/institutions/5", headers={"Next-Router-Prefetch": "1", "RSC": "1"})[0] == 200
+    assert get(base + "/institutions/5", headers={"Next-Router-Prefetch": "bypass1"})[0] == 429
+    assert get(base + "/institutions/5", headers={"Next-Router-Prefetch": "1", "RSC": "1"})[0] == 429
+    cookie = pass_cookie(base, "/institutions/5")
+    assert get(base + "/institutions/5", cookie=cookie,
+               headers={"Next-Router-Prefetch": "1", "RSC": "1"})[0] == 200
 
 
 def test_search_engines_and_next_files_are_not_challenged(site):
@@ -244,7 +249,7 @@ def test_pass_redirect_stays_on_site(site):
     _, _, body = get(base + "/publications/f6")
     challenge = re.search(r'var c="([^"]+)"', body).group(1)
     nonce = solve(challenge)
-    for target in ("//evil.example/x", "/\\evil.example", "https://evil.example/"):
+    for target in ("//evil.example/x", "/\\evil.example", "https://evil.example/", "/\t/evil.example", "/\x00/evil.example"):
         status, headers, _ = get(f"{base}/__pass?c={challenge}&n={nonce}&to={urllib.parse.quote(target, safe='')}")
         assert status == 303 and headers["Location"] == "/"
 
