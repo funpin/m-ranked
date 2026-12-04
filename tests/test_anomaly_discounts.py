@@ -427,3 +427,132 @@ def test_mixed_exact_then_rounded_telegram_reactions_not_zeroed_or_undercapped()
     # Exact segment ended by ~1.75h (<1K), yet rounded segment [10h, 11h] gained +1300 (1.1K -> 2.4K):
     # lower bound excess (~1100) exceeds last exact reading (~962) and is not zeroed or undercapped.
     assert ep_r is not None and 1000 <= ep_r <= 1350
+
+
+def test_merged_initial_plateau_and_pattern14_keeps_episode_reactions() -> None:
+    # First reading at 15m has 150 views and 100 reactions (R <= V so pattern 7 does not fire),
+    # followed by 100 views/h, 1 reaction/h plateau for 24h: both Sign(9, mode="initial_plateau")
+    # and Sign(14, [0, 15m]) fire and merge under ("reaction_episode",).
+    series = _build_series(
+        24 * 60, 15,
+        view_rate_fn=lambda age_h: 600.0 if age_h < 0.25 else 100.0,
+        reaction_rate_fn=lambda age_h: 400.0 if age_h < 0.25 else 1.0,
+        platform="vk",
+    )
+    verdict = assess(series)
+    assert verdict.level is Level.ARTIFICIAL_ACTIVITY_SIGNS
+    merged = [s for s in verdict.signs if s.pattern == 9 and s.render.get("mode") == "initial_plateau"]
+    assert merged and 14 in merged[0].render.get("sameEpisodePatterns", [])
+    assert merged[0].interval.start == PUBLISHED
+    assert verdict.episode_reactions is not None and 90 <= verdict.episode_reactions <= 100
+    assert verdict.episode_views is None
+
+
+def test_telegram_ending_at_power_of_10_reactions_and_views_not_zeroed_or_undercapped() -> None:
+    # 1) Reactions burst [10h, 12h] brings exact 20 -> 980, then final reading lands at "1.0K"
+    #    (where max_display_unit(1000) == 1000 gives raw low == 0).
+    published = datetime(2026, 10, 5, 9, 0, tzinfo=timezone.utc)
+    obs, views_exact, react_vals, react_qual, breakdowns = [], [], [], [], []
+    v = 0.0
+    for minute in range(15, 13 * 60 + 1, 15):
+        age_h = minute / 60.0
+        obs.append(published + timedelta(minutes=minute))
+        v += 50.0 * 0.25
+        views_exact.append(int(round(v)))
+        if age_h < 10.0:
+            r_val = int(round(age_h * 2.0))
+            react_vals.append(r_val)
+            react_qual.append("exact")
+            breakdowns.append({"👍": r_val} if r_val > 0 else {})
+        elif age_h < 12.0:
+            r_val = 20 + int(round((age_h - 10.0) * 480.0))  # reaches 980 at 12.0h (11.75h -> 860, 12.0h -> 980)
+            react_vals.append(r_val)
+            react_qual.append("exact")
+            breakdowns.append({"👍": r_val})
+        elif minute == 12 * 60:
+            react_vals.append(980)
+            react_qual.append("exact")
+            breakdowns.append({"👍": 980})
+        else:
+            react_vals.append(1000)
+            react_qual.append("rounded")
+            breakdowns.append({"👍": 1000})
+    r_series = PostSeries(
+        uuid4(), uuid4(), "telegram", published, False, tuple(obs),
+        {Metric.VIEWS: tuple(views_exact), Metric.REACTIONS: tuple(react_vals)},
+        qualities={Metric.VIEWS: ("exact",) * len(obs), Metric.REACTIONS: tuple(react_qual)},
+        reaction_breakdowns=tuple(breakdowns),
+    )
+    r_prep = prepare(r_series, obs[-1], CollectionCadence())
+    r_sign = Sign(
+        9, Family.SHAPE, Metric.REACTIONS, 0.9,
+        Interval(published + timedelta(hours=10), published + timedelta(hours=12)),
+        timedelta(hours=1), "pack", {"kind": "burst"},
+    )
+    ep_r, _ = estimate_post_discounts(r_prep, Level.ARTIFICIAL_ACTIVITY_SIGNS, [r_sign])
+    assert ep_r is not None and 940 <= ep_r <= 980
+
+    # 2) Views burst [10h, 12h] reaches 9.9K (low=9800) then ends at "10.0K" (raw low=0).
+    obs_v, raw_v, qual_v, react_v = [], [], [], []
+    v_acc, r_acc = 0.0, 0.0
+    for minute in range(15, 24 * 60 + 1, 15):
+        age_h = (minute - 7.5) / 60.0
+        if age_h < 10.0:
+            vr, rr = 50.0, 2.0
+        elif age_h < 12.0:
+            vr, rr = 4700.0, 0.0  # +9400 -> 9900 ("9.9K") at 12h
+        else:
+            vr, rr = 6.0, 0.25    # crosses 10000 ("10.0K", raw low=0) and stays "10.0K"
+        v_acc += vr * 0.25
+        r_acc += rr * 0.25
+        vi = int(round(v_acc))
+        obs_v.append(published + timedelta(minutes=minute))
+        shown_v = 10000 if vi >= 10000 else _tg_display(vi)
+        raw_v.append(shown_v)
+        qual_v.append("rounded" if vi >= 1000 else "exact")
+        react_v.append(int(round(r_acc)))
+    v_series = PostSeries(
+        uuid4(), uuid4(), "telegram", published, False, tuple(obs_v),
+        {Metric.VIEWS: tuple(raw_v), Metric.REACTIONS: tuple(react_v)},
+        qualities={Metric.VIEWS: tuple(qual_v), Metric.REACTIONS: ("exact",) * len(obs_v)},
+    )
+    v_prep = prepare(v_series, obs_v[-1], CollectionCadence())
+    v_sign = Sign(
+        19, Family.CROSS_METRIC, Metric.VIEWS, 0.85,
+        Interval(published + timedelta(hours=10), published + timedelta(hours=12)),
+        timedelta(hours=1), "view burst", {"kind": "view_burst", "outcome": "decoupled"},
+    )
+    _, ep_v = estimate_post_discounts(v_prep, Level.PRONOUNCED_ANOMALY, [v_sign])
+    assert ep_v is not None and 9000 <= ep_v <= 9500
+
+    # 3) Ending at "2.0K" (raw low=1000) after "1.9K" (low=1800) must not under-cap to 1000.
+    obs_2k, v_2k, q_2k, r_2k = [], [], [], []
+    va, ra = 0.0, 0.0
+    for minute in range(15, 24 * 60 + 1, 15):
+        age_h = (minute - 7.5) / 60.0
+        if age_h < 10.0:
+            vr, rr = 10.0, 0.5
+        elif age_h < 12.0:
+            vr, rr = 900.0, 0.0   # +1800 -> "1.9K" (low=1800) by 12h
+        else:
+            vr, rr = 9.0, 0.5     # reaches 2008 -> "2.0K" (raw low=1000) by 24h
+        va += vr * 0.25
+        ra += rr * 0.25
+        vi = int(round(va))
+        obs_2k.append(published + timedelta(minutes=minute))
+        v_2k.append(2000 if 2000 <= vi < 2100 else _tg_display(vi))
+        q_2k.append("rounded" if vi >= 1000 else "exact")
+        r_2k.append(int(round(ra)))
+    s_2k = PostSeries(
+        uuid4(), uuid4(), "telegram", published, False, tuple(obs_2k),
+        {Metric.VIEWS: tuple(v_2k), Metric.REACTIONS: tuple(r_2k)},
+        qualities={Metric.VIEWS: tuple(q_2k), Metric.REACTIONS: ("exact",) * len(obs_2k)},
+    )
+    p_2k = prepare(s_2k, obs_2k[-1], CollectionCadence())
+    sign_2k = Sign(
+        19, Family.CROSS_METRIC, Metric.VIEWS, 0.85,
+        Interval(published + timedelta(hours=10), published + timedelta(hours=12)),
+        timedelta(hours=1), "view burst", {"kind": "view_burst", "outcome": "decoupled"},
+    )
+    _, ep_v_2k = estimate_post_discounts(p_2k, Level.PRONOUNCED_ANOMALY, [sign_2k])
+    assert ep_v_2k is not None and 1600 <= ep_v_2k <= 1800
