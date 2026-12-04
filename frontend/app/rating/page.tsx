@@ -28,22 +28,41 @@ export default async function RatingPage({ searchParams }: { searchParams: Promi
   const view = normalizeView(raw.view);
   // Режим «Прогноз» — значение по умолчанию и в адрес не пишется.
   const viewParam = view === "fact" ? "fact" : undefined;
-  let months: RatingForecastMonths;
+  let months: RatingForecastMonths = { months: [] };
   let forecast: RatingForecast | null = null;
   let total = 233;
+  let missingMonth = false;
   try {
     const [summary, list] = await Promise.all([api.siteSummary(), api.ratingForecastMonths()]);
     months = list;
     total = summary.ratingInstitutions ?? total;
-    if (months.months.length) forecast = await api.ratingForecast(month ?? undefined);
   } catch (error) {
     if (!(error instanceof ApiError && error.status === 404)) return <ApiFailureState retryHref="/rating" />;
-    months = { months: [] };
+  }
+  if (months.months.length) {
+    try {
+      forecast = await api.ratingForecast(month ?? undefined);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) missingMonth = true;
+      else return <ApiFailureState retryHref="/rating" />;
+    }
   }
   return <>
     <PageHeader title="Рейтинг" description="Оценка места вуза в официальном М-Рейтинге Минобрнауки по соцсетям — по нашим данным, до публикации официального списка." />
     <RatingTabs active="/rating" />
-    {!forecast ? <EmptyState title="Снимков прогноза ещё нет" description="Прогноз считается раз в сутки ночью; первый снимок появится после ближайшего расчёта." /> : <>
+    {!forecast ? <>
+      {months.months.length ? (
+        <nav aria-label="Месяц" className={cn(SEGMENTS, "mb-4")}>
+          {months.months.map((item) => <Link key={item.month} href={queryHref("/rating", { month: item.month, category, view: viewParam })} prefetch={false}
+            className={cn(SEGMENT, "hover:text-foreground")}>
+            {monthLabel(item.month)}</Link>)}
+        </nav>
+      ) : null}
+      <EmptyState
+        title={missingMonth && month ? `Снимка прогноза за ${monthLabel(month).toLowerCase()} нет` : "Снимков прогноза ещё нет"}
+        description={missingMonth ? "Выберите один из доступных месяцев выше." : "Прогноз считается раз в сутки ночью; первый снимок появится после ближайшего расчёта."}
+      />
+    </> : <>
       <ForecastMethod forecast={forecast} />
       <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <nav aria-label="Месяц" className={SEGMENTS}>

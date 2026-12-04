@@ -121,7 +121,7 @@ def _backfill(monkeypatch, *flags) -> list:
         def read_activity(self, accounts, since, until, published_since):
             return {}
 
-        def read_audience_offsets(self, accounts):
+        def read_audience_offsets(self, accounts, *, as_of=None):
             return {}
 
         def read_subscribers(self, accounts, since, until):

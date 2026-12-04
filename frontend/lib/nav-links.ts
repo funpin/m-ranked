@@ -10,7 +10,7 @@ export const NAV_LINKS = [
   // Методология одна на все площадки: параметр площадки ей не передаётся.
   { href: "/methodology", label: "Методология", platformless: true },
   // Служебный раздел: на широком экране — значок справа, в мобильном меню — текст.
-  { href: "/manage", label: "Управление", utility: true },
+  { href: "/manage", label: "Управление", utility: true, platformless: true },
 ] as const;
 
 export const MANAGE_LINK = NAV_LINKS[NAV_LINKS.length - 1];

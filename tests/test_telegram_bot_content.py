@@ -214,7 +214,7 @@ def test_spike_text():
                     f'{icon("telegram")} <a href="https://example.org/p?a=1&amp;b=2">фото</a>'
                     f" · ×8,4 · 20 ч назад · {icon('promo')} продвижение\n"
                     "412 реакций · 1 комментарий · 22 репоста · 9,2 тыс. просм.\n"
-                    f'{icon("logo")} <a href="https://m.funpin.ru/publications/{PID}">Разбор на сайте</a>')
+                    f'{icon("logo")} <a href="https://m.funpin.org/publications/{PID}">Разбор на сайте</a>')
     assert "Telegram" not in text  # площадка — нашим значком, не подписью
     source.spikes = [post("b")]
     run(content.check_spikes(bot))
@@ -232,11 +232,11 @@ def test_spike_engagement_follows_platform_capabilities():
 
 
 def test_site_link_only_for_publication_uuid():
-    assert content.spike_message(post("a")).text.count("m.funpin.ru") == 0
-    assert content.spike_message(post(PID.upper())).text.count("m.funpin.ru") == 0
+    assert content.spike_message(post("a")).text.count("m.funpin.org") == 0
+    assert content.spike_message(post(PID.upper())).text.count("m.funpin.org") == 0
     anomaly = content.anomaly_message({**flagged(PID, 3)}, 3).text
     assert anomaly.endswith(
-        f'\n{icon("logo")} <a href="https://m.funpin.ru/publications/{PID}">Разбор на сайте</a>')
+        f'\n{icon("logo")} <a href="https://m.funpin.org/publications/{PID}">Разбор на сайте</a>')
 
 
 def test_notification_icons_come_from_slots(monkeypatch):

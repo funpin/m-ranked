@@ -99,7 +99,7 @@ def main() -> None:
         activity = store.read_activity([account], since - timedelta(days=1), now,
                                        since - timedelta(days=1)).get(account)
         subscribers = store.read_subscribers([account], since - timedelta(days=1), now).get(account) or ()
-        audience_offset = store.read_audience_offsets([account]).get(account, 0)
+        audience_offset = store.read_audience_offsets([account], as_of=now).get(account, 0)
         for start in range(0, len(rows), SERIES_BATCH):
             require_space()
             chunk = rows[start:start + SERIES_BATCH]

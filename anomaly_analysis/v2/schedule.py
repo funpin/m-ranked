@@ -140,6 +140,7 @@ def plan(config: ScheduleConfig, *, platform: str, published_at: datetime, now: 
          new_points: int, analyzed_before: bool, resumed_after_gap: bool = False,
          norm_recheck: bool = False, stale: bool = False, stretch: float = 1.0,
          reference_checkpoint: bool = False, tail_ledger_stale: bool = False,
+         kinds_checkpoint: bool = False, next_kinds_at: datetime | None = None,
          silent_seconds: float = 0.0, spread: float = 1.0) -> Plan:
     """Решение по посту, срок которого наступил; `spread` — stretch_share поста."""
     age = (now - published_at).total_seconds()
@@ -147,25 +148,34 @@ def plan(config: ScheduleConfig, *, platform: str, published_at: datetime, now: 
         # Сбор прекращён: финальный анализ на всём ряду, затем заморозка.
         return Plan(True, True, now, "final")
     step = timedelta(seconds=interval(config, platform, age, stretch, spread))
+
+    def due_at(delay: timedelta) -> datetime:
+        candidate = now + delay
+        if next_kinds_at is not None and now < next_kinds_at < candidate:
+            return next_kinds_at
+        return candidate
+
     if not analyzed_before:
-        return Plan(True, False, now + step, "first")
+        return Plan(True, False, due_at(step), "first")
     if resumed_after_gap:
-        return Plan(True, False, now + step, "resumed")
+        return Plan(True, False, due_at(step), "resumed")
     if norm_recheck:
-        return Plan(True, False, now + step, "norm_recheck")
+        return Plan(True, False, due_at(step), "norm_recheck")
     if reference_checkpoint:
-        return Plan(True, False, now + step, "reference_checkpoint")
+        return Plan(True, False, due_at(step), "reference_checkpoint")
     if tail_ledger_stale:
         # Сводки позднего отклика нет или она старого формата: один анализ её строит.
-        return Plan(True, False, now + step, "tail_ledger")
+        return Plan(True, False, due_at(step), "tail_ledger")
+    if kinds_checkpoint:
+        return Plan(True, False, due_at(step), "kinds_checkpoint")
     if new_points >= config.min_new_points:
-        return Plan(True, False, now + step, "scheduled")
+        return Plan(True, False, due_at(step), "scheduled")
     # Возобновление после пробела анализируется сразу, как только проба его
     # увидит; отступ пробы ограничен интервалом анализа, поэтому задержка не
     # больше той, что у поста с обычным сбором.
     probe = (timedelta(seconds=max(config.stale_probe_seconds, config.stale_probe_backoff * silent_seconds))
              if stale else step)
-    return Plan(False, False, now + min(step, probe), "waiting_points")
+    return Plan(False, False, due_at(min(step, probe)), "waiting_points")
 
 
 def recheck_offset(config: ScheduleConfig, publication_id: UUID) -> timedelta:

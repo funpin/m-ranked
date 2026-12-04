@@ -34,14 +34,30 @@ WITH account AS (
 ), post AS (
     SELECT publication.account_id, publication.counted_at,
            publication.published_at <= %(mature_before)s AS mature,
-           latest.views_count AS views, latest.reactions_count AS reactions,
-           coalesce(latest.reactions_count, 0) + coalesce(latest.comments_count, 0)
-               + coalesce(latest.shares_count, 0) AS interactions,
-           coalesce(state.discounted_views, 0) AS wave_views,
-           CASE WHEN state.level = 3 THEN state.signals END AS signals
+           CASE WHEN latest.views_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.views_count END AS views,
+           CASE WHEN latest.reactions_quality IN ('invalid', 'suspected_reset') THEN NULL
+                ELSE latest.reactions_count END AS reactions,
+           coalesce(CASE WHEN latest.reactions_quality IN ('invalid', 'suspected_reset') THEN NULL
+                         ELSE latest.reactions_count END, 0)
+               + coalesce(CASE WHEN latest.comments_quality IN ('invalid', 'suspected_reset') THEN NULL
+                               ELSE latest.comments_count END, 0)
+               + coalesce(CASE WHEN latest.shares_quality IN ('invalid', 'suspected_reset') THEN NULL
+                               ELSE latest.shares_count END, 0) AS interactions,
+           CASE WHEN coalesce(state.review_status, 'unreviewed') IN ('explained', 'dismissed', 'data_error') THEN 0
+                ELSE coalesce(state.discounted_views, 0) END AS wave_views,
+           CASE WHEN coalesce(state.review_status, 'unreviewed') NOT IN ('explained', 'dismissed', 'data_error')
+                 AND coalesce(recheck.effective_level, state.level) = 3
+                THEN state.signals END AS signals
       FROM publication
-      LEFT JOIN analytics.publication_latest latest ON latest.publication_id = publication.id
+      LEFT JOIN analytics.publication_latest latest
+        ON latest.publication_id = publication.id AND NOT latest.synthetic AND latest.quality <> 'invalid'
       LEFT JOIN analytics.post_anomaly_state state ON state.publication_id = publication.id
+      LEFT JOIN analytics.post_anomaly_context_recheck recheck
+        ON recheck.publication_id = state.publication_id
+       AND recheck.source_analyzed_at = state.analyzed_at
+       AND recheck.source_level = state.level
+       AND state.review_status = 'unreviewed'
      WHERE publication.counted_at >= %(window_start)s AND publication.counted_at < %(window_end)s
 ), sized AS (
     -- Пакет поста: крупнейший эпизод каждой метрики (сигналы силы ≥ 0.7 у постов

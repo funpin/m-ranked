@@ -45,6 +45,55 @@ Production changes outside this flow (a hotfix by hand, a manual migration)
 are recorded in `/opt/m-ranked/deployments/` and then brought into `develop`
 by a normal task PR, so the repository stays the source of truth.
 
+### Solo-owner CI/CD risk boundary
+
+Since 2026-11-12 both `develop` and `main` rulesets intentionally keep
+`required_approving_review_count = 0` and `require_code_owner_review = false`
+so a single maintainer can ship without deadlock. This is an accepted
+operational trade-off: a PR that edits `.github/workflows/`,
+`operations/deploy/`, or `operations/github/` can weaken its own checks if
+merged without scrutiny. Compensating controls that agents MUST preserve:
+
+- Never weaken or remove gates in `.github/workflows/{ci,release,release-gates,policy,deploy}.yml`
+  or `tests/test_repository_hygiene.py`, and always call out any diff under
+  `.github/`, `operations/deploy/`, or `operations/github/` explicitly for
+  owner review before merge.
+- Keep all GitHub Actions pinned to 40-char commit SHAs and all container
+  images pinned to `@sha256:` digests; keep `gh attestation verify` and the
+  GitHub `production` environment approval gate mandatory before deployment.
+- Keep server-side `deploy-release.sh` checking `config_delta`, manual/new
+  migrations, and backup freshness before `prepare_venv` and running smoke
+  imports as an unprivileged user (`m-ranked-api`), never as `root`.
+
+## Architecture and engineering invariants
+
+Read [docs/architecture/AGENT_GUIDE.md](docs/architecture/AGENT_GUIDE.md) before
+changing database migrations, API/Nginx security, collectors, transfer,
+anomaly analysis v2, frontend caching, CI workflows, or operations scripts.
+Key rules that must hold on every PR:
+
+- **Database & migrations:** Migrations are expand-only and never run by
+  applications at startup. Every `SECURITY DEFINER` function must set an
+  explicit `search_path` starting with `pg_catalog`, revoke `PUBLIC` execute,
+  and validate caller roles/identifiers server-side. Migrations requiring
+  special operator sequencing carry `-- deploy: manual`.
+- **Perimeter & auth:** Trust `X-Real-IP` only from loopback/configured
+  proxies, strip spoofed headers at Nginx, keep `/api/v1/admin/*` non-cached
+  (`no-store`) and rate-limited, and never bypass session-bound CSRF or TOTP
+  replay checks.
+- **Resource & cache budgets:** Every in-memory cache (`api.ts` ETag cache,
+  Next.js `revision-cache.ts`, API LRU/Redis) must have an explicit byte/entry
+  bound with headroom under its systemd `MemoryMax`. Whenever a new public
+  route is added, update `PUBLIC_DOMAINS` in `frontend/lib/revision-cache.ts`
+  and verify `ANOMALY_REPORT_VISIBLE=false` gating if anomaly data is shown.
+- **Anomaly engine v2:** Keep `ABSOLUTE_PATTERNS` derived from
+  `ABSOLUTE_DETECTORS`, preserve ADR-006 non-accusatory terminology, keep
+  `EXPLORATORY_CAP = 0.45` on pattern 5, and keep `docs/research/anomaly-methods-v2.md`
+  and `frontend/content/methodology/*.mdx` synchronized with detector thresholds.
+- **Tests & CI:** Never silence test failures with broad `pytest.skip()` or
+  weakened assertions. Respect the repository's 11-file root allowlist
+  enforced by `tests/test_repository_hygiene.py`.
+
 ## No regressions in speed or functionality
 
 Every change and every new feature must keep page response times, system

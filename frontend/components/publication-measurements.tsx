@@ -110,7 +110,7 @@ function MetricChart(props: {
   const { metrics, platform, delta, preferredDefault } = props;
   const hydrated = useSyncExternalStore(subscribeNever, () => true, () => false);
   const keys = useMemo(() => metrics.map((metric) => metric.key), [metrics]);
-  const { hidden, setHidden, scale, setScale } = useHistoryPreferences(platform, delta, keys, preferredDefault);
+  const { hidden, setHidden, scale, setPreferences } = useHistoryPreferences(platform, delta, keys, preferredDefault);
 
   /** «Авто» рисует одну шкалу слева и одну справа, поэтому одновременно
    *  показываются не больше двух метрик: третья вытесняет лишнюю, а не
@@ -165,9 +165,8 @@ function MetricChart(props: {
             // toggled off; the plot always has exactly one scale mode.
             const value = next[0];
             if (value !== "shared" && value !== "auto") return;
-            // Переход в «Авто» с тремя показанными метриками тоже подрезается.
-            if (value === "auto") setHidden((old) => capped(new Set(old)));
-            setScale(value);
+            // Переход в «Авто» с тремя показанными метриками подрезает набор и меняет масштаб атомарно.
+            setPreferences((old) => (value === "auto" ? capped(new Set(old)) : old), value);
           }}
         >
           {([["shared", "1:1", "Одна шкала для всех показателей"], ["auto", "Авто", "Своя шкала у каждого показателя"]] as const).map(([value, label, hint]) => (

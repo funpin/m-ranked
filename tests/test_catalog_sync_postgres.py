@@ -70,7 +70,13 @@ def _server2(db, change) -> dict:
     return snapshot
 
 
-def _apply(db, snapshot: dict) -> dict:
+def _apply(db, snapshot: dict, *, seed_collector: bool = True) -> dict:
+    if seed_collector:
+        db.execute(
+            "INSERT INTO ops_and_admin.collector_working_set_seed(singleton, completed_at) "
+            "VALUES (true, transaction_timestamp()) "
+            "ON CONFLICT (singleton) DO UPDATE SET completed_at = EXCLUDED.completed_at"
+        )
     return db.execute("SELECT catalog.apply_catalog_sync(%s::jsonb) AS r",
                       (json.dumps(snapshot),)).fetchone()["r"]
 
@@ -358,3 +364,14 @@ def test_apply_waits_for_the_collectors_account_lock_instead_of_racing_it(db) ->
             _apply(db, snapshot)
     finally:
         collector.close()
+
+
+def test_apply_catalog_sync_refuses_unseeded_server2_host(db) -> None:
+    """AUD-003: на Сервере 2 без маркера сборочного хоста apply_catalog_sync отвергается."""
+    psycopg = pytest.importorskip("psycopg")
+    institution = _institution(db, f"Сервер 2 {uuid4()}")
+    _account(db, institution, "vk", f"s2_{uuid4().hex[:10]}")
+    snapshot = db.execute("SELECT catalog.catalog_sync_snapshot() AS s").fetchone()["s"]
+    db.execute("DELETE FROM ops_and_admin.collector_working_set_seed")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _apply(db, snapshot, seed_collector=False)

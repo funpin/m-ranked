@@ -26,6 +26,7 @@ import {
   FILTER_TOOLBAR_CLASS,
 } from "@/components/filter-toolbar";
 import { api } from "@/lib/api";
+import { anomalyReportVisible } from "@/lib/anomaly-visibility";
 import { overviewPagination } from "@/lib/overview-pagination";
 import { PLATFORM_LABELS, PLATFORM_LONG_LABELS } from "@/lib/format";
 import {
@@ -56,9 +57,10 @@ export const metadata: Metadata = {
 
 export default async function OverviewPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const params = await searchParams;
+  const anomaliesVisible = anomalyReportVisible();
   const period = normalizePeriod(params.period, "1d");
   const platform = normalizePlatform(params.platform, "all");
-  const sort = normalizeSort(params.sort, platform);
+  const sort = normalizeSort(params.sort, platform, anomaliesVisible);
   const direction = normalizeDirection(params.direction, sort);
   const q = (first(params.q) ?? "").trim();
   const cursor = first(params.cursor);
@@ -113,7 +115,7 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
               <div className={FILTER_DIRECTION_CLASS}><SortDirection name="direction" value={direction} /></div>
       <div className={FILTER_SORT_CLASS}>
                 <NativeSelect name="sort" defaultValue={sort} aria-label="Сортировка" title={sort === "anomalies" ? "Сумма красных и оранжевых счётчиков за выбранный период" : "Порядок карточек в списке"} className={FILTER_SELECT_CLASS}>
-                  <NativeSelectOption value="anomalies">Количество аномалий</NativeSelectOption>
+                  {anomaliesVisible ? <NativeSelectOption value="anomalies">Количество аномалий</NativeSelectOption> : null}
                   <NativeSelectOption value="name">Название вуза · алфавит</NativeSelectOption>
                   {platform === "all" ? (
                     <>
@@ -153,7 +155,7 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
           ratedInstitutions={summary?.ratedInstitutions ?? null} referenceInstitutions={summary?.ratingInstitutions ?? 233} /> : null}
 
         <section className="reveal grid grid-cols-[repeat(auto-fill,minmax(270px,1fr))] gap-4" aria-label="Вузы">{items.length ? (
-          items.map((item) => <OverviewCard item={item} integrationWarning={page.integrationWarning} key={item.entityId} />)
+          items.map((item) => <OverviewCard item={item} integrationWarning={page.integrationWarning} anomaliesVisible={anomaliesVisible} key={item.entityId} />)
         ) : (
           <Card><CardContent className="text-muted-foreground py-6">{q ? `По запросу «${q}» вузы не найдены.` : platform === "telegram" ? "За выбранный период публикаций не найдено." : "Вузы ещё не добавлены."}</CardContent></Card>
         )}</section>

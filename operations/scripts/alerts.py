@@ -390,18 +390,35 @@ def evaluate(now: float, traffic: dict, values: dict[str, float], host: Host, in
                           f"Посты старше недели ждут анализа {lag / 3600:.1f} ч — дольше растянутого интервала"
                           if old else "Анализ старых постов в пределах растянутого интервала"))
     reference_accounts = values.get("mranked_anomaly_reference_accounts", 0)
+    reference_active = values.get("mranked_anomaly_reference_active_accounts")
     reference_expiry = values.get("mranked_anomaly_reference_expires_at_unixtime")
     remaining = reference_expiry - now if reference_expiry is not None and math.isfinite(reference_expiry) else None
-    needs_reference = reference_accounts > 0 and (remaining is None or remaining < 3 * 86400)
+    needs_reference = reference_accounts > 0 and (
+        remaining is None or remaining < 3 * 86400 or (reference_active is not None and reference_active <= 0)
+    )
     if reference_accounts <= 0:
         reference_text = "Ограниченный эталон MAX отключён"
     elif remaining is None:
         reference_text = "Неизвестен срок активного эталона MAX: нужна проверка"
-    elif remaining <= 0:
+    elif remaining <= 0 or (reference_active is not None and reference_active <= 0):
         reference_text = "Окно новых публикаций эталона MAX завершилось: нужна проверенная замена"
     else:
         reference_text = f"До конца окна новых публикаций эталона MAX {remaining / 86400:.1f} сут; замена требует проверки"
     rules.append(Rule("analysis_reference", needs_reference, reference_text))
+    drift_review = values.get('mranked_anomaly_norm_latest_status{status="drift_review"}', 0) >= 1
+    carried_platforms = sorted(
+        match.group(1)
+        for name, value in values.items()
+        if value >= 1 and (match := re.fullmatch(r'mranked_anomaly_norm_carried\{platform="([^"]+)"\}', name))
+    )
+    norm_drift = drift_review or bool(carried_platforms)
+    if carried_platforms:
+        norm_drift_text = f"Нормы анализа задержаны из-за резкого сдвига ({', '.join(carried_platforms)}): нужен разбор"
+    elif drift_review:
+        norm_drift_text = "Новая версия норм анализа ждёт ручного разбора из-за резкого сдвига"
+    else:
+        norm_drift_text = "Нормы анализа обновляются без задержек"
+    rules.append(Rule("analysis_norm_drift", norm_drift, norm_drift_text))
     # Профиль позднего отклика считается раз в сутки; метрики нет до первого запуска.
     tail_run = values.get("mranked_anomaly_tail_last_run_unixtime")
     tail_age = (now - tail_run) / 86400 if tail_run is not None else None

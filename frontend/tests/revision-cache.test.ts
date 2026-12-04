@@ -26,7 +26,23 @@ test("public cache keys include full canonical query, origin, domain and revisio
     assert.notDeepEqual(publicCacheKey(url, 7), publicCacheKey(new URL(changed), 7));
   }
   assert.notDeepEqual(publicCacheKey(url, 7), publicCacheKey(url, 8));
-  for (const path of ["admin/jobs", "health/ready", "auth", "revision"]) assert.equal(publicCacheKey(new URL(`https://api.test/api/v1/${path}`), 7), null);
+  for (const path of ["admin/jobs", "health/ready", "auth", "revision",
+    "publications/4af36df4-271d-5408-8f47-512880569523/anomaly-analysis",
+    "accounts/4af36df4-271d-5408-8f47-512880569523/anomaly-levels"]) {
+    assert.equal(publicCacheKey(new URL(`https://api.test/api/v1/${path}`), 7), null, path);
+  }
+  const uuid = "4af36df4-271d-5408-8f47-512880569523";
+  for (const path of [
+    `accounts/${uuid}`, `accounts/${uuid}/publications?limit=100`,
+    `publications/${uuid}`, `publications/${uuid}/history?limit=3000`,
+    "findings/anomalous?period=7d", "compare/dashboard?period=30d",
+    "site/summary", "rating/forecast", "rating/forecast/months",
+    "rating/clean?month=2026-11", "rating/clean/months",
+    "rating/own", "rating/own/months",
+    "sitemap", "sitemap/publications/0",
+  ]) {
+    assert.ok(publicCacheKey(new URL(`https://api.test/api/v1/${path}`), 7) !== null, `expected cacheable: ${path}`);
+  }
 });
 
 test("внутри окна свежести снимок читается один раз, а ответ отдаётся из кэша", async () => {

@@ -148,7 +148,17 @@ def clean_month(institutions: Iterable[rf.InstitutionMonth], inflation: Mapping[
             }
         scores = {platform: _clip(base[platform] - deltas[platform]) if base.get(platform) is not None else None
                   for platform in rf.PLATFORMS}
-        scores["social"] = base["social"] - sum(weights[platform] * deltas[platform] for platform in rf.PLATFORMS)
+        # AUD-029: итоговый балл соцсетей считается по фактически обрезанным
+        # сдвигам площадок и также ограничен диапазоном [0, 100].
+        effective_deltas = {
+            platform: (base[platform] - scores[platform])
+            if base.get(platform) is not None and scores[platform] is not None
+            else 0.0
+            for platform in rf.PLATFORMS
+        }
+        scores["social"] = _clip(
+            base["social"] - sum(weights[platform] * effective_deltas[platform] for platform in rf.PLATFORMS)
+        )
         shifted[institution.code] = scores
         details[institution.code] = {"institutionId": institution.institution_id, "platforms": platforms,
                                      "rutubeBatch": rutube_batch((rutube_batches or {}).get(institution.code))}

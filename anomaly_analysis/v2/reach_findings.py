@@ -173,7 +173,7 @@ def _window(posts: Sequence, computed_for: date) -> dict[UUID, list]:
     start = computed_for - timedelta(days=WINDOW_DAYS)
     by_account: dict[UUID, list] = {}
     for post in posts:
-        if start <= post.published_at.date() < computed_for:
+        if start <= post.published_at.astimezone(MOSCOW).date() < computed_for:
             by_account.setdefault(post.account_id, []).append(post)
     return by_account
 
@@ -369,13 +369,13 @@ def _promotion_days(items: Sequence[LedgerPost], start: date,
     return found
 
 
-def _promotion_night_limit(items: Sequence[LedgerPost]) -> float:
+def _promotion_night_limit(items: Sequence[LedgerPost], base_share: float = PROMOTION_NIGHT_SHARE) -> float:
     views = summed_views(post.ledger for post in items)
     rhythm = account_rhythm(post.ledger for post in items)
-    if rhythm is None or rhythm.offset_hours <= 1:
-        return PROMOTION_NIGHT_SHARE
+    if rhythm is None or not rhythm.clock_known or rhythm.offset_hours <= 1 or not sum(views):
+        return base_share
     share = sum(views[hour] for hour in MSK_NIGHT_UTC_HOURS) / sum(views)
-    return PROMOTION_NIGHT_SHARE * max(1.0, share / PROMOTION_MSK_NIGHT_TYPICAL)
+    return base_share * max(1.0, share / PROMOTION_MSK_NIGHT_TYPICAL)
 
 
 def _longest_run(days: list[tuple[int, str, int, int, float, float]]) -> list[tuple[int, str, int, int, float, float]]:
@@ -404,7 +404,7 @@ def _strong_run(run: list) -> bool:
             and excess[len(excess) // 2] >= PROMOTION_STRONG_EXCESS)
 
 
-def promotion_reasons(post: LedgerPost) -> frozenset[str]:
+def promotion_reasons(post: LedgerPost, *, stair_night_limit: float = PROMOTION_STAIR_NIGHT) -> frozenset[str]:
     """Почему пост похож на продвижение или рекомендации: необычная форма при живых реакциях (ADR-019)."""
     if post.platform not in PROMOTION_PLATFORMS or post.publication_type in EARLY_EXCLUDED_TYPES:
         return frozenset()
@@ -415,21 +415,31 @@ def promotion_reasons(post: LedgerPost) -> frozenset[str]:
         reasons.add("late_start")
     if ledger.burst is not None and not decoupled:
         reasons.add("live_burst")
-    if _staircase(ledger.days):
+    if _staircase(ledger.days, night_limit=stair_night_limit):
         reasons.add("staircase")
     return frozenset(reasons)
 
 
-def _staircase(days: Sequence[tuple[str, int, int, int]]) -> bool:
-    """Лесенка: сутки подряд с заметным набором, спадом день ко дню и провалом ночью."""
+def _staircase(days: Sequence[tuple[str, int, int, int]], *, night_limit: float = PROMOTION_STAIR_NIGHT) -> bool:
+    """Лесенка: календарные сутки подряд с заметным набором, спадом день ко дню и провалом ночью."""
     run = days[:PROMOTION_STAIR_DAYS + 1]
-    views = [item[1] for item in run]
-    if len(run) < PROMOTION_STAIR_DAYS or min(views[:PROMOTION_STAIR_DAYS]) < PROMOTION_STAIR_MIN_VIEWS:
+    if len(run) < PROMOTION_STAIR_DAYS:
+        return False
+    parsed = [date.fromisoformat(item[0]) for item in run]
+    contiguous = [run[0]]
+    for prev_day, cur_day, item in zip(parsed, parsed[1:], run[1:]):
+        if (cur_day - prev_day).days != 1:
+            break
+        contiguous.append(item)
+    if len(contiguous) < PROMOTION_STAIR_DAYS:
+        return False
+    views = [item[1] for item in contiguous]
+    if min(views[:PROMOTION_STAIR_DAYS]) < PROMOTION_STAIR_MIN_VIEWS:
         return False
     declines = sum(PROMOTION_STAIR_DECAY[0] <= right / max(left, 1) <= PROMOTION_STAIR_DECAY[1]
                    for left, right in zip(views, views[1:]))
-    nights = sorted(item[3] / max(item[1], 1) for item in run)
-    return declines >= len(views) - 2 and nights[len(nights) // 2] <= PROMOTION_STAIR_NIGHT
+    nights = sorted(item[3] / max(item[1], 1) for item in contiguous)
+    return declines >= len(views) - 2 and nights[len(nights) // 2] <= night_limit
 
 
 def _reach_of(items: Sequence[LedgerPost], subscribers: int | None) -> float | None:
@@ -461,7 +471,8 @@ def _reason_findings(by_account: dict[UUID, list[LedgerPost]], subscribers: Mapp
             continue
         if own_response is None or own_response > PROMOTION_MAX_RESPONSE * typical:
             continue
-        reasons = {post.publication_id: promotion_reasons(post) for post in items}
+        stair_night = _promotion_night_limit(items, PROMOTION_STAIR_NIGHT)
+        reasons = {post.publication_id: promotion_reasons(post, stair_night_limit=stair_night) for post in items}
         marked = [publication for publication, codes in reasons.items() if codes]
         if len(marked) < PROMOTION_REASON_SHARE * len(items):
             continue

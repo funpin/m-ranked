@@ -172,7 +172,7 @@ def platform_score(platform: str, month: PlatformMonth | None, students: int | N
     needed = min(formula["minCoverageDays"], formula["partialBelow"] * elapsed_days)
     if month.covered_days < needed:
         return PlatformScore(None, "no_data", {}, {"coveredDays": round(month.covered_days, 1)})
-    partial = month.covered_days < formula["partialBelow"] * elapsed_days
+    partial = month.covered_days < formula["partialBelow"] * elapsed_days or students is None
     views = month.views - (month.pack_views if clean else 0)
     interactions = month.interactions - (removed_interactions(month) if clean else 0)
     average = views / month.viewed_posts if month.viewed_posts else None

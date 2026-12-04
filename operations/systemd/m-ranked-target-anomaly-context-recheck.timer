@@ -1,0 +1,12 @@
+[Unit]
+Description=Run M-Ranked contextual recheck of saved strong late-view signals periodically
+
+[Timer]
+OnCalendar=*:0/30
+RandomizedDelaySec=2min
+Persistent=true
+AccuracySec=1min
+Unit=m-ranked-target-anomaly-context-recheck.service
+
+[Install]
+WantedBy=timers.target

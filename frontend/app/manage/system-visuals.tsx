@@ -76,8 +76,8 @@ function Metric({ label, live, ring, children, spark, footer, every = "кажд�
         {ring}
         <div className="text-muted-foreground min-w-0 space-y-1 text-xs">{children}</div>
       </div>
-      {spark}
-      {footer ? <p className="text-muted-foreground text-xs">{footer}</p> : null}
+      {spark ? <div className="mt-auto" data-sparkline="">{spark}</div> : null}
+      {footer ? <p className={spark ? "text-muted-foreground text-xs" : "text-muted-foreground mt-auto text-xs"}>{footer}</p> : null}
     </Card>
   );
 }

@@ -103,6 +103,7 @@ class WorkerMetrics:
     last_batch_seconds: float = 0.0
     last_completion: float = 0.0
     reference_accounts: int = 0
+    reference_active_accounts: int = 0
     reference_expires_at: float = 0.0
 
     def samples(self):
@@ -110,7 +111,7 @@ class WorkerMetrics:
             yield "analyses_total", "counter", {"outcome": outcome}, self.outcomes[outcome]
         for level in range(4):
             yield "verdicts_total", "counter", {"level": str(level)}, self.levels[level]
-        for pattern in (1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13):
+        for pattern in (1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21):
             yield "signals_total", "counter", {"pattern": str(pattern)}, self.signals[pattern]
         yield "log_entries_total", "counter", {}, self.log_entries
         yield "seeded_total", "counter", {}, self.seeded
@@ -124,6 +125,7 @@ class WorkerMetrics:
         yield "last_batch_seconds", "gauge", {}, self.last_batch_seconds
         yield "last_completion_unixtime", "gauge", {}, self.last_completion
         yield "reference_accounts", "gauge", {}, self.reference_accounts
+        yield "reference_active_accounts", "gauge", {}, self.reference_active_accounts
         yield "reference_expires_at_unixtime", "gauge", {}, self.reference_expires_at
 
 
@@ -145,6 +147,9 @@ class Worker:
         self.metrics = WorkerMetrics()
         self.reference = bundled_reference() if config.mature_reference_enabled else None
         self.metrics.reference_accounts = len(self.reference.account_counts) if self.reference else 0
+        self.metrics.reference_active_accounts = (
+            len(self.reference.active_account_counts(self.clock())) if self.reference else 0
+        )
         self.metrics.reference_expires_at = self.reference.expires_at.timestamp() if self.reference else 0.
         self.norm_version: int | None = None
         # Самая старая норма, вывод по которой ещё не перепроверяется
@@ -160,6 +165,9 @@ class Worker:
     def run_once(self) -> int:
         started = time.monotonic()
         now = self.clock()
+        self.metrics.reference_active_accounts = (
+            len(self.reference.active_account_counts(now)) if self.reference else 0
+        )
         self._refresh_policy(started)
         self.metrics.seeded += self.store.seed_new(now, self.schedule.seed_seconds, self.config.seed_limit)
         self._refresh_norms(now)
@@ -256,6 +264,8 @@ class Worker:
                     self.metrics.signals[sign.pattern] += 1
             except Exception as error:  # ошибка одного поста не должна останавливать пачку
                 code = error.code if isinstance(error, AnalysisError) else "analysis_failed"
+                if not isinstance(error, AnalysisError):
+                    logger.exception("post analysis failed publication=%s", row.publication_id)
                 writes.append(StateWrite(row.publication_id, row.published_at, now,
                                          now + retry_after(row.attempts), error_code=code))
                 self.metrics.outcomes["failed"] += 1
@@ -308,6 +318,8 @@ class Worker:
                     new_points=new_points, analyzed_before=row.analyzed_at is not None,
                     resumed_after_gap=resumed, stale=stale, silent_seconds=silent, stretch=stretch,
                     norm_recheck=self._norm_recheck(row), tail_ledger_stale=row.tail_ledger_stale,
+                    kinds_checkpoint=(platform == "telegram" and kinds_due(row, now)),
+                    next_kinds_at=(next_kinds_milestone(published_at, now) if platform == "telegram" else None),
                     spread=stretch_share(row.publication_id),
                     reference_checkpoint=(self.reference is not None and platform == self.reference.platform
                         and self.reference.available_at <= published_at < self.reference.expires_at
@@ -344,6 +356,15 @@ def kinds_due(row: DueRow, now: datetime) -> bool:
         return True
     return any(row.analyzed_at < row.published_at + timedelta(hours=hours) <= now
                for hours in KINDS_MILESTONES_HOURS)
+
+
+def next_kinds_milestone(published_at: datetime, now: datetime) -> datetime | None:
+    """Ближайшая будущая отметка состава реакций Telegram; None — все отметки пройдены."""
+    for hours in KINDS_MILESTONES_HOURS:
+        milestone = published_at + timedelta(hours=hours)
+        if milestone > now:
+            return milestone
+    return None
 
 
 def _carried(row: DueRow, detectable_from: datetime, stream: bool = False):

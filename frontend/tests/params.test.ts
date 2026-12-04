@@ -33,6 +33,10 @@ test("overview sort keys normalize per platform before the API request", () => {
     assert.equal(normalizeSort(undefined, platform), "anomalies");
     assert.equal(normalizeSort("anomalies", platform), "anomalies");
   }
+  assert.equal(normalizeSort(undefined, "all", false), "m_rating");
+  assert.equal(normalizeSort("anomalies", "all", false), "m_rating");
+  assert.equal(normalizeSort(undefined, "vk", false), "median_reactions");
+  assert.equal(normalizeSort("anomalies", "telegram", false), "median_reactions");
 });
 
 test("queryHref preserves repeated values and omits empty fields", () => {
