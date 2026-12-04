@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_WEB_URL = "https://web.telegram.org/k/"
 CONNECT_RETRY_SECONDS = 300
+COMMENTS_CHUNK_SIZE = 100
 
 
 class TelegramWebSession:
@@ -269,11 +270,15 @@ class TelegramWebSession:
           }
         }
         """
+        rows: dict[int, int | None] = {}
         async with self._semaphore:
-            result = await self._page.evaluate(
-                script, {"username": username, "messageIds": ids},
-            )
-        if result.get("error"):
-            raise RuntimeError(f"Telegram Web query failed: {result['error']}")
-        rows = result["rows"]
-        return {int(message_id): value for message_id, value in rows.items()}
+            for offset in range(0, len(ids), COMMENTS_CHUNK_SIZE):
+                chunk = ids[offset : offset + COMMENTS_CHUNK_SIZE]
+                result = await self._page.evaluate(
+                    script, {"username": username, "messageIds": chunk},
+                )
+                if result.get("error"):
+                    raise RuntimeError(f"Telegram Web query failed: {result['error']}")
+                for message_id, value in result["rows"].items():
+                    rows[int(message_id)] = value
+        return rows

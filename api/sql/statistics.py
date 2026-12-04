@@ -80,7 +80,6 @@ WITH params AS (
       FROM newest
       JOIN capabilities capability USING(platform)
       LEFT JOIN analytics.publication_latest latest ON latest.publication_id=newest.publication_id
-       AND latest.observed_at<=(SELECT as_of FROM params)
        AND NOT latest.synthetic AND latest.quality<>'invalid'
      WHERE newest_position<=200
 ), evaluated AS (
@@ -167,7 +166,6 @@ WITH params AS (
       FROM newest
       JOIN capabilities capability USING(platform)
       LEFT JOIN analytics.publication_latest latest ON latest.publication_id=newest.publication_id
-       AND latest.observed_at<=(SELECT as_of FROM params)
        AND NOT latest.synthetic AND latest.quality<>'invalid'
      WHERE institution_position<=20
 ), evaluated AS (

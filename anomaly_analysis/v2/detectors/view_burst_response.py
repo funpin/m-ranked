@@ -123,13 +123,14 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
     strength = next((value for surprise, value in STRENGTHS if response.surprise >= surprise), None)
     if strength is None:
         return ()
+    capped_surprise = round(min(response.surprise, 999.0), 1)
     formula = (f"+{number(response.views)} просмотров за t ∈ [{age_text(response.start_age)}; "
                f"{age_text(response.end_age)}] ({response.views / max(response.reference_views, 1.0):.0%} просмотров поста): "
                f"{response.inside_per_thousand:.1f} реакций на 1 000 новых просмотров при "
-               f"{response.outside_per_thousand:.1f} у поста вне всплеска, −log₁₀ p = {response.surprise:.1f}")
+               f"{response.outside_per_thousand:.1f} у поста вне всплеска, −log₁₀ p = {capped_surprise:.1f}")
     render = {"kind": "view_burst", "outcome": response.outcome, "views": round(response.views),
               "reactions": round(response.reactions), "outsideViews": round(response.outside_views),
               "outsideReactions": round(response.outside_reactions), "responseShare": round(response.share, 3),
-              "surprise": round(min(response.surprise, 999.0), 1), "mode": MODE}
+              "surprise": capped_surprise, "mode": MODE}
     return (make_sign(PATTERN, FAMILY, prepared, Metric.VIEWS, strength, response.start_age, response.end_age, SCALE,
                       formula, render, ("paid_promotion", "recommendation_wave", "site_embed", "wide_reach_low_engagement")),)

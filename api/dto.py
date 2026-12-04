@@ -102,6 +102,16 @@ def overview_account(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _previous_samples(card: dict[str, Any], name: str, previous_denominator: int | None) -> int:
+    """Размер выборки предыдущего окна (AUD-031): никогда не подставляем текущее окно."""
+    explicit = card.get(f"previous_{name}_samples")
+    if explicit is not None:
+        return int(explicit)
+    if not previous_denominator or card.get(f"previous_total_{name}") is None:
+        return 0
+    return int(previous_denominator)
+
+
 def overview_row(card: dict[str, Any], accounts: list[dict[str, Any]], revision: int) -> dict[str, Any]:
     as_of = card["as_of"]
     denominator = card["sample_denominator"]
@@ -142,19 +152,19 @@ def overview_row(card: dict[str, Any], accounts: list[dict[str, Any]], revision:
         "views": metric(card["total_views"], card["median_views"], as_of, revision,
                         card["views_samples"], denominator,
                         card["previous_total_views"], card["previous_median_views"],
-                        card["views_samples"], previous_denominator),
+                        _previous_samples(card, "views", previous_denominator), previous_denominator),
         "reactions": metric(card["total_reactions"], card["median_reactions"], as_of, revision,
                             card["reactions_samples"], denominator,
                             card["previous_total_reactions"], card["previous_median_reactions"],
-                            card["reactions_samples"], previous_denominator),
+                            _previous_samples(card, "reactions", previous_denominator), previous_denominator),
         "comments": metric(card["total_comments"], card["median_comments"], as_of, revision,
                            card["comments_samples"], denominator,
                            card["previous_total_comments"], card["previous_median_comments"],
-                           card["comments_samples"], previous_denominator),
+                           _previous_samples(card, "comments", previous_denominator), previous_denominator),
         "shares": metric(card["total_shares"], card["median_shares"], as_of, revision,
                          card["shares_samples"], denominator,
                          card["previous_total_shares"], card["previous_median_shares"],
-                         card["shares_samples"], previous_denominator),
+                         _previous_samples(card, "shares", previous_denominator), previous_denominator),
         "asOf": iso(as_of),
     }
 

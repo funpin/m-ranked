@@ -64,10 +64,18 @@ def _batch(context, account, external_id, published_at, observed_at, metrics):
     return CanonicalNormalizer().normalize(raw, context)
 
 
-def _reset(admin) -> None:
+def _reset(admin, *, seed_collector: bool = True) -> None:
     admin.execute("DELETE FROM ops_and_admin.transfer_inbox_event")
     admin.execute("DELETE FROM ops_and_admin.transfer_inbox")
     admin.execute("DELETE FROM ops_and_admin.transfer_outbox")
+    if seed_collector:
+        admin.execute(
+            "INSERT INTO ops_and_admin.collector_working_set_seed(singleton, completed_at) "
+            "VALUES (true, now()) "
+            "ON CONFLICT (singleton) DO UPDATE SET completed_at = EXCLUDED.completed_at"
+        )
+    else:
+        admin.execute("DELETE FROM ops_and_admin.collector_working_set_seed")
 
 
 def test_retention_releases_only_acknowledged_months_and_keeps_the_window() -> None:
@@ -442,4 +450,33 @@ def test_an_empty_ledger_proves_nothing_and_releases_nothing() -> None:
         ).fetchone()["count"] > 0
     finally:
         repository.close()
+        admin.close()
+
+
+def test_drop_working_set_refuses_unseeded_host_and_short_window() -> None:
+    """AUD-002: Сервер 2 без collector_working_set_seed и окно < 720 ч отвергаются."""
+    psycopg = pytest.importorskip("psycopg")
+    from psycopg.rows import dict_row
+
+    collector_dsn = _dsn("MRANKED_TEST_POSTGRES_DSN")
+    admin = psycopg.connect(_dsn("MRANKED_TEST_POSTGRES_ADMIN_DSN"),
+                            autocommit=True, row_factory=dict_row)
+    collector = psycopg.connect(collector_dsn, autocommit=True, row_factory=dict_row)
+    try:
+        _reset(admin, seed_collector=False)
+        with collector.transaction():
+            collector.execute("SET LOCAL mranked.deployment_profile = 'b'")
+            with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState):
+                collector.execute(
+                    "SELECT ops_and_admin.drop_collector_working_set_month('2020-01-01'::date, 720)",
+                )
+        _reset(admin, seed_collector=True)
+        with collector.transaction():
+            collector.execute("SET LOCAL mranked.deployment_profile = 'b'")
+            with pytest.raises(psycopg.errors.InvalidParameterValue):
+                collector.execute(
+                    "SELECT ops_and_admin.drop_collector_working_set_month('2020-01-01'::date, 1)",
+                )
+    finally:
+        collector.close()
         admin.close()

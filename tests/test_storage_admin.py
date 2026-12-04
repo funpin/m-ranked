@@ -128,6 +128,12 @@ def test_storage_policy_command_saves_the_policy() -> None:
     statements = [sql for sql, _ in connection.executed]
     assert not any("retention_policy" in sql for sql in statements)
     assert any("UPDATE ops_and_admin.runtime_policy" in sql for sql in statements)
+    # AUD-024: каждое изменение политики пишется в append-only audit_log с before/after и correlation_id.
+    audit_calls = [(sql, params) for sql, params in connection.executed if "INSERT INTO ops_and_admin.audit_log" in sql]
+    assert len(audit_calls) == 1
+    assert audit_calls[0][1]["action"] == "runtime_policy.storage.update"
+    assert audit_calls[0][1]["correlation"] is not None
+    assert audit_calls[0][1]["before"] is not None and audit_calls[0][1]["after"] is not None
 
 def test_command_errors_return_to_the_tab_with_a_code() -> None:
     connection = FakeConnection([])

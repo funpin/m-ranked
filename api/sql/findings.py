@@ -269,11 +269,13 @@ WITH params AS (
        AND norms.account_id IN (SELECT account_id FROM page)
      GROUP BY norms.account_id
 ), summary AS (
-    -- Посты, которые попали бы в выдачу, если бы не аномалия 2–3.
-    SELECT count(*) FILTER (WHERE %(exclude_anomalies)s AND above_norm AND level>=2)::integer AS hidden_anomalous,
+    -- Посты, которые попали бы в выдачу, если бы не аномалия 2–3 (с учётом promotion).
+    SELECT count(*) FILTER (WHERE %(exclude_anomalies)s AND above_norm AND level>=2
+                              AND (%(promotion)s='all' OR (%(promotion)s='only')=promotion))::integer AS hidden_anomalous,
            -- Посты аккаунтов с устойчивыми находками: их убирает (или убрал бы) clean.
            count(*) FILTER (WHERE persistent_findings AND above_norm
-                              AND (NOT %(exclude_anomalies)s OR coalesce(level,0)<2))::integer AS hidden_by_findings
+                              AND (NOT %(exclude_anomalies)s OR coalesce(level,0)<2)
+                              AND (%(promotion)s='all' OR (%(promotion)s='only')=promotion))::integer AS hidden_by_findings
       FROM eligible
 )
 SELECT page.*,summary.hidden_anomalous,summary.hidden_by_findings,identity.external_id,identity.public_url,
@@ -387,14 +389,16 @@ WITH params AS (
     SELECT * FROM ranked
      WHERE (%(group)s='none' AND rank<=%(cap)s) OR (%(group)s='institution' AND institution_rank<=3)
 ), summary AS (
-    SELECT count(*) FILTER (WHERE persistent_findings)::integer AS hidden_by_findings FROM scored
+    SELECT count(*) FILTER (WHERE persistent_findings
+                              AND (%(promotion)s='all' OR (%(promotion)s='only')=promotion))::integer AS hidden_by_findings
+      FROM scored
 )
 SELECT page.*,summary.hidden_by_findings,identity.external_id,identity.public_url,
        {MEASURED_COLUMNS}
   FROM summary
   LEFT JOIN page ON true
   LEFT JOIN analytics.publication_latest latest ON latest.publication_id=page.publication_id
-   AND latest.observed_at<=%(as_of)s
+   AND NOT latest.synthetic AND latest.quality<>'invalid'
   LEFT JOIN LATERAL (
       SELECT value.external_id,value.public_url FROM ingest.publication_identity value
        WHERE value.publication_id=page.publication_id AND value.role='primary'

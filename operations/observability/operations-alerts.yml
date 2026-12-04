@@ -86,14 +86,14 @@ groups:
         annotations:
           summary: Anomaly analysis is repeatedly failing on individual posts.
       - alert: MRankedAnomalyNormNeedsReview
-        expr: mranked_anomaly_norm_latest_status{status="drift_review"} == 1
+        expr: mranked_anomaly_norm_latest_status{status="drift_review"} == 1 or max(mranked_anomaly_norm_carried) == 1
         for: 1h
         labels:
           severity: warning
         annotations:
-          summary: A new anomaly norm version shifted sharply and waits for manual review; analysis stays on the previous accepted version.
+          summary: A new anomaly norm version shifted sharply and waits for manual review; the affected platform stays on the previous accepted version.
       - alert: MRankedAnomalyReferenceNeedsRenewal
-        expr: mranked_anomaly_reference_accounts > 0 and (mranked_anomaly_reference_expires_at_unixtime - time() < 3 * 86400)
+        expr: mranked_anomaly_reference_accounts > 0 and (mranked_anomaly_reference_expires_at_unixtime - time() < 3 * 86400 or mranked_anomaly_reference_active_accounts == 0)
         for: 1h
         labels:
           severity: warning

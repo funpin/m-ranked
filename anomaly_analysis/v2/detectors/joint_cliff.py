@@ -39,7 +39,8 @@ DAY_START, DAY_END = 8, 23
 
 
 def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ...]:
-    cliffs = {metric: _cliffs(prepared, metric) for metric in (Metric.VIEWS, Metric.REACTIONS)}
+    cliffs = {metric: _cliffs(prepared, metric, context.audience_offset)
+              for metric in (Metric.VIEWS, Metric.REACTIONS)}
     if not cliffs[Metric.VIEWS] or not cliffs[Metric.REACTIONS]:
         return ()
     best = None
@@ -64,7 +65,10 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
                       ("counter_frozen", "recommendation_wave")),)
 
 
-def _cliffs(prepared: PreparedSeries, metric: Metric) -> list[tuple[float, float, float, float]]:
+def _cliffs(prepared: PreparedSeries, metric: Metric,
+            audience_offset: int | None = 0) -> list[tuple[float, float, float, float]]:
+    if audience_offset is None:
+        return []
     data = prepared.metrics.get(metric)
     if data is None or data.source_counter or views_ratio_unreliable(prepared.series) or data.ages.size < 6:
         return []
@@ -73,7 +77,7 @@ def _cliffs(prepared: PreparedSeries, metric: Metric) -> list[tuple[float, float
     falls = np.concatenate(([0], np.cumsum(np.diff(values) < 0)))
     published = prepared.series.published_at.timestamp()
     at = ages[1:-1]
-    clock = ((published + at + MSK_OFFSET) // HOUR).astype(np.int64) % 24
+    clock = ((published + at + MSK_OFFSET) // HOUR + audience_offset).astype(np.int64) % 24
     keep = (clock >= DAY_START) & (clock < DAY_END)
     at = at[keep]
     if not at.size:

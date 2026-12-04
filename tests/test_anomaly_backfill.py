@@ -29,7 +29,7 @@ class Store:
     def read_activity(self, *args):
         return {}
 
-    def read_audience_offsets(self, accounts):
+    def read_audience_offsets(self, accounts, *, as_of=None):
         return {}
 
     def read_subscribers(self, *args):

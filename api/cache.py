@@ -56,10 +56,17 @@ _COMPRESSED = b"\x00z"
 _COMPRESS_FROM_BYTES = 512
 logger = logging.getLogger(__name__)
 _SAFE_TAG = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+# AUD-032: ищем реальные структуры секретов/заголовков, а не голые слова
+# («cookie», «password», «authorization») в публичных названиях каналов/URL.
 _SECRET = re.compile(
-    r"(?i)(authorization|bearer\s+[a-z0-9._~+/=-]+|access[_-]?token|"
-    r"api[_-]?key|cookie|password|passwd|session[_-]?(?:id|token)|"
-    r"postgres(?:ql)?://[^\s]+:[^@\s]+@)"
+    r"(?i)("
+    r'"(?:authorization|password|passwd|passwordhash|totpsecret|access[_-]?token|'
+    r'api[_-]?key|session[_-]?(?:id|token)|cookie|set-cookie)"\s*:'
+    r"|bearer\s+[a-z0-9._~+/=-]{12,}"
+    r"|__host-mranked-admin\s*="
+    r"|set-cookie\s*:"
+    r"|postgres(?:ql)?://[^\s\"']+:[^@\s\"']+@"
+    r")"
 )
 
 

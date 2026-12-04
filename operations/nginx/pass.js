@@ -83,9 +83,10 @@ function leadingZeroBits(bytes, bits) {
 }
 
 function safeTarget(value) {
-    // Только путь своего сайта: «/x», но не «//host» и не «/\host».
-    if (!value || value.length > MAX_TARGET || value[0] !== '/' || value[1] === '/' || value[1] === '\\'
-        || /[\r\n]/.test(value)) {
+    // Только путь своего сайта: «/x», без управляющих символов (\t, \r, \n, \0…),
+    // без «//host» и «/\host» (AUD-021: WHATWG URL вырезает \t перед разбором).
+    if (!value || value.length > MAX_TARGET || /[\x00-\x1f\x7f]/.test(value)
+        || value[0] !== '/' || value[1] === '/' || value[1] === '\\') {
         return '/';
     }
     return value;

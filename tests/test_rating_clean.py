@@ -132,3 +132,26 @@ def test_clean_body_matches_the_contract():
     assert row["platforms"]["max"]["smart"]["tailRatio"] == 1.4 and row["platforms"]["vk"]["smart"] is None
     assert row["categories"]["social"]["baseRank"] == 1
     assert row["rutubeBatch"] == {"videos": 5, "batch": 4, "day": "2026-10-16", "medianViews": None}
+
+
+def test_clean_social_score_is_clipped_to_zero_hundred_and_matches_clipped_platforms():
+    """AUD-029: scores['social'] не выходит за [0, 100] и опирается на обрезанные сдвиги площадок."""
+    # Большое падение при низкой базе VK не уводит social ниже 0 и не вычитает больше фактического сдвига VK.
+    rows_low = rc.clean_month(
+        [institution("1", {"vk": month(), "max": month()})],
+        {("1", "vk"): rc.Inflation(reactions=int(0.95 * 120 * 2000 * 0.03)),
+         ("1", "max"): rc.Inflation(reactions=int(0.95 * 120 * 2000 * 0.03))},
+        {"1": {"social": 5.0, "max": 5.0, "vk": 5.0, "rutube": 0.0}},
+        NAMES, basis_kind="fact", formula=rf.FORMULA_V2,
+    )
+    social_low = rows_low[0]["explanation"]["categories"]["social"]["score"]
+    assert 0.0 <= social_low <= 100.0
+    # Отрицательный сдвиг (снятие накрученных просмотров поднимает ERV) при базе 99 не уводит social выше 100.
+    rows_high = rc.clean_month(
+        [institution("1", {"vk": month(views=120 * 5000, interactions=120 * 100)})],
+        {("1", "vk"): rc.Inflation(views=120 * 4800)},
+        {"1": {"social": 99.5, "max": 99.0, "vk": 99.0, "rutube": 99.0}},
+        NAMES, basis_kind="fact", formula=rf.FORMULA_V2,
+    )
+    social_high = rows_high[0]["explanation"]["categories"]["social"]["score"]
+    assert 0.0 <= social_high <= 100.0

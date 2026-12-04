@@ -159,35 +159,19 @@ class VkGatewayCollector:
         posts = await self.client.wall(
             community.id, min(self.settings.discovery_limit, 100),
         )
-        external_ids = [
+        observed, _collected = _times(self.clock)
+        discovered_external_ids = {
             identity.external_key
             for post in posts
             if (identity := post.identity_for_community(community.id)) is not None
-        ]
-        ever_positive = self.history.metric_ever_positive(account, external_ids)
-        observed, collected = _times(self.clock)
-        initial = vk_batch(
-            account=account,
-            community=community,
-            posts=posts,
-            observed_at=observed,
-            collected_at=collected,
-            ever_positive=ever_positive,
-            sampling_interval_seconds=_interval(self.settings, observed),
-            complete_history_max_first_age_seconds=(
-                self.settings.complete_history_max_first_age_minutes * 60
-            ),
-            source_version=self.settings.vk_api_version,
-        )
+        }
         plan = plan_refresh(
             tracking=self.tracking,
             account=account,
             context=context,
             settings=self.settings,
             observed_at=observed,
-            discovered_external_ids={
-                publication.external_id for publication in initial.publications
-            },
+            discovered_external_ids=discovered_external_ids,
         )
         refreshed: list[Any] = []
         probes: list[RawDeletionProbe] = []
