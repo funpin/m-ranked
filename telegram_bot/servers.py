@@ -415,6 +415,12 @@ class ServerMonitor:
                 self.live.pop(session.chat_id, None)
 
     async def aclose(self) -> None:
+        tasks = [
+            session.task for session in self.live.values()
+            if session.task is not None and session.task is not asyncio.current_task()
+        ]
         for chat_id in list(self.live):
             self.stop_live(chat_id)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 

@@ -80,10 +80,11 @@ test("прогноз неопубликованного месяца без ко
   await expect(headers.filter({ hasText: /факт/i })).toHaveCount(0);
 });
 
-test("«Наша формула» — открытая формула перед таблицей, места и колонка «Без очистки»", async ({ page }) => {
-  await page.goto("/rating/own/formula");
+test("«Наш рейтинг» — открытая формула перед таблицей, места и колонка «Без очистки»", async ({ page }) => {
+  await page.goto("/rating/own");
   await expect(page.getByTestId("rating-tabs").getByRole("link", { name: "Наш рейтинг" })).toHaveAttribute("aria-current", "page");
-  await expect(page.getByTestId("own-tabs").getByRole("link", { name: "Наша формула" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByTestId("own-tabs")).toHaveCount(0);
+  await expect(page.getByTestId("clean-table")).toHaveCount(0);
   const method = page.getByTestId("own-method");
   await expect(method.getByTestId("weight-strip").locator("figcaption"))
     .toContainText("Telegram 25 %, VK 25 %, MAX 25 %, Rutube 25 %");
@@ -99,27 +100,13 @@ test("«Наша формула» — открытая формула перед
   await expect(rows.nth(2)).toContainText("Университет с пакетами реакций");
   await expect(rows.nth(2).getByLabel("без очистки выше на 1")).toBeAttached();
   await expect(rows.nth(1).getByTitle("Telegram: собрано слишком мало дней, в среднее не входит")).toBeAttached();
+  const axe = await new AxeBuilder({ page }).include("main").analyze();
+  expect(axe.violations).toEqual([]);
 });
 
-test("«М-Рейтинг без накрутки» — формула перед таблицей, места и что убрано", async ({ page }) => {
-  await page.goto("/rating/own");
-  await expect(page.getByTestId("own-tabs").getByRole("link", { name: "М-Рейтинг без накрутки" })).toHaveAttribute("aria-current", "page");
-  const method = page.getByTestId("clean-method");
-  await expect(method.getByTestId("weight-strip")).toContainText("MAX 40 %");
-  await expect(method).toContainText("Пакеты реакций и просмотров");
-  // Пояснение стоит перед таблицей.
-  const methodBox = await method.boundingBox();
-  const tableBox = await page.getByTestId("clean-table").boundingBox();
-  expect(methodBox!.y).toBeLessThan(tableBox!.y);
-  const rows = page.getByTestId("clean-row");
-  await expect(rows).toHaveCount(3);
-  await expect(rows.nth(2)).toContainText("Университет с пакетами реакций");
-  await expect(rows.nth(2).getByLabel("ниже на 19")).toBeVisible();
-  await expect(rows.nth(2).getByTestId("rutube-batch")).toContainText("Rutube: 4 из 5 видео загружены 16 октября");
-  await expect(rows.nth(0).getByTestId("rutube-batch")).toHaveCount(0);
-  await expect(rows.nth(2)).toContainText("реакции −63 %");
-  await page.getByTestId("clean-filter").getByRole("link", { name: "Только со сдвигом" }).click();
-  await expect(page).toHaveURL(/filter=changed/);
-  await expect(page.getByTestId("clean-row")).toHaveCount(2);
+test("старый адрес /rating/own/formula перенаправляет на /rating/own с сохранением месяца", async ({ page }) => {
+  await page.goto("/rating/own/formula?month=2026-11");
+  await expect(page).toHaveURL(/\/rating\/own\?month=2026-11$/);
+  await expect(page.getByTestId("own-table")).toBeVisible();
 });
 

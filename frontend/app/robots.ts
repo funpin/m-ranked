@@ -17,7 +17,8 @@ export default function robots(): MetadataRoute.Robots {
         // аккаунта и вуза — лишь канонические (карта сайта перечисляет их).
         disallow: ["/manage", "/api/", "/emoji/", "/posts/", "/platform-posts/", "/channels/", "/platform-accounts/",
           "/publications/*?", "/accounts/*?", "/institutions/*?",
-          ...["history_limit", "sort", "direction", "q", "cursor", "day", "trend", "highlight", "limit", "view", "nocache"]
+          ...["history_limit", "sort", "direction", "q", "cursor", "day", "trend", "highlight", "limit", "view", "nocache",
+            "promotion", "clean", "group", "types", "institution", "anomalies", "mode", "month", "category", "filter"]
             .map((name) => `/*?*${name}=`)],
         crawlDelay: 2,
       },

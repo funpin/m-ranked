@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -177,7 +178,8 @@ class PostgresCollectorRepository:
         # Память процесса, а не таблица: после перезапуска первая скобка
         # просто не появится, а запись на каждое чтение без изменений стоила
         # бы базе тысяч строк в час.
-        self._unchanged_reads: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._unchanged_reads: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._unchanged_lock = threading.Lock()
         self.bracket_reads = 0
         self._last_poll_receipt_prune: datetime | None = None
         self.evidence_store = evidence_store or ImmutableEvidenceStore(
@@ -1470,17 +1472,19 @@ class PostgresCollectorRepository:
         if (latest_observed_at is None or item.snapshot.age_seconds > UNCHANGED_READ_MAX_AGE.total_seconds()
                 or item.snapshot.observed_at <= utc(latest_observed_at, "latest_observed_at")):
             return
-        self._unchanged_reads.pop(group, None)
-        self._unchanged_reads[group] = {
+        entry = {
             "base_observed_at": utc(latest_observed_at, "latest_observed_at"),
             "input": snapshot_input,
             # Для разбивки реакций скобки — её собственная, а не нового чтения.
             "item": SimpleNamespace(snapshot=SimpleNamespace(
                 reaction_breakdown=dict(item.snapshot.reaction_breakdown))),
         }
-        # Самые давние записи уходят первыми: словарь хранит порядок вставки.
-        while len(self._unchanged_reads) > UNCHANGED_READS_LIMIT:
-            self._unchanged_reads.pop(next(iter(self._unchanged_reads)))
+        with self._unchanged_lock:
+            self._unchanged_reads.pop(group, None)
+            self._unchanged_reads[group] = entry
+            # Самые давние записи уходят первыми: OrderedDict хранит порядок вставки.
+            while len(self._unchanged_reads) > UNCHANGED_READS_LIMIT:
+                self._unchanged_reads.popitem(last=False)
 
     def _persist_publications(
         self,
@@ -1879,7 +1883,8 @@ class PostgresCollectorRepository:
                 self._remember_unchanged(snapshot_group, latest_observed_at, item, _snapshot_input(
                     batch, publication_id, item, metric_evidence_ids[item_index]))
                 continue
-            bracket = self._unchanged_reads.pop(snapshot_group, None)
+            with self._unchanged_lock:
+                bracket = self._unchanged_reads.pop(snapshot_group, None)
             if (bracket is not None and not unchanged and latest_observed_at is not None
                     and bracket["base_observed_at"] == utc(latest_observed_at, "latest_observed_at")
                     and bracket["input"]["observed_at"] < snapshot.observed_at):
@@ -1889,7 +1894,8 @@ class PostgresCollectorRepository:
                     publication_id, snapshot.published_month, snapshot.synthetic,
                     bracket["input"]["sampling_bucket"], bracket["input"]["source_fingerprint"],
                 )] = bracket["item"]
-                self.bracket_reads += 1
+                with self._unchanged_lock:
+                    self.bracket_reads += 1
             snapshot_input = _snapshot_input(batch, publication_id, item, metric_evidence_ids[item_index])
             snapshots_to_insert.append(snapshot_input)
             snapshots_by_key[

@@ -31,11 +31,30 @@ function useNearScreen() {
     if (!element || near) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) setNear(true);
-    }, { rootMargin: "0px 600px 200px 600px" });
+    }, { rootMargin: "0px 0px 100px 0px" });
     observer.observe(element);
     return () => observer.disconnect();
   }, [near]);
   return [ref, near] as const;
+}
+
+const DASHBOARD_CLIENT_TTL_MS = 60_000;
+let dashboardCache: { until: number; promise: Promise<Dashboard> } | null = null;
+
+function loadDashboard30d(): Promise<Dashboard> {
+  const now = Date.now();
+  if (dashboardCache && dashboardCache.until > now) return dashboardCache.promise;
+  const promise = fetch("/api/v1/compare/dashboard?period=30d", { headers: { accept: "application/json" } })
+    .then(async (response) => {
+      if (!response.ok) throw new Error(String(response.status));
+      return response.json() as Promise<Dashboard>;
+    })
+    .catch((error) => {
+      if (dashboardCache?.promise === promise) dashboardCache = null;
+      throw error;
+    });
+  dashboardCache = { until: now + DASHBOARD_CLIENT_TTL_MS, promise };
+  return promise;
 }
 
 function useJson<T>(enabled: boolean, load: () => Promise<T>, key: string): Load<T> {
@@ -69,11 +88,7 @@ function Frame({ icon: Icon, title, note, children, testId }: {
 /** Место аккаунта среди вузов своей площадки по мерам «Сравнения» за 30 дней. */
 export function AccountStanding({ institutionId, platform }: { institutionId: string; platform: Network }) {
   const [ref, near] = useNearScreen();
-  const state = useJson<Dashboard>(near, async () => {
-    const response = await fetch("/api/v1/compare/dashboard?period=30d", { headers: { accept: "application/json" } });
-    if (!response.ok) throw new Error(String(response.status));
-    return response.json() as Promise<Dashboard>;
-  }, "dashboard");
+  const state = useJson<Dashboard>(near, loadDashboard30d, "dashboard");
   const standing = useMemo(() => {
     if (state.status !== "ready") return null;
     const rows = institutionRows(state.data, platform);

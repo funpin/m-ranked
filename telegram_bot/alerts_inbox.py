@@ -222,24 +222,29 @@ async def deliver(bot: Bot, now: datetime) -> None:
         path.unlink(missing_ok=True)
 
 
-async def morning(bot: Bot, now: datetime) -> None:
+async def morning(bot: Bot, now: datetime) -> bool:
     """Одно сообщение про всё, что копилось ночью. Не дошло — события возвращаются.
+    Возвращает False, если доставка сорвалась на временном сбое Telegram и
+    утреннюю сводку нужно повторить на следующем тике.
     `now` обязан быть с часовым поясом."""
     _require_aware(now, "morning")
     held = await bot.store.take_held()
     if not held:
-        return
+        return True
     if not _alert_people(await bot.store.recipients()):
-        return
+        return True
     lines = [line for line in map(_summary_line, _by_key(held)) if line is not None]
     if not lines:
-        return
+        return True
     text = f"{icon('alert_urgent')} <b>Тревоги за ночь</b>\n" + "\n".join(lines)
-    if await bot.broadcast(text, "alerts") == 0:
+    result = await bot.broadcast_report(text, "alerts")
+    if result.delivered == 0:
         moment = now.timestamp()
         for event in held:
             if _age(event, moment) <= HELD_MAX_SECONDS:
                 await bot.store.hold_alert(event)
+        return result.transient == 0
+    return True
 
 
 def _by_key(held: list[dict]) -> list[list[dict]]:

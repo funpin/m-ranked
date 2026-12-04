@@ -13,9 +13,9 @@ export type SiteSummary = components["schemas"]["SiteSummary"];
  *  (docs/MULTIPLATFORM.md). Новая площадка из сводки всё равно появится —
  *  с общим цветом и без списка счётчиков. */
 export const KNOWN_PLATFORMS = {
-  telegram: { name: "Telegram", unit: "канал", metrics: ["просмотры", "реакции по типам", "комментарии", "пересылки"] },
+  telegram: { name: "Telegram", unit: "канал", metrics: ["просмотры", "реакции по типам", "комментарии"] },
   vk: { name: "ВКонтакте", unit: "сообщество", metrics: ["просмотры", "лайки", "комментарии", "репосты"] },
-  max: { name: "MAX", unit: "канал", metrics: ["просмотры", "реакции по типам", "комментарии"] },
+  max: { name: "MAX", unit: "канал", metrics: ["просмотры", "реакции по типам"] },
   rutube: { name: "Rutube", unit: "канал", metrics: ["просмотры", "лайки", "комментарии"] },
 } as const;
 export type KnownPlatform = keyof typeof KNOWN_PLATFORMS;
@@ -234,7 +234,7 @@ export const ANALYSIS_LEVELS = [
   { level: 0, title: "Нет признаков", text: "Рост в пределах обычного разброса площадки." },
   { level: 1, title: "Уровень 1", text: "Один признак средней силы или несколько слабых." },
   { level: 2, title: "Уровень 2", text: "Один сильный признак." },
-  { level: 3, title: "Признаки искусственной активности", text: "Сильные признаки из двух разных семейств сразу." },
+  { level: 3, title: "Признаки искусственной активности", text: "Сильные признаки из двух разных семейств сразу либо подтверждённый пакет или рывок с плато." },
 ] as const;
 
 export type CorridorModel = {

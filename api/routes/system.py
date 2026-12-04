@@ -3,15 +3,17 @@
 (ресурсы, пропуски замеров) и процессы серверов-сборщиков."""
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Path as RoutePath, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from .. import server_monitor as monitor_view
 from .. import system_overview as overview
+from ..errors import NotFound
 from ..security import Principal, require_roles
 from .health import _threshold
 
@@ -21,6 +23,7 @@ NO_STORE = {"Cache-Control": "no-store"}
 # Панель опрашивает сводку каждые 15 секунд, а снимок появляется раз в минуту:
 # дольше держать ответ нельзя, чаще пересчитывать незачем.
 CACHE_SECONDS = 15.0
+_CACHE_MAX_ENTRIES = 128
 _CACHE: dict[Any, tuple[float, dict[str, Any]]] = {}
 # Минутные точки сборщиков приходят раз в минуту: чаще пересчитывать незачем.
 NODE_LIVE_CACHE_SECONDS = 10.0
@@ -33,11 +36,22 @@ Period = Annotated[Literal["1h", "3h", "day", "week"], Query(alias="range")]
 
 def _cached(key: Any, seconds: float) -> dict[str, Any] | None:
     cached = _CACHE.get(key)
-    return cached[1] if cached is not None and time.monotonic() - cached[0] < seconds else None
+    if cached is None:
+        return None
+    if time.monotonic() - cached[0] < seconds:
+        return cached[1]
+    _CACHE.pop(key, None)
+    return None
 
 
 def _remember(key: Any, body: dict[str, Any]) -> dict[str, Any]:
-    _CACHE[key] = (time.monotonic(), body)
+    now = time.monotonic()
+    expired = [k for k, (ts, _) in _CACHE.items() if now - ts >= CACHE_SECONDS]
+    for k in expired:
+        _CACHE.pop(k, None)
+    while len(_CACHE) >= _CACHE_MAX_ENTRIES:
+        _CACHE.pop(next(iter(_CACHE)))
+    _CACHE[key] = (now, body)
     return body
 
 # Опорный снимок перед началом периода нужен для разности счётчиков процессора.
@@ -181,25 +195,29 @@ async def servers(request: Request, _: Annotated[Principal, Depends(READ)], peri
 
 
 @router.get("/api/v1/admin/servers/{server}/live", tags=["Admin"])
-async def server_live(request: Request, _: Annotated[Principal, Depends(READ)], server: str,
+async def server_live(request: Request, _: Annotated[Principal, Depends(READ)],
+                      server: Annotated[str, RoutePath(max_length=40)],
                       since: Annotated[datetime | None, Query()] = None) -> Response:
     """Живые точки сервера после since. Основной — буфер API (шаг в секунды),
     сборщик — минутные точки агента за три часа."""
     rows = await _servers(request)
     selected = _pick(rows, server)
     if selected is None or selected["id"] != server:
-        return JSONResponse({"detail": "server not found"}, status_code=404, headers=NO_STORE)
+        raise NotFound("Сервер не найден")
     if selected["role"] == "main":
         return await live(request, _, since)
     now = request.app.state.clock()
     moment = (since if since is None or since.tzinfo else since.replace(tzinfo=timezone.utc))
     seconds = NODE_LIVE_HORIZON_SECONDS if moment is None else max(1.0, min(NODE_LIVE_HORIZON_SECONDS, now - moment.timestamp()))
-    # Опрос панелей с разным since попадает в одну минутную корзину кэша.
-    key = ("node-live", server, round(seconds / NODE_STEP_SECONDS))
+    # Округление вверх (ceil) гарантирует, что окно кэша не короче запрошенного since.
+    bucket_minutes = math.ceil(seconds / NODE_STEP_SECONDS)
+    key = ("node-live", server, bucket_minutes)
     body = _cached(key, NODE_LIVE_CACHE_SECONDS)
     if body is None:
-        samples = await request.app.state.db.admin_fetch_all(monitor_view.NODE_SAMPLES_SQL,
-                                                             {"node": server, "seconds": seconds})
+        samples = await request.app.state.db.admin_fetch_all(
+            monitor_view.NODE_SAMPLES_SQL,
+            {"node": server, "seconds": min(NODE_LIVE_HORIZON_SECONDS, bucket_minutes * NODE_STEP_SECONDS)},
+        )
         host = monitor_view.host_view(selected, None)
         body = _remember(key, {
             "intervalSeconds": NODE_STEP_SECONDS, "cores": host["cores"], "memoryTotalBytes": host["memoryTotalBytes"],

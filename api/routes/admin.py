@@ -288,7 +288,9 @@ async def open_session(body: LoginRequest, request: Request) -> Response:
         opened = await store.open(body.username, attempt.user.roles, None, address)
     if opened is None:
         if attempt.reason == "otp" and attempt.user is not None:
-            await store.record_code_failure(body.username, int(moment//30))
+            step = int(moment // 30)
+            for drift in (-1, 0, 1):
+                await store.record_code_failure(body.username, step + drift)
         await store.record_failure(address)
         telemetry.record("auth.failure", request, username=body.username,
                          reason=attempt.reason if attempt.reason != "none" else "otp-replay")
@@ -560,12 +562,21 @@ async def _legacy_execute(body: LegacyCommand, request: Request, user: Principal
     path, fields = body.path, body.fields
     if storage_admin.is_storage_path(path):
         async with request.app.state.db.admin() as connection:
-            location = await storage_admin.execute(connection, path, fields, user.username)
+            location = await storage_admin.execute(connection, path, fields, user.username, correlation)
         logger.info("команда хранения из панели: %s → %s (%s)", path, location, correlation)
         return location
     if path == "/manage/backup/refresh":
         from ..backup_request import request_refresh
-        if request_refresh(user.username, str(correlation)):
+        requested = request_refresh(user.username, str(correlation))
+        async with request.app.state.db.admin() as connection:
+            async with connection.transaction():
+                await storage_admin._record_audit(
+                    connection, actor=user.username, action="backup.refresh.request",
+                    target_type="backup", correlation=correlation, before=None,
+                    after={"requested": bool(requested)},
+                    outcome="succeeded" if requested else "unavailable",
+                )
+        if requested:
             logger.info("резервная копия запрошена из панели: %s", correlation)
             return "/manage?tab=system&backup_status=requested"
         return "/manage?tab=system&backup_status=unavailable"
@@ -623,8 +634,14 @@ async def _legacy_execute(body: LegacyCommand, request: Request, user: Principal
                                 if value and value.strip()]
                     if not selected:
                         raise BadRequest("Укажите хотя бы один аккаунт")
-                    expected_institution = (int(fields["expected_row_version"])
-                                            if "expected_row_version" in fields else None)
+                    expected_institution = None
+                    if "expected_row_version" in fields:
+                        try:
+                            expected_institution = int(fields["expected_row_version"])
+                        except ValueError as error:
+                            raise BadRequest("Некорректная версия строки") from error
+                        if expected_institution < 0:
+                            raise BadRequest("Некорректная версия строки")
                     expected_accounts: dict[str, int] | None = None
                     if "expected_account_versions" in fields:
                         try:
@@ -673,7 +690,8 @@ async def _legacy_execute(body: LegacyCommand, request: Request, user: Principal
                     raise NotFound("Аккаунт не найден")
                 parent = parent_row["legacy_id"]
                 version = await _version(connection, entity_type, account, fields)
-                native = _required(fields, "native_id").strip() if operation == "native-id" else ""
+                native = (_nullable(_required(fields, "native_id"), 200) or ""
+                          if operation == "native-id" else "")
                 action = ("channel.delete" if channel and operation == "delete"
                           else "account." + operation.replace("-", "_"))
                 await _catalog_command(request, action, account, version, {"nativeId": native},

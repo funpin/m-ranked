@@ -39,8 +39,23 @@ SELECT state.publication_id
   FROM analytics.post_anomaly_state state
   JOIN ingest.visible_publication publication ON publication.id=state.publication_id
   JOIN catalog.visible_platform_account account ON account.id=publication.primary_account_id
+  LEFT JOIN analytics.post_anomaly_context_recheck recheck
+    ON recheck.publication_id=state.publication_id
  WHERE state.level=2 AND state.analyzed_at IS NOT NULL
+   AND state.review_status='unreviewed'
    AND account.platform::text IN ('telegram','max')
+   AND EXISTS (
+       SELECT 1 FROM jsonb_array_elements(state.signals) s
+        WHERE (s->>'strength')::numeric >= 0.7
+          AND (s->>'pattern')::int = 2
+          AND s->>'metric' = 'views'
+   )
+   AND NOT EXISTS (
+       SELECT 1 FROM jsonb_array_elements(state.signals) s
+        WHERE (s->>'strength')::numeric >= 0.7
+          AND ((s->>'pattern')::int <> 2 OR s->>'metric' <> 'views')
+   )
+   AND (recheck.publication_id IS NULL OR recheck.source_analyzed_at IS DISTINCT FROM state.analyzed_at)
  ORDER BY state.analyzed_at DESC, state.publication_id
  LIMIT %s
 """
@@ -94,7 +109,7 @@ ON CONFLICT (publication_id) DO UPDATE SET
 
 DELETE_STALE = """
 DELETE FROM analytics.post_anomaly_context_recheck
- WHERE publication_id=%s AND source_analyzed_at=%s AND source_level=%s
+ WHERE publication_id=%s
 """
 
 
@@ -205,7 +220,7 @@ def recheck_one(connection, publication_id: UUID, *, apply: bool) -> dict:
                 cursor.execute("SELECT pg_notify('mranked_cache', %s)",
                                (json.dumps({"tags": ["analysis", "comparison"]}),))
             elif apply:
-                cursor.execute(DELETE_STALE, (publication_id, source["analyzed_at"], source["level"]))
+                cursor.execute(DELETE_STALE, (publication_id,))
                 if cursor.rowcount:
                     cursor.execute("SELECT pg_notify('mranked_cache', %s)",
                                    (json.dumps({"tags": ["analysis", "comparison"]}),))

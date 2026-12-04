@@ -154,7 +154,7 @@ async def clean(request: Request, month: str | None = Query(None)) -> Response:
                                                  "window_start": rf.month_window(target)[0]})
         if run is None:
             raise NotFound("за этот месяц снимка без накрутки нет")
-        rows = await db.fetch_all(sql.FORECAST_ROWS, {"run_id": run["id"], "period": rf.period_label(target)})
+        rows = await db.fetch_all(sql.CLEAN_ROWS, {"run_id": run["id"]})
         return clean_body(run, rows)
 
     return await serve(request, "rating-clean", {"month": month}, RATING_TAGS, build)

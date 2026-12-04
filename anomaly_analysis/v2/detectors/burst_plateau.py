@@ -226,9 +226,9 @@ def _rapid_views(prepared: PreparedSeries) -> tuple[Sign, ...]:
     # A conservative bounded rise cannot exceed the displayed rise. Inspect
     # the widest eligible window first; ordinary gradual curves then avoid
     # constructing bounds and enumerating all four burst scales.
-    # RuTube читается раз в час: пакет укладывается в один интервал сбора, а
-    # не в полчаса, как у площадок с пятиминутным шагом.
-    scales, longest = ((0, 1/6, .25, .5, 1), 1.1) if series.platform == "rutube" else ((0, 1/6, .25, .5), .5)
+    # Часовые волны просмотров RuTube ослабляются ниже порога в levels._rutube_waves,
+    # поэтому здесь остаются только короткие окна до получаса.
+    scales, longest = (0, 1/6, .25, .5), .5
     nominal = np.array([np.nan if value is None else value for value in rows])
     earliest = np.maximum(0, np.searchsorted(ages, ages - longest))
     # Corrections may put the minimum inside the window rather than at its
