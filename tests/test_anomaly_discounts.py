@@ -489,6 +489,7 @@ def test_telegram_ending_at_power_of_10_reactions_and_views_not_zeroed_or_underc
         Interval(published + timedelta(hours=10), published + timedelta(hours=12)),
         timedelta(hours=1), "pack", {"kind": "burst"},
     )
+    assert react_vals[-1] == 1000
     ep_r, _ = estimate_post_discounts(r_prep, Level.ARTIFICIAL_ACTIVITY_SIGNS, [r_sign])
     assert ep_r is not None and 940 <= ep_r <= 980
 
@@ -502,7 +503,7 @@ def test_telegram_ending_at_power_of_10_reactions_and_views_not_zeroed_or_underc
         elif age_h < 12.0:
             vr, rr = 4700.0, 0.0  # +9400 -> 9900 ("9.9K") at 12h
         else:
-            vr, rr = 6.0, 0.25    # crosses 10000 ("10.0K", raw low=0) and stays "10.0K"
+            vr, rr = 9.0, 0.25    # +108 -> 10008 ("10.0K", raw low=0) by 24h
         v_acc += vr * 0.25
         r_acc += rr * 0.25
         vi = int(round(v_acc))
@@ -517,6 +518,8 @@ def test_telegram_ending_at_power_of_10_reactions_and_views_not_zeroed_or_underc
         qualities={Metric.VIEWS: tuple(qual_v), Metric.REACTIONS: ("exact",) * len(obs_v)},
     )
     v_prep = prepare(v_series, obs_v[-1], CollectionCadence())
+    assert raw_v[-1] == 10000
+    assert v_prep.bounded_views is not None and v_prep.bounded_views.low[-1] == 0.0
     v_sign = Sign(
         19, Family.CROSS_METRIC, Metric.VIEWS, 0.85,
         Interval(published + timedelta(hours=10), published + timedelta(hours=12)),
@@ -549,6 +552,8 @@ def test_telegram_ending_at_power_of_10_reactions_and_views_not_zeroed_or_underc
         qualities={Metric.VIEWS: tuple(q_2k), Metric.REACTIONS: ("exact",) * len(obs_2k)},
     )
     p_2k = prepare(s_2k, obs_2k[-1], CollectionCadence())
+    assert v_2k[-1] == 2000
+    assert p_2k.bounded_views is not None and p_2k.bounded_views.low[-1] == 1000.0
     sign_2k = Sign(
         19, Family.CROSS_METRIC, Metric.VIEWS, 0.85,
         Interval(published + timedelta(hours=10), published + timedelta(hours=12)),
