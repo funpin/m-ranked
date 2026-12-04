@@ -141,3 +141,46 @@ def test_series_carries_kinds_by_observation_moment():
     assert series.reaction_kinds == (None, {"❤": 5})
     assert series.reaction_breakdowns == (None, None)
     assert series_from_rows(rows).reaction_kinds == ()
+
+
+def test_extreme_reaction_stream_reaches_level3():
+    points = []
+    monkeys, hearts = 0, 0
+    for minute in range(5, 24 * 60 + 1, 5):
+        if minute <= 60:
+            if minute % 15 == 0:
+                hearts += 4
+                if minute == 60:
+                    monkeys += 2
+        elif minute <= 180:
+            if minute % 15 == 0:
+                monkeys += 7 + (minute % 30 == 0)
+                if minute % 30 == 0:
+                    hearts += 1
+        else:
+            if minute % 60 == 0:
+                hearts += 1
+                if minute in (360, 720):
+                    monkeys += 1
+        points.append((minute, minute * 10, {"🙈": monkeys, "❤": hearts}))
+    series = telegram(points)
+    (sign,) = detect(series)
+    assert sign.strength >= 0.9
+    assert sign.render.get("plateauEvidence") == reaction_stream.CONFIRMED_STREAM_MODE
+    assert assess(series).level is Level.ARTIFICIAL_ACTIVITY_SIGNS
+
+    poll_points = []
+    a, b = 0, 0
+    for minute in range(5, 24 * 60 + 1, 5):
+        if minute <= 180:
+            if minute % 15 == 0:
+                a += 7
+                b += 3
+        else:
+            if minute % 60 == 0:
+                if (minute // 60) % 10 < 7:
+                    a += 1
+                else:
+                    b += 1
+        poll_points.append((minute, minute * 10, {"👍": a, "👎": b}))
+    assert detect(telegram(poll_points)) == ()

@@ -30,8 +30,10 @@ from .detectors.bounded_reaction_burst import (
 from .detectors.burst_plateau import RAPID_VIEW_MODE, VIEW_MEASUREMENT_MODE
 from .detectors import engagement_regime
 from .detectors.engagement_regime import CONFIRMED_MODE as CONFIRMED_EPISODE_MODE
+from .detectors.joint_cliff import CONFIRMED_CLIFF_MODE
 from .detectors.late_engagement import MEASUREMENT_MODE as LATE_ENGAGEMENT_MODE
-from .detectors.linear_feed import STEADY_STOP_MODE
+from .detectors.linear_feed import CONFIRMED_HOURLY_MODE, STEADY_STOP_MODE
+from .detectors.reaction_stream import CONFIRMED_STREAM_MODE
 from .detectors.view_burst_response import burst_response
 from .detectors.view_packet import CONFIRMED_MODE as CONFIRMED_PACKET_MODE
 from .detectors.reactions_exceed_views import TELEGRAM_ORDER_MODE
@@ -53,7 +55,7 @@ WEAK = 0.2
 # обрезаются до средней силы (исследование, раздел 8, мера 5).
 YOUNG_NORM_CAP = 0.55
 MAX_SIGNS = 6
-AGGREGATION_VERSION = "2.7.0"
+AGGREGATION_VERSION = "2.8.0"
 # Признак, больше половины интервала которого лежит в участке «вывод
 # невозможен», отбрасывается. Прирост за пробел живёт именно там — он исключение.
 UNANALYZABLE_OVERLAP = 0.5
@@ -197,14 +199,41 @@ def assess(subject: PostSeries, siblings: Sequence[PostSeries] = (), *, norms: N
 
 def run_detectors(prepared: PreparedSeries, context: DetectorContext) -> tuple[list[Sign], dict[str, str]]:
     repost = prepared.series.is_repost
-    detectors = REPOST_DETECTORS if repost else ABSOLUTE_DETECTORS + NORM_RELATIVE_DETECTORS
-    signs: list[Sign] = []
-    for detector in detectors:
-        signs.extend(detector.detect(prepared, context))
-    signs = _widen_to_episodes(prepared, context, signs)
+    if repost:
+        detectors = REPOST_DETECTORS
+        signs = [sign for detector in detectors for sign in detector.detect(prepared, context)]
+        signs = _widen_to_episodes(prepared, context, signs)
+    else:
+        detectors = ABSOLUTE_DETECTORS + NORM_RELATIVE_DETECTORS
+        abs_signs = [sign for detector in ABSOLUTE_DETECTORS for sign in detector.detect(prepared, context)]
+        abs_signs = _widen_to_episodes(prepared, context, abs_signs)
+        context.excluded_early_spans = _early_spans(prepared, abs_signs)
+        context._fits.clear()
+        rel_signs = [sign for detector in NORM_RELATIVE_DETECTORS for sign in detector.detect(prepared, context)]
+        signs = [*abs_signs, *rel_signs]
     signs = [replace(sign, render={"measurementMode": "exact_quality_v1", **sign.render}) for sign in signs]
     return signs, {"preparation": PREPARATION_VERSION, "aggregation": AGGREGATION_VERSION,
                    **{detector.ID: detector.VERSION for detector in detectors}}
+
+
+def _early_spans(prepared: PreparedSeries, signs: Sequence[Sign]) -> dict[Metric, tuple[tuple[float, float], ...]]:
+    """Сильные ранние абсолютные эпизоды в [0, 24 ч] исключаются из подгонки затухания первых суток."""
+    published = prepared.series.published_at
+    spans: dict[Metric, list[tuple[float, float]]] = {}
+    for sign in signs:
+        if sign.strength < STRONG:
+            continue
+        start_age = (sign.interval.start - published).total_seconds()
+        end_age = (sign.interval.end - published).total_seconds()
+        if start_age >= DAY or end_age <= 0:
+            continue
+        clipped = (max(0.0, start_age), min(float(DAY), end_age))
+        if clipped[1] <= clipped[0]:
+            continue
+        metrics = (Metric.VIEWS, Metric.REACTIONS) if sign.pattern == 16 else (sign.metric,)
+        for metric in metrics:
+            spans.setdefault(metric, []).append(clipped)
+    return {metric: tuple(items) for metric, items in spans.items()}
 
 
 def _widen_to_episodes(prepared: PreparedSeries, context: DetectorContext, signs: list[Sign]) -> list[Sign]:
@@ -422,9 +451,13 @@ def _same_events(signs: Sequence[Sign]) -> list[Sign]:
 
 def _confirmed_plateau(sign: Sign) -> bool:
     if sign.pattern == 1:
-        return sign.strength >= .9 and sign.render.get("plateauEvidence") == STEADY_STOP_MODE
+        return sign.strength >= .9 and sign.render.get("plateauEvidence") in {STEADY_STOP_MODE, CONFIRMED_HOURLY_MODE}
     if sign.pattern == 14:
         return sign.strength >= .9 and sign.render.get("plateauEvidence") == CONFIRMED_EPISODE_MODE
+    if sign.pattern == 16:
+        return sign.strength >= .9 and sign.render.get("plateauEvidence") == CONFIRMED_CLIFF_MODE
+    if sign.pattern == 17:
+        return sign.strength >= .9 and sign.render.get("plateauEvidence") == CONFIRMED_STREAM_MODE
     if sign.pattern == 20:
         return sign.strength >= .9 and sign.render.get("plateauEvidence") == CONFIRMED_PACKET_MODE
     return (sign.pattern == 9 and sign.family is Family.SHAPE and sign.strength >= .9

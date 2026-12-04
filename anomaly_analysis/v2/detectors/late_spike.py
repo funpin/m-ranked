@@ -29,7 +29,7 @@ from ..series import DAY, HOUR, PreparedSeries, views_ratio_unreliable
 from .base import DetectorContext, age_text, expected_step, make_sign, number, scale_text, strongest
 
 ID = "late_spike"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 PATTERN = 2
 FAMILY = Family.SHAPE
 NEEDS_NORM = True

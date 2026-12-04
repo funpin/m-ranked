@@ -10,20 +10,24 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
+import math
 
 import numpy as np
+from scipy.stats import binom
 
 from ..audience_rhythm import QUIET_HOURS, REFERENCE_QUIET_START_MSK
 from ..domain import Family, Metric, Sign
-from ..series import HOUR, PointFlag, PreparedSeries, growth_bounds
+from ..series import HOUR, PointFlag, PreparedSeries, growth_bounds, views_ratio_unreliable
 from .base import DetectorContext, age_text, expected_step, make_sign, number, pelt, scale_text, strongest
-from .view_burst_response import burst_response
+from .view_burst_response import DECOUPLED, burst_response
 
 ID = "linear_feed"
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 PATTERN = 1
 FAMILY = Family.VELOCITY
 NEEDS_NORM = False
+CONFIRMED_HOURLY_MODE = "confirmed_linear_feed_v1"
+CONFIRMED_HOURLY_STRENGTH = 0.92
 
 SCALES = (timedelta(hours=1), timedelta(hours=6))
 METRICS = (Metric.VIEWS, Metric.REACTIONS)
@@ -41,18 +45,17 @@ MAX_DRIFT = 1.4
 # Участок начинается ступенькой: скорость втрое выше фона шести часов до него.
 STEP_UP = 3.0
 BACKGROUND_WINDOW = 6 * HOUR
-# Фон берётся только из дневных часов: ночью аудитория спит, и утреннее
-# оживление поста — суточный ритм, а не ступенька подачи. Пока пустые ночные
-# часы считались пробелом, фона не было и признак не выставлялся; с журналом
-# сбора они видны, и без этого правила каждое утро давало бы «подачу».
-NIGHT_HOURS_MSK = range(0, 7)
+# Фон берётся только из дневных часов аудитории (ADR-018): ночью аудитория спит,
+# и утреннее оживление поста — суточный ритм, а не ступенька подачи.
+NIGHT_HOURS_AUDIENCE = range(0, 7)
 BACKGROUND_LOOKBACK = 18 * HOUR
 # Или участок кончается обрывом: средняя скорость двух ячеек сразу за ним
 # (не дальше четырёх часов: соседние ячейки бывают на пробеле) ниже в пять раз.
 STEP_DOWN = 5.0
-# Обрыв засчитывается только днём: вечером и ночью приток падает и у живого
-# поста (суточный ритм).
-DAY_HOURS_MSK = range(8, 20)
+# Обрыв засчитывается только днём аудитории (ADR-018): вечером и ночью приток
+# падает и у живого поста (суточный ритм).
+DAY_HOURS_AUDIENCE = range(8, 20)
+ACTIVE_HOURS_AUDIENCE = range(8, 23)
 # ВК через сутки убирает пост из ленты, и просмотры у любого поста падают
 # с десятков в час до единиц (spb1724, ivgpu, theacademy и ещё шесть
 # аккаунтов — ровно на 24-м часе): такой обрыв — граница ленты, не подачи.
@@ -110,6 +113,29 @@ SHORT_LEVELS = ((0.2, 0.95), (0.35, 0.75))
 # разных аккаунтов на выборке, ~20/ч).
 SHORT_MIN_RATE = 30.0
 STEADY_STOP_MODE = "steady_feed_stop_v1"
+
+# Постепенная линейная подача реакций (10–30/ч, 2–12 ч, начало в 0–12 ч):
+# на 15-минутной сетке при 10–30/ч слишком велик пуассоновский разброс,
+# а поздняя ветка начинает поиск только с 6 ч и от 4 ч.
+GRADUAL_SCALES = (timedelta(minutes=30), timedelta(hours=1))
+GRADUAL_MIN_DURATION = 2 * HOUR
+GRADUAL_MAX_DURATION = 12 * HOUR
+GRADUAL_ONSET_UNTIL = 12 * HOUR
+GRADUAL_MIN_TOTAL = 40.0
+GRADUAL_MIN_RATE = 10.0
+GRADUAL_MAX_CV = 0.25
+GRADUAL_DRIFT = (0.7, 1.4)
+GRADUAL_AFTER_MIN = 2 * HOUR
+GRADUAL_AFTER_MAX = 3 * HOUR
+GRADUAL_CLIFF_L2 = 5.0
+GRADUAL_CLIFF_L3 = 8.0
+GRADUAL_STRENGTH_L2 = 0.75
+GRADUAL_STRENGTH_L3 = 0.92
+GRADUAL_MIN_VIEWS_DROP = 0.65
+GRADUAL_MIN_ERV_RISE = 2.0
+GRADUAL_MIN_ERV_SURPRISE = 5.0
+GRADUAL_CLIFF_ERV_DROP = 3.0
+GRADUAL_CLIFF_SURPRISE = 3.0
 
 # Короткая подача просмотров с публикации: пакет, заказанный к выходу поста.
 # Косыгин в ВК: ~400/ч 2–3 ч с публикации, ~1 000 и обрыв в 25 раз, 2 реакции
@@ -180,10 +206,183 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
     short = _short_reactions(prepared)
     if short is not None:
         signs.append(short)
+    gradual = _gradual_reactions(prepared, context)
+    if gradual is not None:
+        signs.append(gradual)
     pack = _short_views(prepared, context)
     if pack is not None:
         signs.append(pack)
     return tuple(strongest(signs))
+
+
+def _gradual_grids(data) -> list[tuple[timedelta, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    grids = []
+    grid15 = data.grids.get(timedelta(minutes=15))
+    if grid15 is not None and grid15.rates.size >= 4:
+        align = 0 if round(grid15.edges[0] / (15 * 60)) % 2 == 0 else 1
+        pairs = (grid15.rates.size - align) // 2
+        if pairs >= 4:
+            stop = align + 2 * pairs
+            edges30 = grid15.edges[align : stop + 1 : 2]
+            cum30 = grid15.cumulative[align : stop + 1 : 2]
+            rates30 = np.diff(cum30) / (30 * 60)
+            usable30 = grid15.usable[align:stop:2] & grid15.usable[align + 1 : stop : 2]
+            neg30 = grid15.negative[align:stop:2] | grid15.negative[align + 1 : stop : 2]
+            grids.append((timedelta(minutes=30), edges30, cum30, rates30, usable30, neg30))
+    grid1 = data.grids.get(timedelta(hours=1))
+    if grid1 is not None and grid1.rates.size >= 3:
+        grids.append((timedelta(hours=1), grid1.edges, grid1.cumulative, grid1.rates, grid1.usable, grid1.negative))
+    return grids
+
+
+def _views_on_edges(prepared: PreparedSeries, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    if views_ratio_unreliable(prepared.series):
+        return None
+    views = (prepared.bounded_views.data if prepared.bounded_views is not None
+             else prepared.metrics.get(Metric.VIEWS))
+    if views is None or not views.ages.size:
+        return None
+    v_cum = np.interp(edges, views.ages, views.values)
+    cell_ok = (edges[:-1] >= views.ages[0]) & (edges[1:] <= views.ages[-1])
+    for gap in views.gaps:
+        cell_ok &= ~((edges[:-1] < gap.end_age) & (edges[1:] > gap.start_age))
+    reset_ages = views.ages[(views.flags & np.uint8(PointFlag.COUNTER_RESET)) != 0]
+    for age in reset_ages:
+        cell_ok &= ~((edges[:-1] <= age) & (edges[1:] >= age))
+    return v_cum, cell_ok
+
+
+def _gradual_reactions(prepared: PreparedSeries, context: DetectorContext) -> Sign | None:
+    data = prepared.metrics.get(Metric.REACTIONS)
+    if data is None or data.source_counter:
+        return None
+    offset = context.audience_offset
+    published = prepared.series.published_at.timestamp()
+    day_hours = np.fromiter(ACTIVE_HOURS_AUDIENCE, dtype=np.int64)
+    quiet_hours = np.fromiter(QUIET_AUDIENCE_HOURS, dtype=np.int64)
+    best = None
+    for scale, edges, cum, rates_per_sec, usable, negative in _gradual_grids(data):
+        width = scale.total_seconds()
+        rates = rates_per_sec * HOUR
+        starts = edges[:-1]
+        valid = usable & ~negative & (expected_step(prepared, starts) <= width)
+        min_cells = max(3, int(round(GRADUAL_MIN_DURATION / width)))
+        max_cells = int(round(GRADUAL_MAX_DURATION / width))
+        if rates.size < min_cells:
+            continue
+        total = np.concatenate(([0.0], np.cumsum(rates)))
+        squares = np.concatenate(([0.0], np.cumsum(rates ** 2)))
+        bad = np.concatenate(([0], np.cumsum(~valid)))
+        onsets = np.flatnonzero((starts >= 0) & (starts <= GRADUAL_ONSET_UNTIL))
+        if not onsets.size:
+            continue
+        views_info = _views_on_edges(prepared, edges)
+        if views_info is not None:
+            v_cum, v_cell_ok = views_info
+            v_bad = np.concatenate(([0], np.cumsum(~v_cell_ok)))
+        else:
+            v_cum = v_bad = None
+        if offset is not None:
+            clocks = ((published + starts + MSK_OFFSET) // HOUR + offset).astype(np.int64) % 24
+            active_after = valid & np.isin(clocks, day_hours)
+            quiet_mask = valid & np.isin(clocks, quiet_hours)
+        else:
+            active_after = np.zeros(rates.size, dtype=bool)
+            quiet_mask = np.zeros(rates.size, dtype=bool)
+        after_min = max(1, int(round(GRADUAL_AFTER_MIN / width)))
+        after_max = max(after_min, int(round(GRADUAL_AFTER_MAX / width)))
+        quiet_needed = QUIET_MIN_HOURS * max(1, int(round(HOUR / width)))
+        for cells in range(min_cells, max_cells + 1):
+            begin = onsets[onsets + cells <= rates.size]
+            if not begin.size:
+                break
+            end = begin + cells
+            mean = (total[end] - total[begin]) / cells
+            delta = (cum[end] - cum[begin])
+            spread = np.sqrt(np.maximum((squares[end] - squares[begin]) / cells - mean ** 2, 0.0))
+            third = max(1, cells // 3)
+            first_rate = (total[begin + third] - total[begin]) / third
+            last_rate = (total[end] - total[end - third]) / third
+            with np.errstate(divide="ignore", invalid="ignore"):
+                drift = last_rate / np.maximum(first_rate, 1e-9)
+                cv = np.where(mean > 0, spread / np.maximum(mean, 1e-9), np.inf)
+            ok = ((bad[end] == bad[begin]) & (delta >= GRADUAL_MIN_TOTAL) & (mean >= GRADUAL_MIN_RATE)
+                  & (rates[begin] >= 0.5 * mean) & (rates[end - 1] >= 0.5 * mean)
+                  & (cv <= GRADUAL_MAX_CV) & (drift >= GRADUAL_DRIFT[0]) & (drift <= GRADUAL_DRIFT[1]))
+            for k in np.flatnonzero(ok):
+                b, e = int(begin[k]), int(end[k])
+                m = float(mean[k])
+                c = float(cv[k])
+                through_quiet = False
+                if offset is not None:
+                    q_rates = rates[b:e][quiet_mask[b:e]]
+                    through_quiet = q_rates.size >= quiet_needed and float(q_rates.mean()) >= QUIET_KEEP * m
+                after_rate = None
+                cliff_ratio = 0.0
+                if offset is not None and e + after_min <= rates.size and active_after[e:e + after_min].all():
+                    a_end = e + after_min
+                    stop_at = min(rates.size, e + after_max)
+                    while a_end < stop_at and active_after[a_end]:
+                        a_end += 1
+                    after_rate = float(rates[e:a_end].mean())
+                    cliff_ratio = m / max(after_rate, 1.0)
+                    if (cliff_ratio >= GRADUAL_CLIFF_L2 and v_cum is not None and v_bad is not None
+                            and v_bad[a_end] == v_bad[b]):
+                        v_in = float(v_cum[e] - v_cum[b])
+                        v_after = float(v_cum[a_end] - v_cum[e])
+                        r_after = max(0.0, float(cum[a_end] - cum[e]))
+                        if v_in > 0 and v_after >= 10:
+                            erv_in = float(delta[k]) / v_in
+                            erv_after = max(r_after, 0.5) / v_after
+                            p_cliff = float(binom.cdf(round(r_after), round(float(delta[k]) + r_after),
+                                                      v_after / (v_in + v_after)))
+                            if (erv_in < GRADUAL_CLIFF_ERV_DROP * erv_after
+                                    or -math.log10(max(p_cliff, 1e-300)) < GRADUAL_CLIFF_SURPRISE):
+                                cliff_ratio = 0.0
+                erv_rising = False
+                if v_cum is not None and v_bad is not None and v_bad[e] == v_bad[b]:
+                    v_first = float(v_cum[b + third] - v_cum[b])
+                    v_last = float(v_cum[e] - v_cum[e - third])
+                    r_first = float(cum[b + third] - cum[b])
+                    r_last = float(cum[e] - cum[e - third])
+                    if (v_first > 0 and v_last > 0 and v_last <= GRADUAL_MIN_VIEWS_DROP * v_first
+                            and r_first + r_last > 0
+                            and (r_last / v_last) >= GRADUAL_MIN_ERV_RISE * (r_first / v_first)):
+                        p_val = float(binom.sf(max(0, round(r_last) - 1), round(r_first + r_last),
+                                               v_last / (v_first + v_last)))
+                        erv_rising = -math.log10(max(p_val, 1e-300)) >= GRADUAL_MIN_ERV_SURPRISE
+                if cliff_ratio >= GRADUAL_CLIFF_L3 or (through_quiet and (cliff_ratio >= GRADUAL_CLIFF_L2 or erv_rising)):
+                    strength, confirmed = GRADUAL_STRENGTH_L3, True
+                elif cliff_ratio >= GRADUAL_CLIFF_L2 or erv_rising:
+                    strength, confirmed = GRADUAL_STRENGTH_L2, False
+                else:
+                    continue
+                start_age, end_age = float(edges[b]), float(edges[e])
+                rank = (confirmed, strength, end_age - start_age, -c)
+                if best is None or rank > best[0]:
+                    best = (rank, scale, start_age, end_age, m, c, float(cum[b]), float(delta[k]),
+                            after_rate, cliff_ratio, through_quiet, erv_rising, confirmed)
+    if best is None:
+        return None
+    (rank, scale, start_age, end_age, mean, cv, intercept, delta, after_rate,
+     cliff_ratio, through_quiet, erv_rising, confirmed) = best
+    strength = rank[1]
+    formula = (f"реакции: +{number(delta)} ровно за {age_text(end_age - start_age)} "
+               f"(≈ {number(mean)}/ч, t ∈ [{age_text(start_age)}; {age_text(end_age)}], "
+               f"разброс — {cv:.0%}, масштаб {scale_text(scale)})")
+    if cliff_ratio >= GRADUAL_CLIFF_L2 and after_rate is not None:
+        formula += f"; затем {number(after_rate)}/ч"
+    elif through_quiet:
+        formula += "; ровный темп через тихое ночное окно аудитории"
+    elif erv_rising:
+        formula += "; доля реакций на просмотр выросла на фоне затухания просмотров"
+    render = {"kind": "linear", "slope": round(mean, 3), "intercept": round(intercept, 1),
+              "cv": round(cv, 3), "afterRate": round(after_rate, 3) if after_rate is not None else None,
+              "stepDown": cliff_ratio >= GRADUAL_CLIFF_L2, "mode": "gradual_reactions"}
+    if confirmed:
+        render["plateauEvidence"] = CONFIRMED_HOURLY_MODE
+    return make_sign(PATTERN, FAMILY, prepared, Metric.REACTIONS, strength, start_age, end_age, scale,
+                     formula, render, ("reaction_counter_batch_update", "recommendation_feed"))
 
 
 def _short_reactions(prepared: PreparedSeries) -> Sign | None:
@@ -305,7 +504,7 @@ def _short_views(prepared: PreparedSeries, context: DetectorContext | None = Non
     end_ages = grid.edges[ends_at]
     published = prepared.series.published_at.timestamp()
     clock = ((published + end_ages + MSK_OFFSET) // HOUR + offset).astype(np.int64) % 24
-    daytime = np.isin(clock, np.fromiter(DAY_HOURS_MSK, dtype=np.int64))
+    daytime = np.isin(clock, np.fromiter(DAY_HOURS_AUDIENCE, dtype=np.int64))
     feed_limit = FEED_LIMIT.get(prepared.series.platform)
     at_limit = (np.zeros_like(daytime) if feed_limit is None
                 else (feed_limit[0] <= end_ages) & (end_ages <= feed_limit[1]))
@@ -475,7 +674,7 @@ def _daytime_cells(prepared, grid, valid, begin, offset: int | None = 0) -> list
     picked: list[int] = []
     for cell in range(begin - 1, earliest - 1, -1):
         clock = (int((published + grid.edges[cell] + MSK_OFFSET) // HOUR) + offset) % 24
-        if valid[cell] and clock not in NIGHT_HOURS_MSK:
+        if valid[cell] and clock not in NIGHT_HOURS_AUDIENCE:
             picked.append(cell)
             if len(picked) >= wanted:
                 break
@@ -494,7 +693,7 @@ def _after(prepared, grid, rates, valid, end, offset: int | None = 0) -> np.ndar
         clock = (int((published + grid.edges[cell] + MSK_OFFSET) // HOUR) + offset) % 24
         if not valid[cell]:
             continue
-        if clock not in DAY_HOURS_MSK:
+        if clock not in DAY_HOURS_AUDIENCE:
             return np.zeros(0)
         cells.append(float(rates[cell]))
     return np.asarray(cells[:AFTER_CELLS])
@@ -617,14 +816,42 @@ def _through_quiet(prepared, offset, grid, rates, valid, begin, end, mean) -> bo
     return len(quiet) >= QUIET_MIN_HOURS and sum(quiet) / len(quiet) >= QUIET_KEEP * mean
 
 
-def _with_burst(prepared, strength: float, start_age: float, end_age: float) -> float:
+def _with_burst(prepared, strength: float, start_age: float, end_age: float, *,
+                through_quiet: bool = False) -> float:
     """Сила участка с учётом всплеска просмотров внутри него."""
     response = burst_response(prepared)
     if response is None or response.end_age <= start_age or end_age <= response.start_age:
         return strength
     if response.outcome == "coupled":
-        return min(strength, COUPLED_STRENGTH)
+        return strength if through_quiet else min(strength, COUPLED_STRENGTH)
     return max(strength, DECOUPLED_STRENGTH) if response.outcome == "decoupled" else strength
+
+
+def _view_feed_decoupled(prepared: PreparedSeries, start_age: float, end_age: float, bounded=None) -> bool:
+    if views_ratio_unreliable(prepared.series):
+        return False
+    if prepared.series.platform in AUDIENCE_CLOCK_PLATFORMS:
+        response = burst_response(prepared)
+        if response is not None and response.start_age < end_age and start_age < response.end_age:
+            return response.outcome == "decoupled"
+    reactions = prepared.metrics.get(Metric.REACTIONS)
+    views = bounded.data if bounded is not None else prepared.metrics.get(Metric.VIEWS)
+    if reactions is None or views is None or not reactions.ages.size or not views.ages.size:
+        return False
+    r_in = max(0.0, float(np.interp(end_age, reactions.ages, reactions.values)
+                          - np.interp(start_age, reactions.ages, reactions.values)))
+    v_in = max(0.0, float(np.interp(end_age, views.ages, views.values)
+                          - np.interp(start_age, views.ages, views.values)))
+    if v_in <= 0:
+        return False
+    if r_in <= 0:
+        return True
+    r_out = max(0.0, float(reactions.values[-1]) - r_in)
+    v_out = max(0.0, float(views.values[-1]) - v_in)
+    if v_out >= 100 and r_out >= 5:
+        out_rate = (r_out + 0.5) / (v_out + 1.0)
+        return (r_in / v_in) <= DECOUPLED * out_rate
+    return (r_in / v_in) <= 0.002
 
 
 def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, bounded=None):
@@ -694,9 +921,10 @@ def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, boun
             at_feed_limit = feed_limit is not None and feed_limit[0] <= end_age <= feed_limit[1]
             after, stepped_down = _stop(prepared, grid, rates, valid, edge_rates, edge_valid, end, mean, at_feed_limit, offset)
     audience_feed = metric is Metric.VIEWS and prepared.series.platform in AUDIENCE_CLOCK_PLATFORMS
+    through_quiet = _through_quiet(prepared, context.audience_offset, grid, rates, valid, begin, end, mean)
     if (audience_feed and not stepped_down
             and not (background.size and mean >= DAYTIME_STEP * max(float(np.median(background)), 1.0))
-            and not _through_quiet(prepared, context.audience_offset, grid, rates, valid, begin, end, mean)):
+            and not through_quiet):
         return None
     hours = (grid.edges[begin:end + 1] - start_age) / HOUR
     slope, intercept = np.polyfit(hours, grid.cumulative[begin:end + 1], 1)
@@ -706,17 +934,24 @@ def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, boun
     r_squared = 1 - residual / total if total > 0 else 1.0
     strength = 0.4 + 0.3 * (1 - cv / MAX_CV) + 0.3 * min(1.0, duration / (12 * HOUR))
     if audience_feed:
-        strength = _with_burst(prepared, strength, start_age, end_age)
+        strength = _with_burst(prepared, strength, start_age, end_age, through_quiet=through_quiet)
+    confirmed = (grid.scale == timedelta(hours=1) and (stepped_down or through_quiet)
+                 and (metric is Metric.REACTIONS or _view_feed_decoupled(prepared, start_age, end_age, bounded)))
+    if confirmed:
+        strength = max(strength, CONFIRMED_HOURLY_STRENGTH)
     formula = (f"Δ{NAMES[metric]} ≈ {number(slope)}·t (t в часах), R² = {r_squared:.3f}, "
                f"t ∈ [{age_text(start_age)}; {age_text(end_age)}], масштаб {scale_text(grid.scale)}"
                + (f"; затем обрыв до {number(float(after.mean()))}/ч" if stepped_down else ""))
+    render = {"kind": "linear", "slope": round(float(slope), 3),
+              "intercept": round(float(intercept), 1), "r2": round(r_squared, 4),
+              "cv": round(cv, 3),
+              "background": round(float(np.median(background)), 3) if background.size else None,
+              "afterRate": round(float(after.mean()), 3) if after.size else None,
+              "stepDown": bool(stepped_down),
+              **({"measurementMode": mode} if mode else {})}
+    if confirmed:
+        render["plateauEvidence"] = CONFIRMED_HOURLY_MODE
     return make_sign(PATTERN, FAMILY, prepared, metric, strength, start_age, end_age, grid.scale,
-                     formula, {"kind": "linear", "slope": round(float(slope), 3),
-                               "intercept": round(float(intercept), 1), "r2": round(r_squared, 4),
-                               "cv": round(cv, 3),
-                               "background": round(float(np.median(background)), 3) if background.size else None,
-                               "afterRate": round(float(after.mean()), 3) if after.size else None,
-                               "stepDown": bool(stepped_down),
-                               **({"measurementMode": mode} if mode else {})},
+                     formula, render,
                      ("recommendation_feed", "paid_promotion", "smoothed_large_audience") if audience_feed
                      else ("recommendation_feed", "smoothed_large_audience"))
