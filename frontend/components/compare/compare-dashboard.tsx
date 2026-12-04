@@ -22,6 +22,7 @@ import { TimingHeatmap } from "./timing-heatmap";
 import { HighlightBar } from "./highlight-bar";
 import { useInstitutionTiming } from "./use-institution-timing";
 import { cn } from "@/lib/utils";
+import { safeExternalUrl } from "@/lib/safe-url";
 import { OVERLAY_MIN_POSTS, type TimingOverlay } from "@/lib/compare-timing";
 import { STICKY_CONTROL_SURFACE_CLASS } from "@/components/filter-toolbar";
 import {
@@ -172,7 +173,6 @@ type SortKey = "name" | "posts" | Metric | "analyzed" | "students";
 // Ширины колонок и минимальная ширина таблицы — из одного списка. «Аномалии»:
 // полоса уровней 96 + зазор 8 + процент 48 + отступы ячейки 16.
 const TABLE_COLUMN_WIDTHS = [44, 285, 118, 90, 125, 130, 145, 140, 145, 150, 140, 172];
-const TABLE_WIDTH = TABLE_COLUMN_WIDTHS.reduce((sum, width) => sum + width, 0);
 const TABLE_COLUMNS: { key: SortKey; label: string; numeric?: boolean }[] = [
   { key: "name", label: "Вуз" },
   { key: "posts", label: "Публикаций", numeric: true },
@@ -187,39 +187,46 @@ const TABLE_COLUMNS: { key: SortKey; label: string; numeric?: boolean }[] = [
   { key: "anomalyShare", label: "Аномалии", numeric: true },
 ];
 
-function InstitutionTable({ rows, highlights, onToggle }: {
-  rows: readonly InstitutionRow[]; highlights: HighlightMap; onToggle: (id: string) => void;
+function InstitutionTable({ rows, highlights, onToggle, anomaliesVisible = true }: {
+  rows: readonly InstitutionRow[]; highlights: HighlightMap; onToggle: (id: string) => void; anomaliesVisible?: boolean;
 }) {
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: "views24", descending: true });
+  const columns = useMemo(
+    () => anomaliesVisible ? TABLE_COLUMNS : TABLE_COLUMNS.filter((col) => col.key !== "analyzed" && col.key !== "anomalyShare"),
+    [anomaliesVisible],
+  );
+  const widths = anomaliesVisible ? TABLE_COLUMN_WIDTHS : TABLE_COLUMN_WIDTHS.slice(0, -2);
+  const tableWidth = widths.reduce((sum, width) => sum + width, 0);
+  const effectiveSortKey: SortKey = !anomaliesVisible && (sort.key === "analyzed" || sort.key === "anomalyShare") ? "views24" : sort.key;
   const sorted = useMemo(() => {
-    if (sort.key === "name") return [...rows].sort((a, b) => (sort.descending ? -1 : 1) * a.name.localeCompare(b.name, "ru"));
-    if (sort.key === "students") return [...rows].sort((a,b) => {
+    if (effectiveSortKey === "name") return [...rows].sort((a, b) => (sort.descending ? -1 : 1) * a.name.localeCompare(b.name, "ru"));
+    if (effectiveSortKey === "students") return [...rows].sort((a,b) => {
       if (a.students === null && b.students === null) return a.name.localeCompare(b.name,"ru");
       if (a.students === null) return 1;
       if (b.students === null) return -1;
       return sort.descending ? b.students-a.students : a.students-b.students;
     });
-    if (sort.key === "posts" || sort.key === "analyzed") {
-      const key = sort.key;
+    if (effectiveSortKey === "posts" || effectiveSortKey === "analyzed") {
+      const key = effectiveSortKey;
       return [...rows].sort((a, b) => (sort.descending ? b[key] - a[key] : a[key] - b[key]));
     }
-    return sortRows(rows, sort.key, sort.descending);
-  }, [rows, sort]);
+    return sortRows(rows, effectiveSortKey, sort.descending);
+  }, [rows, effectiveSortKey, sort.descending]);
   return (
     <div className="min-w-0" data-testid="compare-table">
-      <Table className="table-fixed" style={{ minWidth: TABLE_WIDTH }}>
+      <Table className="table-fixed" style={{ minWidth: tableWidth }}>
         <colgroup>
-          {TABLE_COLUMN_WIDTHS.map((width, index) => <col key={index} style={{ width }} />)}
+          {widths.map((width, index) => <col key={index} style={{ width }} />)}
         </colgroup>
         <TableHeader>
           <TableRow>
             <TableHead className="w-10">#</TableHead>
-            {TABLE_COLUMNS.map((column) => (
+            {columns.map((column) => (
               <TableHead key={column.key} className={cn(column.numeric && "text-right")}
-                aria-sort={sort.key === column.key ? (sort.descending ? "descending" : "ascending") : "none"}>
+                aria-sort={effectiveSortKey === column.key ? (sort.descending ? "descending" : "ascending") : "none"}>
                 <button type="button" className="hover:text-foreground inline-flex items-center gap-1 font-medium"
                   onClick={() => setSort((current) => ({ key: column.key, descending: current.key === column.key ? !current.descending : column.key !== "name" }))}>
-                  {column.label}<ArrowDownUp className={cn("size-3", sort.key === column.key ? "opacity-100" : "opacity-30")} aria-hidden="true" />
+                  {column.label}<ArrowDownUp className={cn("size-3", effectiveSortKey === column.key ? "opacity-100" : "opacity-30")} aria-hidden="true" />
                 </button>
               </TableHead>
             ))}
@@ -228,6 +235,7 @@ function InstitutionTable({ rows, highlights, onToggle }: {
         <TableBody>
           {sorted.map((row, index) => {
             const color = highlights.get(row.id);
+            const studentSourceUrl = safeExternalUrl(row.studentFact?.sourceUrl);
             return (
               <TableRow key={row.id} data-highlighted={color ? "true" : undefined} className={cn(color && "bg-muted/60")}>
                 <TableCell className="text-muted-foreground tabular-nums">{index + 1}</TableCell>
@@ -250,27 +258,31 @@ function InstitutionTable({ rows, highlights, onToggle }: {
                   {formatCompact(row.subscribers)}{row.subscriberNetworks < row.connectedNetworks && row.subscribers !== null ? <span className="text-muted-foreground ml-1 text-[10px]" aria-label="Данные доступны не по всем соцсетям">*</span> : null}
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
-                  {row.studentFact ? <a href={row.studentFact.sourceUrl} target="_blank" rel="noopener noreferrer"
+                  {row.studentFact ? (studentSourceUrl ? <a href={studentSourceUrl} target="_blank" rel="noopener noreferrer"
                     className="decoration-muted-foreground/40 underline underline-offset-4 hover:decoration-foreground"
                     title={`${row.studentFact.referenceDate ?? row.studentFact.referenceYear ?? "Дата не указана"} · ${row.studentFact.sourceLabel}. ${row.studentFact.scope}`}>
                     {row.studentFact.approximate ? "≈ " : ""}{formatInteger(row.students)}
                     <span className="sr-only"> · источник численности студентов (новая вкладка)</span>
-                  </a> : <span title="Проверенная численность студентов не найдена">—</span>}
+                  </a> : <span title={`${row.studentFact.referenceDate ?? row.studentFact.referenceYear ?? "Дата не указана"} · ${row.studentFact.sourceLabel}. ${row.studentFact.scope}`}>
+                    {row.studentFact.approximate ? "≈ " : ""}{formatInteger(row.students)}
+                  </span>) : <span title="Проверенная численность студентов не найдена">—</span>}
                 </TableCell>
                 <TableCell className="text-right font-medium tabular-nums">{formatInteger(row.views24)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatInteger(row.reactions24)}</TableCell>
                 <TableCell className="text-right tabular-nums">{formatPercent(row.engagement24)}</TableCell>
                 <TableCell className="text-right tabular-nums">
                   {formatCompact(row.viewsTotal || null)}
-                  {row.viewsAdjusted < row.viewsTotal ? <span className="text-muted-foreground block text-xs" title={VIEWS_ADJUSTED_HINT}>без волн {formatCompact(row.viewsAdjusted)}</span> : null}
+                  {anomaliesVisible && row.viewsAdjusted < row.viewsTotal ? <span className="text-muted-foreground block text-xs" title={VIEWS_ADJUSTED_HINT}>без волн {formatCompact(row.viewsAdjusted)}</span> : null}
                 </TableCell>
-                <TableCell className="text-right tabular-nums">{formatInteger(row.analyzed)}</TableCell>
-                <TableCell className="text-right">
-                  <span className="inline-flex items-center justify-end gap-2 whitespace-nowrap">
-                    <LevelBar levels={row.levels} />
-                    <span className={cn("w-12 tabular-nums", (row.anomalyShare ?? 0) >= 10 && "text-destructive font-medium")}>{formatPercent(row.anomalyShare)}</span>
-                  </span>
-                </TableCell>
+                {anomaliesVisible ? <>
+                  <TableCell className="text-right tabular-nums">{formatInteger(row.analyzed)}</TableCell>
+                  <TableCell className="text-right">
+                    <span className="inline-flex items-center justify-end gap-2 whitespace-nowrap">
+                      <LevelBar levels={row.levels} />
+                      <span className={cn("w-12 tabular-nums", (row.anomalyShare ?? 0) >= 10 && "text-destructive font-medium")}>{formatPercent(row.anomalyShare)}</span>
+                    </span>
+                  </TableCell>
+                </> : null}
               </TableRow>
             );
           })}
@@ -353,7 +365,14 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
   const hiddenByFindings = useMemo(() => allRows.filter((row) => row.posts > 0 && row.persistentFindings).length, [allRows]);
   const rows = useMemo(() => clean ? withoutPersistentFindings(allRows) : allRows, [allRows, clean]);
   const activeRows = useMemo(() => rows.filter((row) => row.posts > 0), [rows]);
-  const summary = useMemo(() => platformSummary(data, platform, rows), [data, platform, rows]);
+  // «Сводка» всегда считает итоги по всем вузам площадки (включая KPI #1),
+  // как сказано в подсказке к переключателю `clean`: так все 6 карточек сводки
+  // остаются согласованными, а `clean` фильтрует графики и таблицу ниже.
+  const summary = useMemo(() => platformSummary(data, platform, allRows), [data, platform, allRows]);
+  const visibleSections = useMemo(
+    () => findingsVisible ? SECTIONS : SECTIONS.filter((section) => section.id !== "anomalies"),
+    [findingsVisible],
+  );
   const options = useMemo(() => institutionOptions(data, platform), [data, platform]);
   const labels = useMemo(() => institutionLabels(data), [data]);
   const timing = useInstitutionTiming(highlightIds, period);
@@ -399,7 +418,7 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
       // The last section which passed the sticky controls owns the active tab.
       // This also works for long sections and at the very bottom of the page.
       let current: (typeof SECTIONS)[number]["id"] = "summary";
-      for (const section of SECTIONS) {
+      for (const section of visibleSections) {
         const node = document.getElementById(section.id);
         if (node && node.getBoundingClientRect().top <= 210) current = section.id;
       }
@@ -414,7 +433,7 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
       window.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
     };
-  }, []);
+  }, [visibleSections]);
 
   useEffect(() => {
     const nav = document.querySelector<HTMLElement>('[data-testid="compare-section-nav"]');
@@ -489,7 +508,7 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
           </div>
         ) : null}
         <nav aria-label="Разделы страницы" data-testid="compare-section-nav" className="no-scrollbar -mx-2.5 mt-2 flex gap-1 overflow-x-auto px-2.5 whitespace-nowrap">
-          {SECTIONS.map(({ id, label, icon: Icon }) => (
+          {visibleSections.map(({ id, label, icon: Icon }) => (
             <a key={id} href={`#${id}`} aria-current={activeSection === id ? "location" : undefined}
               className={cn(buttonVariants({ variant: activeSection === id ? "secondary" : "ghost", size: "sm" }), "shrink-0",
                 activeSection === id ? "text-foreground" : "text-muted-foreground")}>
@@ -500,16 +519,18 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
       </div>
 
       <Section id="summary" title={`${PLATFORM_NAMES[platform]} · ${days} дней`} icon={LayoutGrid}
-        description="Итоги по всем вузам сразу. Медианы — по всем публикациям площадки, а не медиана медиан вузов.">
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-          <Kpi icon={University} label="Вузов с публикациями" value={formatInteger(summary.institutions)} hint={`из ${rows.length} с аккаунтами`} />
+        description={clean && hiddenByFindings
+          ? `Итоги по всем вузам площадки (медианы — по всем публикациям, а не медиана медиан). В рейтингах, карте и таблице ниже скрыто вузов с устойчивыми находками: ${formatInteger(hiddenByFindings)}.`
+          : "Итоги по всем вузам сразу. Медианы — по всем публикациям площадки, а не медиана медиан вузов."}>
+        <div className={cn("grid grid-cols-2 gap-3 md:grid-cols-3", findingsVisible ? "xl:grid-cols-6" : "xl:grid-cols-5")}>
+          <Kpi icon={University} label="Вузов с публикациями" value={formatInteger(summary.institutions)} hint={`из ${allRows.length} с аккаунтами`} />
           <Kpi icon={Newspaper} label="Публикаций" value={formatInteger(summary.posts)} hint={`≈ ${formatValue(summary.postsPerDay, "postsPerDay")} в день`} />
           <Kpi icon={Eye} label="Просмотров всего" value={formatCompact(summary.viewsTotal)} note={METRICS.viewsTotal.hint}
-            hint={summary.viewsAdjusted < summary.viewsTotal ? `без волн и всплесков: ${formatCompact(summary.viewsAdjusted)}` : undefined} />
+            hint={findingsVisible && summary.viewsAdjusted < summary.viewsTotal ? `без волн и всплесков: ${formatCompact(summary.viewsAdjusted)}` : undefined} />
           <Kpi icon={Sparkles} label="Типичный пост за 24 ч" value={formatInteger(summary.views24)} hint="просмотров, медиана" note={METRICS.views24.hint} />
           <Kpi icon={Heart} label="Вовлечённость" value={formatPercent(summary.engagement24)} hint="медиана на 24-м часу" note={METRICS.engagement24.hint} />
-          <Kpi icon={ShieldAlert} label="Посты с аномалиями" value={formatPercent(summary.anomalyShare)} tone={(summary.anomalyShare ?? 0) >= 10 ? "danger" : undefined}
-            hint={`${formatInteger(summary.levels[2] + summary.levels[3])} из ${formatInteger(summary.analyzed)} проанализированных`} note={METRICS.anomalyShare.hint} />
+          {findingsVisible ? <Kpi icon={ShieldAlert} label="Посты с аномалиями" value={formatPercent(summary.anomalyShare)} tone={(summary.anomalyShare ?? 0) >= 10 ? "danger" : undefined}
+            hint={`${formatInteger(summary.levels[2] + summary.levels[3])} из ${formatInteger(summary.analyzed)} проанализированных`} note={METRICS.anomalyShare.hint} /> : null}
         </div>
       </Section>
 
@@ -532,8 +553,10 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
           </ChartCard>
           <ChartCard className="xl:col-span-2" title="Профиль вуза" testId="radar-card"
             description={highlights.size ? "Выделенные вузы" : undefined}
-            note="Место вуза среди всех вузов по шести мерам: 100 — лучший, 0 — последний. «Чистота динамики» — обратная доля постов с аномалиями.">
-            <RadarProfile rows={activeRows} highlights={highlights} onPick={pickInstitution} />
+            note={findingsVisible
+              ? "Место вуза среди всех вузов по шести мерам: 100 — лучший, 0 — последний. «Чистота динамики» — обратная доля постов с аномалиями."
+              : "Место вуза среди всех вузов по пяти мерам: 100 — лучший, 0 — последний."}>
+            <RadarProfile rows={activeRows} highlights={highlights} onPick={pickInstitution} anomaliesVisible={findingsVisible} />
           </ChartCard>
         </div>
       </Section>
@@ -553,7 +576,7 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
         </ChartCard>
       </Section>
 
-      <Section id="anomalies" title="Аномальная динамика" icon={ShieldAlert}
+      {findingsVisible ? <Section id="anomalies" title="Аномальная динамика" icon={ShieldAlert}
         description="Выводы модуля анализа по постам периода. Сигнал информационный и сам по себе не доказывает накрутку.">
         <div className="grid gap-4 lg:grid-cols-3">
           <ChartCard title="Уровни анализа" testId="levels-card"
@@ -583,13 +606,15 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
             <RankingChart rows={anomalyRows} metric="anomalyShare" highlights={highlights} onPick={toggle} />
           </ChartCard>
         </div>
-      </Section>
+      </Section> : null}
 
       <Section id="dynamics" title="Динамика по дням" icon={Activity} description="По московской дате выхода публикации.">
         <div className="grid gap-4 xl:grid-cols-2">
-          <ChartCard title="Публикации и доля аномалий" testId="daily-card"
-            note="Области — число публикаций по площадкам; линия — доля постов с уровнем 2–3 среди проанализированных за день.">
-            <DailyChart data={data} platform={platform} />
+          <ChartCard title={findingsVisible ? "Публикации и доля аномалий" : "Публикации по дням"} testId="daily-card"
+            note={findingsVisible
+              ? "Области — число публикаций по площадкам; линия — доля постов с уровнем 2–3 среди проанализированных за день."
+              : "Число публикаций по площадкам по дню выхода."}>
+            <DailyChart data={data} platform={platform} anomaliesVisible={findingsVisible} />
           </ChartCard>
           <ChartCard title="Охват по дню выхода" testId="reach-card"
             note="Сумма последних замеров просмотров постов, вышедших в этот день. Свежие дни ещё добирают просмотры.">
@@ -633,7 +658,7 @@ export function CompareDashboard({ data, period, initialPlatform, initialHighlig
       </Section>
 
       <Section id="table" title="Все вузы" icon={ChartNetwork} description="Сортировка — по клику на заголовок, выделение — по клику на вуз.">
-        <InstitutionTable rows={rows} highlights={highlights} onToggle={toggle} />
+        <InstitutionTable rows={rows} highlights={highlights} onToggle={toggle} anomaliesVisible={findingsVisible} />
       </Section>
     </div>
   );

@@ -90,7 +90,7 @@ function RhythmTile({ title, text, height, children }: { title: string; text: st
 
 /** Ритм площадок: лента из трёх графиков — час выхода, дни недели, итоги
  *  анализа. Площадку выбирает переключатель над лентой. */
-export function LandingRhythm({ data }: { data: Dashboard }) {
+export function LandingRhythm({ data, anomaliesVisible = true }: { data: Dashboard; anomaliesVisible?: boolean }) {
   const available = useMemo(() => NETWORKS.filter((network) => data.timing.some((cell) => cell.platform === network && cell.posts > 0)), [data]);
   const [platform, setPlatform] = useState<RhythmPlatform>("all");
   return (
@@ -110,9 +110,11 @@ export function LandingRhythm({ data }: { data: Dashboard }) {
         <RhythmTile title="Дни недели." height={260} text="Когда вузы публикуют чаще всего: день недели и час выхода.">
           <TimingHeatmap grid={timingGrid(data, platform)} />
         </RhythmTile>
-        <RhythmTile title="Итоги анализа." height={240} text="Какая доля постов каждой площадки оказалась на каждом уровне анализа динамики.">
-          <LevelsByPlatform data={data} />
-        </RhythmTile>
+        {anomaliesVisible ? (
+          <RhythmTile title="Итоги анализа." height={240} text="Какая доля постов каждой площадки оказалась на каждом уровне анализа динамики.">
+            <LevelsByPlatform data={data} />
+          </RhythmTile>
+        ) : null}
       </Ribbon>
     </div>
   );

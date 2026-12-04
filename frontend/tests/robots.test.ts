@@ -12,6 +12,9 @@ test("robots.txt закрывает сайт для ИИ-роботов и ос�
   assert.equal(everyone?.allow, "/");
   assert.ok([everyone?.disallow].flat().includes("/manage"));
   assert.ok([everyone?.disallow].flat().includes("/*?*history_limit="));
+  for (const param of ["promotion", "clean", "group", "types", "institution", "anomalies", "mode", "month", "category", "filter"]) {
+    assert.ok([everyone?.disallow].flat().includes(`/*?*${param}=`), param);
+  }
 });
 
 function agentClassPatterns(klass: string): string[] {

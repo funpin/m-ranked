@@ -82,14 +82,14 @@ export function CatalogDataTable({ groups, csrf, canEdit, canDelete }: {
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    const filtering = needle !== "" || platform !== "all" || state !== "all";
     return groups.flatMap((group) => {
       const groupMatches = !needle || group.search.includes(needle);
       const rows = group.accounts.filter((account) =>
         (platform === "all" || account.platform === platform)
         && (state === "all" || account.state === state)
         && (groupMatches || account.search.includes(needle)));
-      if (!rows.length && (filtering || group.accounts.length)) return [];
+      const emptyGroupMatches = group.accounts.length === 0 && platform === "all" && state === "all" && groupMatches;
+      if (!rows.length && !emptyGroupMatches) return [];
       return [{ ...group, rows }];
     });
   }, [groups, query, platform, state]);

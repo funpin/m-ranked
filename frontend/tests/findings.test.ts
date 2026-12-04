@@ -52,10 +52,15 @@ test("href query omits defaults-free empties and repeats types", () => {
   });
 });
 
-test("promotion filter keeps only known values and stays out of the default href", () => {
+test("promotion filter keeps only known values, resets off non-VK platforms, and stays out of default href", () => {
   assert.equal(normalizeFindingsQuery({ promotion: "only" }).promotion, "only");
+  assert.equal(normalizeFindingsQuery({ platform: "vk", promotion: "only" }).promotion, "only");
   assert.equal(normalizeFindingsQuery({ promotion: "hide" }).promotion, "hide");
   assert.equal(normalizeFindingsQuery({ promotion: "yes" }).promotion, "all");
+  for (const platform of ["telegram", "max", "rutube"]) {
+    assert.equal(normalizeFindingsQuery({ platform, promotion: "only" }).promotion, "all", platform);
+    assert.equal(normalizeFindingsQuery({ platform, promotion: "hide" }).promotion, "all", platform);
+  }
   assert.equal(findingsHrefQuery(normalizeFindingsQuery({ promotion: "hide" })).promotion, "hide");
 });
 
@@ -102,7 +107,11 @@ test("comment and share sorts appear only where the platform has them", () => {
 });
 
 test("the index column follows the chosen sort", () => {
-  const row = { interactionIndex: 2, commentIndex: 3, shareIndex: 4, interactionNorm: 20, commentNorm: 2, shareNorm: 3 } as Finding;
+  const row = {
+    interactionIndex: 2, viewIndex: 5.5, commentIndex: 3, shareIndex: 4,
+    interactionNorm: 20, viewNorm: 1000, commentNorm: 2, shareNorm: 3,
+  } as Finding;
+  assert.deepEqual(findingIndex(row, "view_index"), { value: 5.5, norm: 1000, noun: "просмотров" });
   assert.deepEqual(findingIndex(row, "comment_index"), { value: 3, norm: 2, noun: "комментариев" });
   assert.deepEqual(findingIndex(row, "share_index"), { value: 4, norm: 3, noun: "репостов" });
   assert.deepEqual(findingIndex(row, "views24"), { value: 2, norm: 20, noun: "взаимодействий" });
