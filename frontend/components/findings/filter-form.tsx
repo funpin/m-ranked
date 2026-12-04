@@ -1,6 +1,6 @@
 "use client";
 
-import { beginNavigation } from "@/lib/navigation-pending";
+import { beginNavigation, navigationTarget, readNavigation } from "@/lib/navigation-pending";
 import { useRouter } from "next/navigation";
 import { useRef, useTransition, type ComponentProps } from "react";
 import { useStuck } from "@/components/use-stuck";
@@ -41,9 +41,13 @@ export function FindingsFilterForm(props: ComponentProps<"form">) {
       if (typeof value === "string" && value !== "") query.append(key, value);
     });
     const replace = replacing.delete(form);
-    beginNavigation();
     // Раздел — свой адрес (/findings или /findings/anomalous): он в action формы.
-    const href = `${typeof props.action === "string" ? props.action : "/findings"}?${query}`;
+    const target = typeof props.action === "string" ? props.action : "/findings";
+    const search = query.toString();
+    const href = search ? `${target}?${search}` : target;
+    if (href === `${location.pathname}${location.search}`) return;
+    if (readNavigation() && navigationTarget() === href) return;
+    beginNavigation(href);
     startTransition(() => replace ? router.replace(href, { scroll: false }) : router.push(href, { scroll: false }));
   }
 

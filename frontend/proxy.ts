@@ -57,10 +57,12 @@ export async function proxy(request: NextRequest) {
     }
   }
   const requestHeaders = new Headers(request.headers);
-  // Заголовки политики и nonce приходят только отсюда: присланные клиентом
+  // Заголовки политики, пути и nonce приходят только отсюда: присланные клиентом
   // удаляются, иначе чужой заголовок задал бы странице предсказуемый nonce.
-  for (const key of ["x-nonce", "content-security-policy", "content-security-policy-report-only"]) requestHeaders.delete(key);
+  for (const key of ["x-nonce", "x-mranked-path", "x-mranked-platform", "content-security-policy", "content-security-policy-report-only"]) requestHeaders.delete(key);
   requestHeaders.set("x-mranked-path", request.nextUrl.pathname);
+  const queryPlatform = request.nextUrl.searchParams.get("platform");
+  if (queryPlatform) requestHeaders.set("x-mranked-platform", queryPlatform);
   const administrative = request.nextUrl.pathname === "/manage" || request.nextUrl.pathname.startsWith("/manage/");
   // Nonce выдаётся только там, где страница рисуется на каждый запрос. Публичные
   // страницы отдаются из кэша: nonce в них устарел бы раньше, чем дошёл до

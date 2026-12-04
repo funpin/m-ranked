@@ -108,7 +108,7 @@ export function SiteHeader({initialPlatform="all",contributors}:{initialPlatform
           })}
         </div>
 
-        <HeaderUtilityActions manageHref={MANAGE_LINK.href} contributors={contributors}
+        <HeaderUtilityActions manageHref={queryHref(MANAGE_LINK.href, { platform })} contributors={contributors}
           manageActive={pathname.startsWith(MANAGE_LINK.href)} menuToggle={
           <Button
             data-testid="menu-toggle"
