@@ -5,6 +5,7 @@ anomaly worker и PostgreSQL 18.
 
 ## Описания
 
+- [руководство для ИИ-агентов и архитектурные инварианты](AGENT_GUIDE.md);
 - [конвейер сборщиков](collector-pipeline.md);
 - [модуль анализа](analyze-module.md);
 - [профили развёртывания](deployment-topologies.md);
@@ -27,9 +28,12 @@ anomaly worker и PostgreSQL 18.
 - [ADR-011: общий кэш ответов](adr/ADR-011-shared-response-cache.md);
 - [ADR-012: collect и persist как разные фазы](adr/ADR-012-collect-persist-phases.md);
 - [ADR-013: размещение сборщиков и слияние наблюдений](adr/ADR-013-collector-placement-and-merge.md);
-- [ADR-014: анализ аномальной динамики v2](adr/ADR-014-anomaly-analysis-v2.md).
-- [ADR-015: поздний отклик — пост против себя, аккаунт против площадки](adr/ADR-015-late-engagement-profile.md).
-- [ADR-017: эпизоды отклика, списания, обрывы и аккаунтные находки](adr/ADR-017-engagement-episodes-and-account-findings.md).
+- [ADR-014: анализ аномальной динамики v2](adr/ADR-014-anomaly-analysis-v2.md);
+- [ADR-015: поздний отклик — пост против себя, аккаунт против площадки](adr/ADR-015-late-engagement-profile.md);
+- [ADR-016: холодный архив и узлы хранения](adr/ADR-016-cold-archive-and-nodes.md);
+- [ADR-017: эпизоды отклика, списания, обрывы и аккаунтные находки](adr/ADR-017-engagement-episodes-and-account-findings.md);
+- [ADR-018: суточные часы аудитории](adr/ADR-018-audience-clock.md);
+- [ADR-019: искусственная активность и продвижение](adr/ADR-019-artificial-activity-vs-promotion.md).
 
 ## Планы
 

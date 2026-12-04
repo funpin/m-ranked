@@ -8,9 +8,15 @@ SQLite-контура, Spring и reverse-sync в текущем релизе н�
 - `m-ranked-target-api.service` — FastAPI и встроенный outbox marker;
 - `m-ranked-target-web.service` — Next.js;
 - `m-ranked-target-collector@{telegram,vk,max,rutube}.service` — независимые сборщики;
-- `m-ranked-target-anomaly-analysis.service` — анализ аномалий;
-- maintenance, backup и restore timers из `operations/systemd/`.
+- `m-ranked-target-anomaly-analysis.service` — анализ аномалий v2 (дополняется
+  таймерами `anomaly-norms`, `anomaly-tail` и `anomaly-context-recheck`);
+- `m-ranked-target-transfer-ingest.service` / `transfer-sender` — перенос
+  замеров и узловой хаб хранения (Профиль B);
+- `m-ranked-target-telegram-bot.service` — бот операционных алертов и сводок;
+- maintenance, backup, reindex и restore timers из `operations/systemd/`;
 - `m-ranked-target-rating-forecast.timer` — ночной снимок прогноза М-Рейтинга по соцсетям (см. ниже).
+- Подробные инварианты всех подсистем и контракты для разработчиков и ИИ-агентов:
+  [architecture/AGENT_GUIDE.md](architecture/AGENT_GUIDE.md).
 - Официальный М-Рейтинг загружается только кнопкой «Загрузить свежий М‑Рейтинг»
   в панели (`/manage`), ночного задания нет. Та же кнопка снимает покрытие вузов
   на главной (вузы раздела «Социальные сети» и наши вузы с кодом m-rating.ru),
