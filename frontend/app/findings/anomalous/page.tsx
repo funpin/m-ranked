@@ -7,7 +7,7 @@ import type { AnomalousFindingsPage } from "@/lib/types";
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = {
   title: "Находки: аномальные посты",
-  description: "Посты вузов с самой необычной динамикой счётчиков: уровень аномалии и доля необычного прироста.",
+  description: "Посты вузов с самой необычной динамикой счётчиков и участники устойчивых схем аккаунта: уровень, доля и оценки прироста в эпизодах.",
 };
 
 export default async function AnomalousFindingsRoute({ searchParams }: { searchParams: Promise<SearchParams> }) {
