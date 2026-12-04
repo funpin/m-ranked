@@ -55,11 +55,15 @@ export default async function ComparePage({ searchParams }: { searchParams: Prom
   const period = normalizeDashboardPeriod(first(params.period));
   const highlight = (first(params.highlight) ?? "").split(",").filter((id) => UUID.test(id)).map((id) => id.toLowerCase());
   const legacyInstitutions = many(params.institutions).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+  const anomaliesVisible = anomalyReportVisible();
   return <>
     <PageHeader
       title="Сравнение вузов"
-      description={<>Все вузы на одних графиках — без ограничения по числу. Охват поста за первые сутки, вовлечённость,
-        активность, аудитория и <b>аномальная динамика</b> по каждой соцсети и по всем сразу.</>}
+      description={anomaliesVisible
+        ? <>Все вузы на одних графиках — без ограничения по числу. Охват поста за первые сутки, вовлечённость,
+          активность, аудитория и <b>аномальная динамика</b> по каждой соцсети и по всем сразу.</>
+        : <>Все вузы на одних графиках — без ограничения по числу. Охват поста за первые сутки, вовлечённость,
+          активность и аудитория по каждой соцсети и по всем сразу.</>}
     />
     <Suspense key={period} fallback={<CompareDashboardSkeleton />}>
       <Dashboard period={period} platform={platform} highlight={highlight} legacyInstitutions={legacyInstitutions}

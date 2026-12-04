@@ -89,10 +89,14 @@ export function normalizeFindingsQuery(params: SearchParams, view: FindingsView 
   const resolvedSort: FindingsSort = view === "anomalous"
     ? ANOMALOUS_SORTS.has(sort) ? sort as AnomalousSort : "anomaly"
     : SORTS.has(sort) && sortAvailable(sort as AboveNormSort, platform) ? sort as AboveNormSort : "interaction_index";
+  const rawPromotion = first(params.promotion) ?? "";
+  const promotion: FindingsPromotion = (platform === "all" || platform === "vk") && PROMOTION_VALUES.has(rawPromotion)
+    ? rawPromotion as FindingsPromotion
+    : "all";
   return {
     view,
     clean: first(params.clean) === "1",
-    promotion: PROMOTION_VALUES.has(first(params.promotion) ?? "") ? first(params.promotion) as FindingsPromotion : "all",
+    promotion,
     mode,
     institution: mode === "institution" ? institution : null,
     platform,
@@ -174,6 +178,7 @@ export function sortOptionsFor(platform: Platform, view: FindingsView = "above_n
 
 /** Индекс, который показывает колонка: по выбранной мере «выше нормы». */
 export function findingIndex(row: Finding, sort: FindingsSort): { value: number | null; norm: number | null; noun: string } {
+  if (sort === "view_index") return { value: row.viewIndex, norm: row.viewNorm, noun: "просмотров" };
   if (sort === "comment_index") return { value: row.commentIndex, norm: row.commentNorm, noun: "комментариев" };
   if (sort === "share_index") return { value: row.shareIndex, norm: row.shareNorm, noun: "репостов" };
   return { value: row.interactionIndex, norm: row.interactionNorm, noun: "взаимодействий" };

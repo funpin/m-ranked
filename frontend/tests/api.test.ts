@@ -177,3 +177,37 @@ test("findings client sends every dimension and bounds the limit", async () => {
   assert.equal(anomalous.searchParams.get("sort"), "anomaly_share");
   assert.equal(anomalous.searchParams.has("anomalies"), false);
 });
+
+test("ETag cache enforces byte budget and LRU eviction", async () => {
+  const seenEtags: Array<{ path: string; ifNoneMatch: string | null }> = [];
+  const client = createApiClient({
+    baseUrl: "https://api.example.test",
+    cacheEntries: 10,
+    cacheMaxBytes: 500,
+    fetcher: async (input, init) => {
+      const url = new URL(String(input));
+      const ifNoneMatch = new Headers(init?.headers).get("If-None-Match");
+      seenEtags.push({ path: url.pathname + url.search, ifNoneMatch });
+      if (ifNoneMatch) return new Response(null, { status: 304, headers: { ETag: ifNoneMatch } });
+      const tag = url.searchParams.get("q") ?? "big";
+      const body = tag === "huge" ? { items: [{ pad: "x".repeat(600) }] } : { items: [{ pad: "x".repeat(120) }] };
+      return Response.json(body, { headers: { ETag: `"${tag}"` } });
+    },
+  });
+
+  await client.overview({ platform: "vk", period: "1d", q: "a" });
+  await client.overview({ platform: "vk", period: "1d", q: "b" });
+  // Touch "a" so "b" becomes least recently used.
+  await client.overview({ platform: "vk", period: "1d", q: "a" });
+  assert.equal(seenEtags.at(-1)?.ifNoneMatch, '"a"');
+  // Adding "c" exceeds 500 bytes and must evict LRU ("b"), keeping "a".
+  await client.overview({ platform: "vk", period: "1d", q: "c" });
+  await client.overview({ platform: "vk", period: "1d", q: "a" });
+  assert.equal(seenEtags.at(-1)?.ifNoneMatch, '"a"');
+  await client.overview({ platform: "vk", period: "1d", q: "b" });
+  assert.equal(seenEtags.at(-1)?.ifNoneMatch, null);
+  // Single entry exceeding cacheMaxBytes is skipped rather than retained.
+  await client.overview({ platform: "vk", period: "1d", q: "huge" });
+  await client.overview({ platform: "vk", period: "1d", q: "huge" });
+  assert.equal(seenEtags.at(-1)?.ifNoneMatch, null);
+});

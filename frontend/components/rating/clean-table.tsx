@@ -1,16 +1,13 @@
 import Link from "@/components/native-link";
 import { ScoreBar } from "@/components/rating/formula-visual";
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { formatRemovedShare } from "@/lib/rating";
 import type { RatingClean, RatingCleanPlatform, RatingCleanRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const PLATFORMS = [["vk", "VK"], ["max", "MAX"]] as const;
 const HIDE_PLATFORMS = "hidden lg:table-cell";
 const HIDE_BASE = "hidden sm:table-cell";
-
-function percent(part: number, whole: number): number {
-  return whole > 0 ? Math.round((100 * part) / whole) : 0;
-}
 
 /** Места: насколько вуз опустился бы без накрутки (↓) или поднялся, обогнав накрученных (↑). */
 export function placeShift(row: RatingCleanRow): number {
@@ -29,10 +26,10 @@ function Shift({ value }: { value: number }) {
 /** Балл площадки без накрутки полоской; бледный хвост — балл как есть. Доли убранного — в подсказке. */
 function Removed({ item, platform }: { item: RatingCleanPlatform | null | undefined; platform: "vk" | "max" }) {
   if (!item) return <span className="text-muted-foreground">—</span>;
-  const reactions = percent(item.removedReactions, item.interactions);
-  const smart = percent(item.smartReactions, item.interactions);
-  const views = percent(item.removedViews, item.views);
-  const parts = [reactions ? `реакции −${reactions} %` : null, smart ? `хвост −${smart} %` : null, views ? `просмотры −${views} %` : null]
+  const reactions = formatRemovedShare(item.removedReactions, item.interactions);
+  const smart = formatRemovedShare(item.smartReactions, item.interactions);
+  const views = formatRemovedShare(item.removedViews, item.views);
+  const parts = [reactions ? `реакции −${reactions}` : null, smart ? `хвост −${smart}` : null, views ? `просмотры −${views}` : null]
     .filter(Boolean);
   const smartTitle = item.smart
     ? `; ровный отклик (разброс ${item.smart.evenness.toFixed(2)}) и длинный хвост: поздних реакций на просмотр в ${item.smart.tailRatio.toFixed(1)} раза больше ранних при 90-м перцентиле площадки ${item.smart.tailP90.toFixed(2)}`

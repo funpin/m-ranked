@@ -21,6 +21,7 @@ import {
 } from "@/lib/findings";
 import { formatMetric, formatPercentage, PLATFORM_LABELS, publicationLabel } from "@/lib/format";
 import { queryHref } from "@/lib/params";
+import { safeExternalUrl } from "@/lib/safe-url";
 import type { AnomalousPost, Finding, FindingsPage } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -102,7 +103,7 @@ export const MINE_ROW = "bg-[color-mix(in_oklch,var(--chart-2)_8%,transparent)] 
 export const MINE_CARD = "border-2 border-[var(--chart-2)] bg-[color-mix(in_oklch,var(--chart-2)_7%,var(--card))]";
 
 const INDEX_HEADERS: Partial<Record<ParsedFindingsQuery["sort"], string>> = {
-  comment_index: "комментарии", share_index: "репосты",
+  view_index: "просмотры", comment_index: "комментарии", share_index: "репосты",
 };
 
 function FindingRows({ rows, query, anomaliesVisible, showInstitution, personal }: {
@@ -123,7 +124,7 @@ function FindingRows({ rows, query, anomaliesVisible, showInstitution, personal 
       <TableBody>{rows.map((row) => (
         <RowLink key={row.publicationId} href={publicationHref(row.publicationId)} data-mine={mine(row) || undefined}
           className={cn("hover:bg-muted/50 focus-within:bg-muted/50 cursor-pointer", mine(row) && MINE_ROW)}>
-          <TableCell className="min-w-64 whitespace-normal"><Identity row={row} showInstitution={showInstitution} badge={findingBadge(row, anomaliesVisible)} marks={marks(row)} linked /></TableCell>
+          <TableCell className="min-w-64 whitespace-normal"><Identity row={row} showInstitution={showInstitution} badge={findingBadge(row, anomaliesVisible)} marks={marks(row)} anomaliesVisible={anomaliesVisible} linked /></TableCell>
           <TableCell><IndexValue row={row} sort={query.sort} /></TableCell>
           <TableCell><GrowthSparkline curve={row.curve} /></TableCell>
           <TableCell><Interactions row={row} /></TableCell>
@@ -137,7 +138,7 @@ function FindingRows({ rows, query, anomaliesVisible, showInstitution, personal 
       <article key={row.publicationId} data-mine={mine(row) || undefined}
         className={cn("bg-card min-w-0 rounded-xl border p-4", mine(row) && MINE_CARD)}>
         <div className="flex items-start justify-between gap-3">
-          <Identity row={row} showInstitution={showInstitution} badge={findingBadge(row, anomaliesVisible)} marks={marks(row)} />
+          <Identity row={row} showInstitution={showInstitution} badge={findingBadge(row, anomaliesVisible)} marks={marks(row)} anomaliesVisible={anomaliesVisible} />
           <IndexValue row={row} sort={query.sort} prominent />
         </div>
         <dl className="mt-3 grid grid-cols-3 gap-2 text-sm">
@@ -158,8 +159,8 @@ function FindingRows({ rows, query, anomaliesVisible, showInstitution, personal 
 /** В таблице описание поста — настоящая ссылка: её видят клавиатура и
  *  читалка экрана, а нажатие по строке лишь дублирует её. В карточке ссылкой
  *  служит кнопка «Открыть карточку». */
-export function Identity({ row, showInstitution, badge, marks, linked = false }: {
-  row: Finding | AnomalousPost; showInstitution: boolean; badge: string | null; marks: { fresh: boolean; mine: boolean }; linked?: boolean;
+export function Identity({ row, showInstitution, badge, marks, anomaliesVisible = true, linked = false }: {
+  row: Finding | AnomalousPost; showInstitution: boolean; badge: string | null; marks: { fresh: boolean; mine: boolean }; anomaliesVisible?: boolean; linked?: boolean;
 }) {
   const number = row.externalId ? publicationLabel(row.externalId, row.platform).replace(/^(?:№\s*)+/, "") : null;
   const kind = `${PLATFORM_LABELS[row.platform]} · ${typeName(row.publicationType)}`;
@@ -172,8 +173,8 @@ export function Identity({ row, showInstitution, badge, marks, linked = false }:
   return <div className="min-w-0">
     <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-sm">
       {showInstitution ? <span className="max-w-full truncate font-medium" title={row.institutionCanonicalName}>{row.institutionShortName || row.institutionCanonicalName}</span> : null}
-      <AccountFindingsFlag findings={row.accountFindings} />
-      <PromotionMark promoted={row.promotion} />
+      {anomaliesVisible ? <AccountFindingsFlag findings={row.accountFindings} /> : null}
+      {anomaliesVisible ? <PromotionMark promoted={row.promotion} /> : null}
       {marks.mine ? <span className="bg-[var(--chart-2)] text-background shrink-0 rounded-full px-2 py-px text-[11px] font-semibold">ваш вуз</span> : null}
       {linked
         ? <Link className="text-muted-foreground hover:text-foreground flex min-w-0 max-w-full gap-x-1 underline-offset-4 hover:underline" href={publicationHref(row.publicationId)} prefetch={false}>{description}</Link>
@@ -192,8 +193,10 @@ function IndexValue({ row, sort, prominent = false }: { row: Finding; sort: Pars
   const strong = (index.value ?? 0) >= 2;
   const text = formatIndex(index.value);
   const others = [
-    sort === "comment_index" || sort === "share_index" ? `взаимодействия ${formatIndex(row.interactionIndex)}` : null,
-    `просмотры ${formatIndex(row.viewIndex)}`,
+    sort === "view_index" || sort === "comment_index" || sort === "share_index"
+      ? `взаимодействия ${formatIndex(row.interactionIndex)}`
+      : null,
+    sort !== "view_index" ? `просмотры ${formatIndex(row.viewIndex)}` : null,
     row.capabilities.comments && sort !== "comment_index" ? `комментарии ${formatIndex(row.commentIndex)}` : null,
     row.capabilities.shares && sort !== "share_index" ? `репосты ${formatIndex(row.shareIndex)}` : null,
   ].filter(Boolean).join(", ");
@@ -230,7 +233,8 @@ function Interactions({ row, stacked = false }: { row: Finding; stacked?: boolea
 }
 
 export function Original({ row }: { row: Pick<Finding, "publicUrl"> }) {
-  return row.publicUrl ? <a className="hover:bg-accent focus-visible:ring-ring relative z-10 inline-flex size-9 shrink-0 items-center justify-center rounded-md focus-visible:ring-2" href={row.publicUrl} target="_blank" rel="noopener noreferrer" aria-label="Открыть оригинал"><ExternalLink className="size-4" aria-hidden="true" /></a> : null;
+  const safeUrl = safeExternalUrl(row.publicUrl);
+  return safeUrl ? <a className="hover:bg-accent focus-visible:ring-ring relative z-10 inline-flex size-9 shrink-0 items-center justify-center rounded-md focus-visible:ring-2" href={safeUrl} target="_blank" rel="noopener noreferrer" aria-label="Открыть оригинал"><ExternalLink className="size-4" aria-hidden="true" /></a> : null;
 }
 
 export function Pair({ label, value }: { label: string; value: ReactNode }) {

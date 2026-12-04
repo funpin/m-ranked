@@ -321,14 +321,17 @@ export function Pipeline({ chart }: { chart: ReactNode }) {
   );
 }
 
-export function Rhythm({ chart }: { chart: ReactNode }) {
+export function Rhythm({ chart, anomaliesVisible = true }: { chart: ReactNode; anomaliesVisible?: boolean }) {
   return (
     <section aria-labelledby="landing-rhythm" className="landing-band md:overflow-x-clip">
       <SectionBar index={4} label="Ритм площадок" meta="живые данные за 30 дней" />
       <div className="landing-pad grid gap-12 py-20 sm:py-28">
         <SectionHead id="landing-rhythm" title={<>Когда публикуют и <Accent>что это даёт</Accent>.</>}>
-          Сколько публикаций выходит в каждый час и день недели, <b>сколько типичный пост набирает за первые сутки</b> и
-          чем заканчивается проверка динамики — по живым данным за 30 дней.
+          {anomaliesVisible
+            ? <>Сколько публикаций выходит в каждый час и день недели, <b>сколько типичный пост набирает за первые сутки</b> и
+              чем заканчивается проверка динамики — по живым данным за 30 дней.</>
+            : <>Сколько публикаций выходит в каждый час и день недели и <b>сколько типичный пост набирает за первые сутки</b> — по
+              живым данным за 30 дней.</>}
         </SectionHead>
         {chart}
       </div>

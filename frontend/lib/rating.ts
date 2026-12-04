@@ -135,3 +135,11 @@ export function sourceNote(cell: RatingForecastCell, basePeriod: string): string
     default: return null;
   }
 }
+
+/** Доля убранной активности: ненулевое значение меньше 0,5 % показывается как
+ *  «<1 %», а не «не найдено». */
+export function formatRemovedShare(part: number, whole: number): string | null {
+  if (!(part > 0 && whole > 0)) return null;
+  const rounded = Math.round((100 * part) / whole);
+  return rounded === 0 ? "<1 %" : `${rounded} %`;
+}

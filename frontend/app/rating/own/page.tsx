@@ -8,7 +8,7 @@ import { OwnTabs } from "@/components/rating/own-tabs";
 import { RatingTabs } from "@/components/rating/rating-tabs";
 import { ApiFailureState, EmptyState, PageHeader } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
-import { queryHref, type SearchParams } from "@/lib/params";
+import { first, queryHref, type SearchParams } from "@/lib/params";
 import { monthLabel, normalizeMonth } from "@/lib/rating";
 import type { RatingClean, RatingForecastMonths } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -49,15 +49,22 @@ function Method({ clean }: { clean: RatingClean }) {
 export default async function CleanRatingPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const raw = await searchParams;
   const month = normalizeMonth(raw.month);
-  const changed = raw.filter === "changed";
-  let months: RatingForecastMonths;
+  const changed = first(raw.filter) === "changed";
+  let months: RatingForecastMonths = { months: [] };
   let clean: RatingClean | null = null;
+  let missingMonth = false;
   try {
     months = await api.ratingCleanMonths();
-    if (months.months.length) clean = await api.ratingClean(month ?? undefined);
   } catch (error) {
     if (!(error instanceof ApiError && error.status === 404)) return <ApiFailureState retryHref="/rating/own" />;
-    months = { months: [] };
+  }
+  if (months.months.length) {
+    try {
+      clean = await api.ratingClean(month ?? undefined);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) missingMonth = true;
+      else return <ApiFailureState retryHref="/rating/own" />;
+    }
   }
   const filter = changed ? "changed" : undefined;
   const rows = clean ? clean.rows.filter((row) => row.categories.social && (!changed || placeShift(row) !== 0))
@@ -66,7 +73,19 @@ export default async function CleanRatingPage({ searchParams }: { searchParams: 
     <PageHeader title="Рейтинг" description="Собственный вариант расчёта по нашим данным отслеживания." />
     <RatingTabs active="/rating/own" />
     <OwnTabs active="/rating/own" />
-    {!clean ? <EmptyState title="Снимков без накрутки ещё нет" description="Они считаются вместе с ночным прогнозом М-Рейтинга." /> : <>
+    {!clean ? <>
+      {months.months.length ? (
+        <nav aria-label="Месяц" className={cn(SEGMENTS, "mb-4")}>
+          {months.months.map((item) => <Link key={item.month} href={queryHref("/rating/own", { month: item.month, filter })} prefetch={false}
+            className={cn(SEGMENT, "hover:text-foreground")}>
+            {monthLabel(item.month)}</Link>)}
+        </nav>
+      ) : null}
+      <EmptyState
+        title={missingMonth && month ? `Снимка без накрутки за ${monthLabel(month).toLowerCase()} нет` : "Снимков без накрутки ещё нет"}
+        description={missingMonth ? "Выберите один из доступных месяцев выше." : "Они считаются вместе с ночным прогнозом М-Рейтинга."}
+      />
+    </> : <>
       <Method clean={clean} />
       <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <nav aria-label="Месяц" className={SEGMENTS}>

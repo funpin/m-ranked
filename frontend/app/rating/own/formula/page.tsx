@@ -65,20 +65,39 @@ function Method({ own }: { own: OwnRating }) {
 
 export default async function OwnFormulaPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const month = normalizeMonth((await searchParams).month);
-  let months: RatingForecastMonths;
+  let months: RatingForecastMonths = { months: [] };
   let own: OwnRating | null = null;
+  let missingMonth = false;
   try {
     months = await api.ownRatingMonths();
-    if (months.months.length) own = await api.ownRating(month ?? undefined);
   } catch (error) {
     if (!(error instanceof ApiError && error.status === 404)) return <ApiFailureState retryHref="/rating/own/formula" />;
-    months = { months: [] };
+  }
+  if (months.months.length) {
+    try {
+      own = await api.ownRating(month ?? undefined);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) missingMonth = true;
+      else return <ApiFailureState retryHref="/rating/own/formula" />;
+    }
   }
   return <>
     <PageHeader title="Рейтинг" description="Собственный вариант расчёта по нашим данным отслеживания." />
     <RatingTabs active="/rating/own" />
     <OwnTabs active="/rating/own/formula" />
-    {!own ? <EmptyState title="Снимков нашего рейтинга ещё нет" description="Рейтинг считается раз в сутки ночью вместе с прогнозом М-Рейтинга, начиная с ноября 2026." /> : <>
+    {!own ? <>
+      {months.months.length ? (
+        <nav aria-label="Месяц" className={cn(SEGMENTS, "mb-4")}>
+          {months.months.map((item) => <Link key={item.month} href={queryHref("/rating/own/formula", { month: item.month })} prefetch={false}
+            className={cn(SEGMENT, "hover:text-foreground")}>
+            {monthLabel(item.month)}</Link>)}
+        </nav>
+      ) : null}
+      <EmptyState
+        title={missingMonth && month ? `Снимка нашего рейтинга за ${monthLabel(month).toLowerCase()} нет` : "Снимков нашего рейтинга ещё нет"}
+        description={missingMonth ? "Выберите один из доступных месяцев выше." : "Рейтинг считается раз в сутки ночью вместе с прогнозом М-Рейтинга, начиная с ноября 2026."}
+      />
+    </> : <>
       <Method own={own} />
       <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <nav aria-label="Месяц" className={SEGMENTS}>

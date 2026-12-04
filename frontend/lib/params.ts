@@ -51,18 +51,22 @@ export function normalizePeriod(value: SearchValue, fallback: Period = "1d"): Pe
   return PERIOD_VALUES.includes(normalized as Period) ? (normalized as Period) : fallback;
 }
 
-export function normalizeSort(value: SearchValue, platform: Platform): OverviewSort {
+export function normalizeSort(value: SearchValue, platform: Platform, anomaliesVisible = true): OverviewSort {
   const normalized = first(value);
-  const accepted: OverviewSort[] = platform === "all"
+  const base: OverviewSort[] = platform === "all"
     // Сортировки по числу площадок и аккаунтов убраны из набора: они
     // расставляли вузы по величине, которая ничего не говорит об
     // активности. Прежние ссылки на них не ломаются — значение не из
     // списка приводится к сортировке по умолчанию ниже.
-    ? ["anomalies", "name", "m_rating", "views", "reactions", "posts", "subscribers"]
-    : ["anomalies", "name", "median_reactions", "m_rating", "reactions", "views", "posts", "subscribers"];
+    ? ["name", "m_rating", "views", "reactions", "posts", "subscribers"]
+    : ["name", "median_reactions", "m_rating", "reactions", "views", "posts", "subscribers"];
+  const accepted: OverviewSort[] = anomaliesVisible ? ["anomalies", ...base] : base;
+  const fallback: OverviewSort = anomaliesVisible
+    ? "anomalies"
+    : platform === "all" ? "m_rating" : "median_reactions";
   return accepted.includes(normalized as OverviewSort)
     ? (normalized as OverviewSort)
-    : "anomalies";
+    : fallback;
 }
 
 export function normalizeDirection(value: SearchValue, sort: OverviewSort): "asc" | "desc" {

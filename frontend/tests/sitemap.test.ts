@@ -15,6 +15,9 @@ test("индекс карты перечисляет разделы и все ф
 test("карта отдаёт канонические адреса без параметров и с lastmod", () => {
   const pages = urlset(origin, pageEntries({ accounts: [{ accountId: "ABCDEF00-0000-4000-8000-000000000001", lastModified: null }], institutions: [{ legacyId: 7 }] }));
   assert.ok(pages.includes("<loc>https://m.funpin.org/</loc>"));
+  for (const ratingPath of ["/rating", "/rating/own", "/rating/own/formula"]) {
+    assert.ok(pages.includes(`<loc>https://m.funpin.org${ratingPath}</loc>`), ratingPath);
+  }
   assert.ok(pages.includes("<loc>https://m.funpin.org/institutions/7</loc>"));
   assert.ok(pages.includes("<loc>https://m.funpin.org/accounts/abcdef00-0000-4000-8000-000000000001</loc></url>"));
   assert.doesNotMatch(pages, /<loc>[^<]*\?/);

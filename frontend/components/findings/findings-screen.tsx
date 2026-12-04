@@ -131,6 +131,8 @@ export async function FindingsScreen({ raw, view, results }: {
           </InputGroupAddon>
         </InputGroup>
       </div>
+      {anomaliesVisible && choosing && query.clean ? <input type="hidden" name="clean" value="1" /> : null}
+      {anomaliesVisible && choosing && query.promotion !== "all" ? <input type="hidden" name="promotion" value={query.promotion} /> : null}
     </FindingsFilterForm>
     {anomaliesVisible && page && !choosing && (page.hiddenByFindings > 0 || query.clean)
       ? <CleanToggle key={String(query.clean)} form="findings-filters" clean={query.clean} count={page.hiddenByFindings} /> : null}
