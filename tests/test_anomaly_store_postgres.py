@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from uuid import uuid4
 
@@ -413,3 +413,130 @@ def test_post_levels_name_level_three_patterns_and_view_packs(databases):
     row = rows[0]
     assert row["level"] == 3 and row["view_pack"] is True and sorted(row["patterns"]) == [1, 9]
     assert row["account_id"] == ACCOUNT and row["platform"] == "vk"
+
+
+def test_worker_and_nightly_discounts_do_not_clobber_each_other(databases):
+    base = datetime.now(timezone.utc) - timedelta(hours=12)
+    target = _publication(databases["admin"], base, 6)
+    store = PostgresAnomalyStore(databases["worker"])
+    moment = datetime.now(timezone.utc)
+    sign = Sign(1, Family.VELOCITY, Metric.REACTIONS, 0.9, Interval(base, base + timedelta(hours=2)),
+                timedelta(hours=1), "CV = 0.03")
+    promo = {"kind": "staircase", "summary": "Дневная лесенка 3 дн.", "days": 3, "lateViews": 3200}
+
+    def read_row():
+        with psycopg.connect(databases["api"], row_factory=dict_row) as connection:
+            return connection.execute(
+                """SELECT episode_reactions, episode_views, discounted_views, account_discounted_reactions,
+                          discounted_reactions, discounted_views_full, promotion_kind, promotion_meta
+                     FROM analytics.post_anomaly_state WHERE publication_id = %s""",
+                (target.publication_id,),
+            ).fetchone()
+
+    verdict1 = PostVerdict(
+        target.publication_id, Level.PRONOUNCED_ANOMALY, (sign,), DataQuality(1.0), {"linear_feed": "1"},
+        episode_reactions=80, episode_views=500, promotion=promo,
+    )
+    store.write_states([StateWrite(target.publication_id, target.published_at, moment,
+                                   moment + timedelta(minutes=15), verdict=verdict1)])
+    assert read_row() == {
+        "episode_reactions": 80,
+        "episode_views": 500,
+        "discounted_views": None,
+        "account_discounted_reactions": None,
+        "discounted_reactions": 80,
+        "discounted_views_full": 500,
+        "promotion_kind": "staircase",
+        "promotion_meta": {"summary": "Дневная лесенка 3 дн.", "days": 3, "lateViews": 3200},
+    }
+
+    store.write_view_discounts({target.publication_id: 1200})
+    store.write_account_reaction_discounts({target.publication_id: 150})
+    store.write_account_reaction_discounts({target.publication_id: 150})  # idempotent IS DISTINCT FROM
+
+    verdict2 = PostVerdict(
+        target.publication_id, Level.PRONOUNCED_ANOMALY, (sign,), DataQuality(1.0), {"linear_feed": "1"},
+        episode_reactions=90, episode_views=400, promotion=promo,
+    )
+    store.write_states([StateWrite(target.publication_id, target.published_at, moment + timedelta(minutes=15),
+                                   moment + timedelta(minutes=30), verdict=verdict2)])
+    assert read_row() == {
+        "episode_reactions": 90,
+        "episode_views": 400,
+        "discounted_views": 1200,
+        "account_discounted_reactions": 150,
+        "discounted_reactions": 150,
+        "discounted_views_full": 1200,
+        "promotion_kind": "staircase",
+        "promotion_meta": {"summary": "Дневная лесенка 3 дн.", "days": 3, "lateViews": 3200},
+    }
+
+    verdict3 = PostVerdict(target.publication_id, Level.NONE, (), DataQuality(1.0), {"linear_feed": "1"})
+    store.write_states([StateWrite(target.publication_id, target.published_at, moment + timedelta(minutes=30),
+                                   moment + timedelta(minutes=45), verdict=verdict3)])
+    assert read_row() == {
+        "episode_reactions": None,
+        "episode_views": None,
+        "discounted_views": 1200,
+        "account_discounted_reactions": 150,
+        "discounted_reactions": 150,
+        "discounted_views_full": 1200,
+        "promotion_kind": None,
+        "promotion_meta": None,
+    }
+
+    store.write_account_reaction_discounts({target.publication_id: None})
+    store.write_view_discounts({target.publication_id: None})
+    assert read_row() == {
+        "episode_reactions": None,
+        "episode_views": None,
+        "discounted_views": None,
+        "account_discounted_reactions": None,
+        "discounted_reactions": None,
+        "discounted_views_full": None,
+        "promotion_kind": None,
+        "promotion_meta": None,
+    }
+
+
+def test_read_mechanical_finding_accounts_includes_organized_response(databases):
+    acc_bot, acc_org_s1, acc_org_s2, acc_s1_only = uuid4(), uuid4(), uuid4(), uuid4()
+    accounts = [acc_bot, acc_org_s1, acc_org_s2, acc_s1_only]
+    w_start, w_end = date(2026, 11, 1), date(2026, 12, 1)
+    with _admin(databases["admin"]) as connection:
+        for account_id in accounts:
+            connection.execute(
+                """INSERT INTO catalog.platform_account(id, institution_id, platform, canonical_external_id, access_mode)
+                   VALUES (%s, %s, 'vk', %s, 'public_web')""",
+                (account_id, INSTITUTION, f"mech-{account_id}"),
+            )
+        rows = [
+            (acc_bot, "early_pack", 2),
+            (acc_bot, "night_reactions", 1),
+            (acc_org_s1, "organized_response", 1),
+            (acc_org_s1, "synchronous_waves", 2),
+            (acc_org_s2, "organized_response", 2),
+            (acc_org_s2, "early_response", 2),
+            (acc_org_s2, "late_engagement", 2),
+            (acc_s1_only, "regular_reactions", 1),
+        ]
+        for account_id, kind, status in rows:
+            connection.execute(
+                """INSERT INTO analytics.account_anomaly_finding(
+                       account_id, kind, platform, status, window_start, window_end, metrics, members, method_version)
+                   VALUES (%s, %s, 'vk', %s, %s, %s, '{}'::jsonb, '{}'::uuid[], 'v8')""",
+                (account_id, kind, status, w_start, w_end),
+            )
+    try:
+        store = PostgresAnomalyStore(databases["worker"])
+        status2_kinds, organized = store.read_mechanical_finding_accounts()
+        assert status2_kinds.get(acc_bot) == frozenset({"early_pack"})
+        assert status2_kinds.get(acc_org_s1) == frozenset({"synchronous_waves"})
+        assert status2_kinds.get(acc_org_s2) == frozenset({"organized_response", "early_response", "late_engagement"})
+        assert acc_s1_only not in status2_kinds
+        assert {acc_org_s1, acc_org_s2} <= organized
+        assert acc_bot not in organized and acc_s1_only not in organized
+    finally:
+        with _admin(databases["admin"]) as connection:
+            connection.execute("DELETE FROM analytics.account_anomaly_finding WHERE account_id = ANY(%s)", (accounts,))
+            connection.execute("DELETE FROM catalog.platform_account WHERE id = ANY(%s)", (accounts,))
