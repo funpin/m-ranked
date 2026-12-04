@@ -15,6 +15,13 @@ def _int(name: str, default: int) -> int:
     return value
 
 
+def _nonneg_int(name: str, default: int) -> int:
+    value = int(os.getenv(name, default))
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class IngestSettings:
     host: str
@@ -44,6 +51,10 @@ class IngestSettings:
     # освобождением тел она задерживала бы его на минуты.
     evidence_purge_interval_seconds: int = 3600
     evidence_purge_limit: int = 5000
+    # Период перечитывания ops_and_admin.runtime_policy ('collection'), чтобы
+    # настройки из панели /manage (trackPostDays, heartbeat) действовали и на
+    # Сервере 2 без перезапуска приёмника.
+    policy_refresh_seconds: int = 30
 
     @classmethod
     def load(cls) -> "IngestSettings":
@@ -80,7 +91,7 @@ class IngestSettings:
                 os.getenv("PUBLICATION_POLL_RECEIPT_ACCOUNT_IDS", ""),
                 name="PUBLICATION_POLL_RECEIPT_ACCOUNT_IDS",
             ),
-            payload_retention_hours=_int(
+            payload_retention_hours=_nonneg_int(
                 "TRANSFER_INGEST_PAYLOAD_RETENTION_HOURS", 24,
             ),
             payload_release_interval_seconds=_int(
@@ -100,5 +111,8 @@ class IngestSettings:
             ),
             evidence_purge_limit=_int(
                 "TRANSFER_INGEST_EVIDENCE_PURGE_LIMIT", 5000,
+            ),
+            policy_refresh_seconds=_int(
+                "TRANSFER_INGEST_POLICY_REFRESH_SECONDS", 30,
             ),
         )

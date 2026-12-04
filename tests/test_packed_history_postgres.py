@@ -327,3 +327,57 @@ def test_analyze_does_not_sample_packed_arrays():
                AND attstattarget IS DISTINCT FROM 0
              ORDER BY attname""").fetchall()
     assert sampled == []
+
+
+def test_late_new_bucket_before_packed_through_marks_late_rows_for_latest_point(publication):
+    """AUD-028: вставка позднего замера с новым sampling_bucket выставляет late_rows=true."""
+    publication_id, month, row = publication
+    with connect() as connection:
+        connection.execute("SELECT ingest.compact_publication_history(%s, now())", (publication_id,))
+        before_latest = connection.execute(
+            "SELECT id, observed_at, views_count FROM ingest.publication_latest_point(%s, %s, false)",
+            (publication_id, month),
+        ).fetchone()
+        assert before_latest is not None
+        late_sample = row(15, bucket=999_999_123, views=1234, fingerprint=uuid4().hex)
+        inserted_id = insert(connection, late_sample)
+        assert inserted_id is not None
+        history = connection.execute(
+            "SELECT late_rows FROM ingest.publication_metric_history WHERE publication_id = %s",
+            (publication_id,),
+        ).fetchone()
+        assert history["late_rows"] is True
+        after_latest = connection.execute(
+            "SELECT id, observed_at, views_count FROM ingest.publication_latest_point(%s, %s, false)",
+            (publication_id, month),
+        ).fetchone()
+        assert after_latest == before_latest
+
+
+def test_non_maintenance_collector_cannot_bypass_immutability_with_ingest_restore(publication):
+    """AUD-001: роль collector_ingest не может обойти проверку source_fingerprint через ingest.restore."""
+    collector_dsn = os.environ.get("MRANKED_TEST_POSTGRES_DSN", "").strip()
+    if not collector_dsn:
+        pytest.skip("MRANKED_TEST_POSTGRES_DSN (collector_ingest login) is required")
+    publication_id, month, row = publication
+    sample = row(125, fingerprint=uuid4().hex)
+    assert insert(connect(), sample) is not None
+    tampered = dict(sample, views=sample["views"] + 500)
+    with psycopg.connect(collector_dsn, autocommit=True, row_factory=dict_row) as collector:
+        with pytest.raises(psycopg.errors.UniqueViolation, match="fingerprint reused"):
+            with collector.transaction():
+                collector.execute("SET LOCAL ingest.restore = 'on'")
+                collector.execute(
+                    """INSERT INTO ingest.publication_metric_snapshot(
+                         published_month, publication_id, collection_run_id, observed_at, age_seconds,
+                         sampling_bucket, views_count, reactions_count, comments_count, shares_count,
+                         quality, views_quality, reactions_quality, comments_quality, shares_quality,
+                         interval_uncertain, synthetic, source_fingerprint, collected_at,
+                         metric_evidence, metric_evidence_id, semantic_fingerprint)
+                       VALUES (%(month)s, %(publication)s, %(run)s, %(observed)s, %(age)s, %(bucket)s,
+                               %(views)s, %(reactions)s, %(comments)s, %(shares)s, %(quality)s,
+                               %(views_quality)s, %(reactions_quality)s, %(comments_quality)s,
+                               %(shares_quality)s, %(uncertain)s, %(synthetic)s, %(fingerprint)s,
+                               %(collected)s, %(evidence)s, %(evidence_id)s, %(semantic)s)""",
+                    tampered,
+                )

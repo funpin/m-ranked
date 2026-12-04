@@ -49,15 +49,33 @@ SELECT pending.id, pending.hour_offset, snapshot.observed_at,
              candidate.reactions_count, candidate.reactions_quality,
              candidate.comments_count, candidate.comments_quality,
              candidate.shares_count, candidate.shares_quality
-        -- Горячие и упакованные точки (0059): часы 72 и 168 уже в упаковке.
-        -- Как и прежде по сырой таблице — все версии, без отбора видимых.
-        FROM ingest.publication_points_between(
-               ARRAY[pending.id],
-               pending.due_at - greatest(interval '30 minutes', pending.hour_offset * interval '15 minutes'),
-               pending.due_at + interval '1 microsecond') candidate
-       WHERE candidate.published_month = pending.published_month
-         AND candidate.quality <> 'invalid'
-         AND NOT candidate.synthetic
+        -- Горячие строки — по индексу партиции месяца поста, упакованные — через
+        -- 0070 (одиночный поиск по первичному ключу, без ARRAY[pending.id]).
+        FROM (
+            SELECT s.id, s.observed_at, s.views_count, s.views_quality,
+                   s.reactions_count, s.reactions_quality,
+                   s.comments_count, s.comments_quality,
+                   s.shares_count, s.shares_quality
+              FROM ingest.publication_metric_snapshot s
+             WHERE s.published_month = pending.published_month
+               AND s.publication_id = pending.id
+               AND s.observed_at >= pending.due_at - greatest(interval '30 minutes', pending.hour_offset * interval '15 minutes')
+               AND s.observed_at < pending.due_at + interval '1 microsecond'
+               AND s.quality <> 'invalid'
+               AND NOT s.synthetic
+            UNION ALL
+            SELECT p.id, p.observed_at, p.views_count, p.views_quality,
+                   p.reactions_count, p.reactions_quality,
+                   p.comments_count, p.comments_quality,
+                   p.shares_count, p.shares_quality
+              FROM ingest.packed_points_between(
+                     pending.id,
+                     pending.due_at - greatest(interval '30 minutes', pending.hour_offset * interval '15 minutes'),
+                     pending.due_at + interval '1 microsecond') p
+             WHERE p.published_month = pending.published_month
+               AND p.quality <> 'invalid'
+               AND NOT p.synthetic
+        ) candidate
        ORDER BY candidate.observed_at DESC, candidate.id DESC
        LIMIT 1
   ) snapshot ON true

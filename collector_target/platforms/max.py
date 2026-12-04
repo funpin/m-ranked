@@ -172,28 +172,14 @@ class MaxGatewayCollector:
             # refusal never turns old values into a fresh observation.
             posts = (await self.client.posts_by_ids(channel.id, list(error.message_ids))
                      if error.message_ids else [])
-        observed, collected = _times(self.clock)
-        initial = max_batch(
-            account=account,
-            channel=channel,
-            posts=posts,
-            observed_at=observed,
-            collected_at=collected,
-            public_reference=reference,
-            sampling_interval_seconds=_interval(self.settings, observed),
-            complete_history_max_first_age_seconds=(
-                self.settings.complete_history_max_first_age_minutes * 60
-            ),
-        )
+        observed, _collected = _times(self.clock)
         plan = plan_refresh(
             tracking=self.tracking,
             account=account,
             context=context,
             settings=self.settings,
             observed_at=observed,
-            discovered_external_ids={
-                publication.external_id for publication in initial.publications
-            },
+            discovered_external_ids={str(post.id) for post in posts},
         )
         if discovery_error is not None and not posts and not plan.publications:
             # Do not report an empty successful batch when neither discovery

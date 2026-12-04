@@ -268,6 +268,9 @@ class Bot:
             try:
                 await self._send_parts(r.chat_id, messages, uploaded)
             except BotBlocked:
+                if r.chat_id in self.config.admin_ids:
+                    log.warning("broadcast %s: admin unreachable, kept", flag)
+                    continue
                 log.info("broadcast %s: recipient %s unreachable, removed", flag, r.kind)
                 await self.store.remove_recipient(r.chat_id)
                 continue
@@ -368,7 +371,11 @@ class Bot:
                             or self._addressed_elsewhere(text)):
             # В группе — только слэш-команды нам; обычная переписка не стоит чтения базы.
             return
-        access = access_for(message, await self.store.recipients())
+        access = access_for(
+            message,
+            await self.store.recipients(),
+            admin_ids=self.config.admin_ids,
+        )
         if not private and not access.known_chat:
             # Чат не подключён. Выходим лениво, по первой команде: при переходе группы в
             # супергруппу my_chat_member нового id может прийти раньше migrate_from_chat_id.
@@ -622,7 +629,11 @@ class Bot:
         if "id" not in chat or "message_id" not in message:
             await self.telegram.answer_callback(callback["id"], STALE_BUTTON)
             return
-        access = access_for({"chat": chat, "from": callback.get("from")}, await self.store.recipients())
+        access = access_for(
+            {"chat": chat, "from": callback.get("from")},
+            await self.store.recipients(),
+            admin_ids=self.config.admin_ids,
+        )
         if data.startswith("t|"):
             await self._top_callback(callback, access, message)
         elif data.startswith("s|"):
