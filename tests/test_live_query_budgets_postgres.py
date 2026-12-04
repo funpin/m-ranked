@@ -21,8 +21,8 @@ from api.sql import findings as findings_sql
 from psycopg.types.json import Jsonb
 from api.findings import (
     COMMENT_NORM_FLOOR, FINDING_MIN_COMMENTS, FINDING_MIN_INDEX, FINDING_MIN_INTERACTIONS,
-    FINDING_MIN_SHARES, INTERACTION_NORM_FLOOR, MIN_NORM_SAMPLE, NORM_WINDOW_DAYS, PAGE_CAP,
-    SHARE_NORM_FLOOR, TOP_REACTIONS, VIEW_NORM_FLOOR,
+    FINDING_MIN_SHARES, FINDING_MIN_VIEWS, INTERACTION_NORM_FLOOR, MIN_NORM_SAMPLE, NORM_WINDOW_DAYS,
+    PAGE_CAP, SHARE_NORM_FLOOR, TOP_REACTIONS, VIEW_NORM_FLOOR,
 )
 from conftest import requires_api_database
 
@@ -296,11 +296,11 @@ def test_findings_query_budget() -> None:
             "types": [], "q": "", "search_pattern": "%", "username_pattern": "%",
             "min_sample": MIN_NORM_SAMPLE, "interaction_floor": INTERACTION_NORM_FLOOR,
             "view_floor": VIEW_NORM_FLOOR, "min_index": FINDING_MIN_INDEX,
-            "min_interactions": FINDING_MIN_INTERACTIONS, "sort": "interaction_index",
-            "direction": "desc", "exclude_anomalies": True, "cap": PAGE_CAP,
+            "min_interactions": FINDING_MIN_INTERACTIONS, "min_views": FINDING_MIN_VIEWS,
+            "sort": "strong_lift", "direction": "desc", "exclude_anomalies": True, "cap": PAGE_CAP,
             "comment_floor": COMMENT_NORM_FLOOR, "share_floor": SHARE_NORM_FLOOR,
             "min_comments": FINDING_MIN_COMMENTS, "min_shares": FINDING_MIN_SHARES,
-            "top_reactions": TOP_REACTIONS,
+            "top_reactions": TOP_REACTIONS, "clean": False, "promotion": "all",
         }
         cases = {
             "findings 30d all": ({"period_days": 30, "platform": "all", "mode": "all", "group": "none"}, FINDINGS_30D_BUDGET),

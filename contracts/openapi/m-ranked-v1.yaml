@@ -650,7 +650,7 @@ paths:
         - { name: platform, in: query, schema: { type: string, enum: [all, telegram, vk, max, rutube], default: all } }
         - { name: period, in: query, schema: { type: string, enum: ['1d', '7d', '30d'], default: '7d' } }
         - { name: types, in: query, style: form, explode: true, schema: { type: array, maxItems: 5, items: { type: string, enum: [text, photo, album, video, other] } } }
-        - { name: sort, in: query, schema: { type: string, enum: [interaction_index, view_index, comment_index, share_index, interactions24, views24, erv24, published_at], default: interaction_index } }
+        - { name: sort, in: query, description: 'Sorting criterion (default strong_lift; legacy comment_index and erv24 normalize to strong_lift).', schema: { type: string, enum: [strong_lift, interaction_index, view_index, comment_index, share_index, interactions24, views24, erv24, published_at], default: strong_lift } }
         - { name: direction, in: query, schema: { type: string, enum: [asc, desc], default: desc } }
         - { name: group, in: query, schema: { type: string, enum: [none, institution], default: none } }
         - { name: q, in: query, schema: { type: string, maxLength: 200 } }
@@ -683,12 +683,12 @@ paths:
     get:
       tags: [Query]
       operationId: getAnomalousFindings
-      summary: Rank publications with a pronounced anomaly by the size of their unusual growth
+      summary: Rank publications with unusual activity by estimated episode volume or account patterns
       description: >-
-        Publications of the period with an effective anomaly level 2-3, ranked by level and then by
-        the share of the metric's final value gained inside the interval of a sign (episodeShare in
-        the saved analysis). Posts analyzed before the share was recorded rank last within their
-        level. clean=1 hides posts of accounts with a persistent account-level finding.
+        Publications of the period with an effective post-level anomaly level 2-3 or belonging to
+        an active persistent (status 2) account-level statistical pattern, ranked by anomaly level
+        and episode shares, or by estimated reaction/view episode volumes. clean=1 hides posts of
+        accounts with a persistent account-level finding.
       security: []
       parameters:
         - { name: mode, in: query, schema: { type: string, enum: [all, institution], default: all } }
@@ -696,12 +696,13 @@ paths:
         - { name: platform, in: query, schema: { type: string, enum: [all, telegram, vk, max, rutube], default: all } }
         - { name: period, in: query, schema: { type: string, enum: ['1d', '7d', '30d'], default: '7d' } }
         - { name: types, in: query, style: form, explode: true, schema: { type: array, maxItems: 5, items: { type: string, enum: [text, photo, album, video, other] } } }
-        - { name: sort, in: query, schema: { type: string, enum: [anomaly, anomaly_share, anomaly_volume, published_at], default: anomaly } }
+        - { name: sort, in: query, description: 'Ranking criterion (default anomaly; legacy anomaly_share and anomaly_volume normalize to discounted_reactions_share and discounted_reactions).', schema: { type: string, enum: [anomaly, discounted_reactions, discounted_reactions_share, discounted_views, anomaly_share, anomaly_volume, published_at], default: anomaly } }
         - { name: direction, in: query, schema: { type: string, enum: [asc, desc], default: desc } }
         - { name: group, in: query, schema: { type: string, enum: [none, institution], default: none } }
         - { name: q, in: query, schema: { type: string, maxLength: 200 } }
         - { name: clean, in: query, description: '1 hides posts of accounts with a persistent account-level finding.', schema: { type: string, enum: ['0', '1'], default: '0' } }
         - { name: promotion, in: query, description: 'Posts marked «looks like promotion» (VK): all, only them, or hide them.', schema: { type: string, enum: [all, only, hide], default: all } }
+        - { name: source, in: query, description: 'Source filter: all (post-level L2-L3 and persistent account patterns), post (L2-L3 only), or account_pattern.', schema: { type: string, enum: [all, post, account_pattern], default: all } }
         - { name: limit, in: query, schema: { type: integer, format: int32, minimum: 1, maximum: 50, default: 50 } }
         - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 512 } }
         - $ref: '#/components/parameters/IfNoneMatch'
@@ -6143,6 +6144,8 @@ components:
         viewIndex: { type: ['number', 'null'] }
         interactionNorm: { type: ['number', 'null'] }
         viewNorm: { type: ['number', 'null'] }
+        interactionP95: { type: ['number', 'null'], description: "Account 95th percentile of interactions at the same post age over the 30-day baseline window." }
+        viewP95: { type: ['number', 'null'], description: "Account 95th percentile of views at the same post age over the 30-day baseline window." }
         normSampleSize: { type: integer, minimum: 0, description: "Number of the account's posts behind the interaction norm at the same post age." }
         interactions: { type: ['integer', 'null'], minimum: 0 }
         reactions: { type: ['integer', 'null'], minimum: 0 }
@@ -6177,7 +6180,11 @@ components:
             post: { type: array, items: { type: ['integer', 'null'], minimum: 0 }, minItems: 5, maxItems: 5 }
             norm: { type: array, items: { type: ['number', 'null'], minimum: 0 }, minItems: 5, maxItems: 5 }
         accountFindings: { $ref: '#/components/schemas/PostAccountFindings' }
-        promotion: { type: boolean, description: 'The post is a member of a «looks like promotion» account finding: context, not an anomaly level.' }
+        accountPatternKinds:
+          type: array
+          description: Active persistent (status 2) account-level statistical pattern kinds associated with this post.
+          items: { type: string }
+        promotion: { type: boolean, description: 'The post carries a «looks like promotion» context mark (post-level or account-level): context, not an anomaly level.' }
     PostAccountFindings:
       type: array
       description: Account-level findings of the post's account (getAccountAnomalyFindings); status 2 is persistent.
@@ -6204,11 +6211,15 @@ components:
         externalId: { type: ['string', 'null'] }
         publicUrl: { type: ['string', 'null'] }
         publishedAt: { type: ['string', 'null'], format: date-time }
-        anomalyLevel: { type: integer, minimum: 2, maximum: 3 }
+        anomalyLevel: { type: integer, minimum: 0, maximum: 3 }
         anomalyShare: { type: ['number', 'null'], minimum: 0, maximum: 1, description: Share of the metric's final value gained inside the interval of the strongest-by-share sign; null until the post is re-analyzed. }
-        anomalyGrowth: { type: ['integer', 'null'], minimum: 0, description: Growth of that metric inside the sign interval. }
+        anomalyGrowth: { type: ['integer', 'null'], minimum: 0, description: Estimated unusual-dynamics growth (or legacy episode growth fallback before backfill). }
         anomalyMetric: { type: ['string', 'null'], enum: [views, reactions, comments, shares, null] }
         anomalyPattern: { type: ['integer', 'null'] }
+        discountedReactions: { type: ['integer', 'null'], minimum: 0, description: Estimated reaction volume in unusual-dynamics episodes or persistent account-level patterns; null when absent. }
+        discountedReactionsShare: { type: ['number', 'null'], minimum: 0, maximum: 1, description: Share of latest observed reactions covered by discountedReactions; null when unavailable or denominator is zero. }
+        discountedViews: { type: ['integer', 'null'], minimum: 0, description: Estimated view volume in unusual-dynamics episodes and view waves; null when absent. }
+        discountedViewsShare: { type: ['number', 'null'], minimum: 0, maximum: 1, description: Share of latest observed views covered by discountedViews; null when unavailable or denominator is zero. }
         signals:
           type: array
           maxItems: 6
@@ -6226,7 +6237,11 @@ components:
         comments: { type: ['integer', 'null'], minimum: 0 }
         shares: { type: ['integer', 'null'], minimum: 0 }
         accountFindings: { $ref: '#/components/schemas/PostAccountFindings' }
-        promotion: { type: boolean, description: 'The post is a member of a «looks like promotion» account finding: context, not an anomaly level.' }
+        accountPatternKinds:
+          type: array
+          description: Active persistent (status 2) account-level statistical pattern kinds associated with this post.
+          items: { type: string }
+        promotion: { type: boolean, description: 'The post carries a «looks like promotion» context mark (post-level or account-level): context, not an anomaly level.' }
     AnomalousGroup:
       type: object
       additionalProperties: false
@@ -6247,12 +6262,13 @@ components:
         platform: { type: string, enum: [all, telegram, vk, max, rutube] }
         period: { type: string, enum: ['1d', '7d', '30d'] }
         types: { type: array, items: { type: string, enum: [text, photo, album, video, other] } }
-        sort: { type: string, enum: [anomaly, anomaly_share, anomaly_volume, published_at] }
+        sort: { type: string, enum: [anomaly, discounted_reactions, discounted_reactions_share, discounted_views, anomaly_share, anomaly_volume, published_at] }
         direction: { type: string, enum: [asc, desc] }
         group: { type: string, enum: [none, institution] }
         q: { type: string, maxLength: 200 }
         clean: { type: boolean }
         promotion: { type: string, enum: [all, only, hide] }
+        source: { type: string, enum: [all, post, account_pattern] }
         items: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/AnomalousPost' } }
         groups: { type: array, items: { $ref: '#/components/schemas/AnomalousGroup' } }
         total: { type: integer, minimum: 0 }
@@ -6292,7 +6308,7 @@ components:
         platform: { type: string, enum: [all, telegram, vk, max, rutube] }
         period: { type: string, enum: ['1d', '7d', '30d'] }
         types: { type: array, items: { type: string, enum: [text, photo, album, video, other] } }
-        sort: { type: string, enum: [interaction_index, view_index, comment_index, share_index, interactions24, views24, erv24, published_at] }
+        sort: { type: string, enum: [strong_lift, interaction_index, view_index, comment_index, share_index, interactions24, views24, erv24, published_at] }
         direction: { type: string, enum: [asc, desc] }
         group: { type: string, enum: [none, institution] }
         q: { type: string, maxLength: 200 }

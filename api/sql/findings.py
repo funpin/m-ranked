@@ -15,8 +15,47 @@ analytics.publication_checkpoint, поэтому снимки запрос не 
 """
 from __future__ import annotations
 
+from ..findings import MECHANICAL_ACCOUNT_FINDINGS, ORGANIZED_EXEMPT_KINDS
 from ..statistics_capabilities import INTERACTION_COMPONENTS, PLATFORM_METRIC_CAPABILITIES
 from .statistics import MEASURED_COLUMNS, SEARCH_PREDICATE
+
+_MECHANICAL_KINDS_SQL = ",".join(f"'{kind}'" for kind in MECHANICAL_ACCOUNT_FINDINGS)
+_ORGANIZED_EXEMPT_SQL = ",".join(f"'{kind}'" for kind in ORGANIZED_EXEMPT_KINDS)
+
+_PROMOTED_CTE = """promoted AS MATERIALIZED (
+    -- Посты с пометкой «похоже на продвижение»: участники находок аккаунта и посты с promotion_kind.
+    SELECT DISTINCT member AS publication_id
+      FROM analytics.account_anomaly_finding finding
+     CROSS JOIN LATERAL unnest(finding.members) member
+     WHERE finding.kind='promotion'
+    UNION
+    SELECT promo_state.publication_id
+      FROM analytics.post_anomaly_state promo_state
+     WHERE promo_state.promotion_kind IS NOT NULL
+)"""
+
+_ACCOUNT_PATTERNS_CTE = f"""account_patterns AS MATERIALIZED (
+    -- Действующие устойчивые механические схемы аккаунта (статус 2),
+    -- кроме synchronous_waves и early_response при организованном отклике (статус >= 1).
+    SELECT member AS publication_id,
+           array_agg(DISTINCT finding.kind ORDER BY finding.kind) AS account_pattern_kinds
+      FROM analytics.account_anomaly_finding finding
+     CROSS JOIN LATERAL unnest(finding.members) member
+     WHERE finding.account_id IN (SELECT account_id FROM accounts)
+       AND finding.status=2
+       AND finding.kind=ANY(ARRAY[{_MECHANICAL_KINDS_SQL}]::text[])
+       AND NOT (
+           finding.kind=ANY(ARRAY[{_ORGANIZED_EXEMPT_SQL}]::text[])
+           AND EXISTS (
+               SELECT 1
+                 FROM analytics.account_anomaly_finding org
+                WHERE org.account_id=finding.account_id
+                  AND org.kind='organized_response'
+                  AND org.status>=1
+           )
+       )
+     GROUP BY member
+)"""
 
 
 def _capability(platform: str) -> str:
@@ -92,8 +131,10 @@ WITH params AS (
 SELECT account_id,hour_offset,
        count(interactions)::integer AS interaction_sample,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY interactions) AS interaction_norm,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY interactions) AS interaction_p95,
        count(views)::integer AS view_sample,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY views) AS view_norm,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY views) AS view_p95,
        count(comments)::integer AS comment_sample,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY comments) AS comment_norm,
        count(shares)::integer AS share_sample,
@@ -135,15 +176,9 @@ FINDINGS = f"""
 WITH params AS (
     SELECT %(as_of)s::timestamptz AS as_of,
            %(as_of)s::timestamptz-make_interval(days=>%(period_days)s) AS cutoff
-), promoted AS MATERIALIZED (
-    -- Посты с пометкой «похоже на продвижение»: участники немногих находок вида.
-    SELECT DISTINCT member AS publication_id
-      FROM analytics.account_anomaly_finding finding
-     CROSS JOIN LATERAL unnest(finding.members) member
-     WHERE finding.kind='promotion'
-), accounts AS MATERIALIZED (
+), {_PROMOTED_CTE}, accounts AS MATERIALIZED (
     {_ACCOUNTS}
-), published AS MATERIALIZED (
+), {_ACCOUNT_PATTERNS_CTE}, published AS MATERIALIZED (
     -- Уровень считается на пост, а не на каждую его точку: так соединения с
     -- анализом идут по ~25 тыс. постам, а не по ~130 тыс. точкам.
     -- Только посты периода: нормы уже посчитаны отдельно (NORMS).
@@ -171,7 +206,9 @@ WITH params AS (
 ), norms AS (
     SELECT * FROM jsonb_to_recordset(%(norms)s::jsonb) AS norms(
         account_id uuid,hour_offset integer,interaction_sample integer,interaction_norm double precision,
-        view_sample integer,view_norm double precision,comment_sample integer,comment_norm double precision,
+        interaction_p95 double precision,
+        view_sample integer,view_norm double precision,view_p95 double precision,
+        comment_sample integer,comment_norm double precision,
         share_sample integer,share_norm double precision)
 ), latest_point AS (
     -- Самая поздняя непустая точка не старше суток. Пустая строка на 24-м
@@ -185,11 +222,13 @@ WITH params AS (
     -- читаются. Псевдоним publication и поле id нужны SEARCH_PREDICATE.
     SELECT publication.publication_id,publication.published_at,publication.publication_type,
            accounts.*,publication.level,
-           publication.publication_id IN (SELECT publication_id FROM promoted) AS promotion
+           publication.publication_id IN (SELECT publication_id FROM promoted) AS promotion,
+           coalesce(account_patterns.account_pattern_kinds,'{{}}'::text[]) AS account_pattern_kinds
       FROM (SELECT published.*,published.publication_id AS id FROM published) publication
       JOIN accounts ON accounts.account_id=publication.account_id
       JOIN catalog.visible_platform_account account ON account.id=accounts.account_id
       JOIN catalog.visible_institution institution ON institution.id=accounts.institution_id
+      LEFT JOIN account_patterns ON account_patterns.publication_id=publication.publication_id
      WHERE (cardinality(%(types)s::text[])=0
             OR CASE WHEN publication.publication_type IN ('text','photo','album','video')
                     THEN publication.publication_type ELSE 'other' END = ANY(%(types)s::text[]))
@@ -197,7 +236,7 @@ WITH params AS (
 ), scored AS (
     SELECT candidates.*,point.hour_offset AS age_hours,point.views,point.reactions,point.comments,
            point.shares,point.interactions,norms.interaction_norm,norms.view_norm,
-           norms.comment_norm,norms.share_norm,
+           norms.interaction_p95,norms.view_p95,norms.comment_norm,norms.share_norm,
            coalesce(norms.interaction_sample,0) AS norm_sample,
            CASE WHEN norms.interaction_sample>=%(min_sample)s AND point.interactions IS NOT NULL
                 THEN point.interactions::numeric
@@ -218,22 +257,26 @@ WITH params AS (
       LEFT JOIN norms ON norms.account_id=candidates.account_id AND norms.hour_offset=point.hour_offset
 ), eligible AS (
     SELECT scored.*,
-           (%(mode)s='institution' OR CASE %(sort)s
-              WHEN 'comment_index' THEN comment_index>=%(min_index)s AND comments>=%(min_comments)s
-              WHEN 'share_index' THEN share_index>=%(min_index)s AND shares>=%(min_shares)s
+           CASE WHEN interaction_index IS NOT NULL AND interactions IS NOT NULL AND interaction_norm IS NOT NULL
+                THEN (interaction_index::double precision
+                      * ln(1.0 + greatest(0.0, interactions::double precision - interaction_norm)))::numeric
+           END AS strong_lift,
+           (%(mode)s='institution' OR CASE
+              WHEN %(sort)s IN ('view_index','views24') THEN view_index>=%(min_index)s AND views>=%(min_views)s
+              WHEN %(sort)s='share_index' THEN share_index>=%(min_index)s AND shares>=%(min_shares)s
               ELSE interaction_index>=%(min_index)s AND interactions>=%(min_interactions)s
             END) AS above_norm
       FROM scored
 ), visible AS (
     SELECT eligible.*,
-           CASE %(sort)s WHEN 'view_index' THEN view_index
-             WHEN 'comment_index' THEN comment_index
+           CASE %(sort)s
+             WHEN 'interaction_index' THEN interaction_index
+             WHEN 'view_index' THEN view_index
              WHEN 'share_index' THEN share_index
              WHEN 'interactions24' THEN interactions::numeric
              WHEN 'views24' THEN views::numeric
-             WHEN 'erv24' THEN erv
              WHEN 'published_at' THEN extract(epoch FROM published_at)::numeric
-             ELSE interaction_index END AS sort_value
+             ELSE strong_lift END AS sort_value
       FROM eligible
      WHERE above_norm AND (NOT %(exclude_anomalies)s OR coalesce(level,0)<2)
        AND NOT (%(clean)s AND persistent_findings)
@@ -308,67 +351,108 @@ SELECT page.*,summary.hidden_anomalous,summary.hidden_by_findings,identity.exter
  ORDER BY page.rank
 """
 
-# «Аномальные посты»: рейтинг постов периода с выраженной аномалией (действующий
-# уровень 2–3) по силе необычной динамики. Мера — доля необычного прироста:
-# сколько от итогового значения метрики набрано в участке признака
-# (render.episodeShare, считает анализ; anomaly_analysis/v2/levels.py). Пока
-# пост не переанализирован, доли нет: такие посты идут внутри уровня последними.
+# «Антинаходки» («Аномальные посты»): посты периода с выраженной аномалией
+# (уровень 2–3) и/или участники устойчивой механической схемы аккаунта (статус 2).
+# Оценка объёма — по discounted_reactions / discounted_views_full с фоллбеком
+# display-поля anomaly_growth на episodeGrowth для постов до бэкфилла.
 ANOMALOUS = f"""
 WITH params AS (
     SELECT %(as_of)s::timestamptz AS as_of,
            %(as_of)s::timestamptz-make_interval(days=>%(period_days)s) AS cutoff
-), promoted AS MATERIALIZED (
-    -- Посты с пометкой «похоже на продвижение»: участники немногих находок вида.
-    SELECT DISTINCT member AS publication_id
-      FROM analytics.account_anomaly_finding finding
-     CROSS JOIN LATERAL unnest(finding.members) member
-     WHERE finding.kind='promotion'
-), accounts AS MATERIALIZED (
+), {_PROMOTED_CTE}, accounts AS MATERIALIZED (
     {_ACCOUNTS}
-), published AS MATERIALIZED (
+), {_ACCOUNT_PATTERNS_CTE}, published AS MATERIALIZED (
+    -- Уровни читаем только через покрывающий индекс 0085 (state.level и др.),
+    -- чтобы не сканировать всю кучу post_anomaly_state.
     SELECT publication.id AS publication_id,publication.published_at,accounts.account_id,
            publication.publication_type::text AS publication_type,
-           coalesce(recheck.effective_level,state.level) AS level,state.signals
+           coalesce(recheck.effective_level,state.level,0) AS level
       FROM params
       JOIN ingest.visible_publication publication
         ON publication.published_at>params.cutoff AND publication.published_at<=params.as_of
       JOIN accounts ON accounts.account_id=publication.primary_account_id
       {_level('params.cutoff')}
-     WHERE coalesce(recheck.effective_level,state.level,0)>=%(min_level)s
-), candidates AS (
+     WHERE (%(source)s IN ('all','post')
+            AND coalesce(recheck.effective_level,state.level,0)>=%(min_level)s)
+        OR (%(source)s IN ('all','account_pattern')
+            AND publication.id IN (SELECT publication_id FROM account_patterns))
+), candidates AS MATERIALIZED (
     SELECT publication.publication_id,publication.published_at,publication.publication_type,
-           publication.level,publication.signals,accounts.*,
-           publication.publication_id IN (SELECT publication_id FROM promoted) AS promotion
+           publication.level,accounts.*,
+           publication.publication_id IN (SELECT publication_id FROM promoted) AS promotion,
+           coalesce(account_patterns.account_pattern_kinds,'{{}}'::text[]) AS account_pattern_kinds
       FROM (SELECT published.*,published.publication_id AS id FROM published) publication
       JOIN accounts ON accounts.account_id=publication.account_id
       JOIN catalog.visible_platform_account account ON account.id=accounts.account_id
       JOIN catalog.visible_institution institution ON institution.id=accounts.institution_id
+      LEFT JOIN account_patterns ON account_patterns.publication_id=publication.publication_id
      WHERE (cardinality(%(types)s::text[])=0
             OR CASE WHEN publication.publication_type IN ('text','photo','album','video')
                     THEN publication.publication_type ELSE 'other' END = ANY(%(types)s::text[]))
        AND {SEARCH_PREDICATE}
-), scored AS (
-    SELECT candidates.*,top.share AS anomaly_share,top.growth AS anomaly_growth,
+), candidate_state AS MATERIALIZED (
+    -- Тяжёлые поля и оценки читаются по первичному ключу только для отобранных кандидатов.
+    SELECT detail.publication_id,detail.signals,
+           detail.discounted_reactions,detail.discounted_views_full
+      FROM analytics.post_anomaly_state detail
+     WHERE detail.publication_id = ANY(ARRAY(SELECT publication_id FROM candidates))
+), candidate_latest AS MATERIALIZED (
+    SELECT latest.publication_id,{MEASURED_COLUMNS}
+      FROM analytics.publication_latest latest
+     WHERE latest.publication_id = ANY(ARRAY(SELECT publication_id FROM candidates))
+       AND NOT latest.synthetic AND latest.quality<>'invalid'
+), measured AS (
+    SELECT candidates.*,
+           detail.discounted_reactions,
+           CASE WHEN detail.discounted_reactions IS NOT NULL AND nullif(latest_metrics.reactions,0) IS NOT NULL
+                THEN least(1.0::double precision,
+                           detail.discounted_reactions::double precision/nullif(latest_metrics.reactions,0))
+           END AS discounted_reactions_share,
+           detail.discounted_views_full AS discounted_views,
+           CASE WHEN detail.discounted_views_full IS NOT NULL AND nullif(latest_metrics.views,0) IS NOT NULL
+                THEN least(1.0::double precision,
+                           detail.discounted_views_full::double precision/nullif(latest_metrics.views,0))
+           END AS discounted_views_share,
+           top.share AS anomaly_share,
+           CASE
+             WHEN top.metric='reactions' THEN coalesce(detail.discounted_reactions::double precision,top.growth)
+             WHEN top.metric='views' THEN coalesce(detail.discounted_views_full::double precision,top.growth)
+             ELSE coalesce(detail.discounted_reactions::double precision,
+                           detail.discounted_views_full::double precision,top.growth)
+           END AS anomaly_growth,
            top.metric AS anomaly_metric,top.pattern AS anomaly_pattern,signs.anomaly_signals,
-           CASE %(sort)s
-             WHEN 'anomaly_share' THEN top.share
-             WHEN 'anomaly_volume' THEN top.growth
-             WHEN 'published_at' THEN extract(epoch FROM candidates.published_at)::double precision
-             -- Уровень важнее доли: доля лежит в [0; 1] и упорядочивает внутри уровня.
-             ELSE candidates.level+0.999*coalesce(top.share,0) END AS sort_value
+           latest_metrics.views,latest_metrics.reactions,latest_metrics.comments,latest_metrics.shares
       FROM candidates
+      LEFT JOIN candidate_state detail ON detail.publication_id=candidates.publication_id
+      LEFT JOIN candidate_latest latest_metrics ON latest_metrics.publication_id=candidates.publication_id
       LEFT JOIN LATERAL (
           SELECT (sign->'render'->>'episodeShare')::double precision AS share,
                  (sign->'render'->>'episodeGrowth')::double precision AS growth,
                  sign->>'metric' AS metric,(sign->>'pattern')::integer AS pattern
-            FROM jsonb_array_elements(candidates.signals) sign
+            FROM jsonb_array_elements(coalesce(detail.signals,'[]'::jsonb)) sign
            WHERE jsonb_typeof(sign->'render'->'episodeShare')='number'
            ORDER BY share DESC,growth DESC NULLS LAST LIMIT 1) top ON true
       LEFT JOIN LATERAL (
           SELECT jsonb_agg(jsonb_build_object('pattern',(sign->>'pattern')::integer,'title',sign->>'title',
                                               'metric',sign->>'metric','strength',(sign->>'strength')::numeric)
                            ORDER BY (sign->>'strength')::numeric DESC) AS anomaly_signals
-            FROM jsonb_array_elements(candidates.signals) sign) signs ON true
+            FROM jsonb_array_elements(coalesce(detail.signals,'[]'::jsonb)) sign) signs ON true
+), scored AS (
+    SELECT measured.*,
+           CASE %(sort)s
+             WHEN 'discounted_reactions' THEN discounted_reactions::double precision
+             WHEN 'discounted_reactions_share' THEN discounted_reactions_share
+             WHEN 'discounted_views' THEN discounted_views::double precision
+             WHEN 'published_at' THEN extract(epoch FROM published_at)::double precision
+             -- Уровень важнее доли: суммарная доля в [0; 2] масштабируется в [0; 0.999].
+             ELSE level::double precision+0.4995*coalesce(
+                 CASE WHEN discounted_reactions_share IS NOT NULL OR discounted_views_share IS NOT NULL
+                      THEN coalesce(discounted_reactions_share,0.0)+coalesce(discounted_views_share,0.0)
+                      ELSE anomaly_share
+                 END,
+                 0.0
+             ) END AS sort_value
+      FROM measured
 ), visible AS (
     SELECT * FROM scored WHERE NOT (%(clean)s AND persistent_findings)
        AND (%(promotion)s='all' OR (%(promotion)s='only')=promotion)
@@ -393,12 +477,9 @@ WITH params AS (
                               AND (%(promotion)s='all' OR (%(promotion)s='only')=promotion))::integer AS hidden_by_findings
       FROM scored
 )
-SELECT page.*,summary.hidden_by_findings,identity.external_id,identity.public_url,
-       {MEASURED_COLUMNS}
+SELECT page.*,summary.hidden_by_findings,identity.external_id,identity.public_url
   FROM summary
   LEFT JOIN page ON true
-  LEFT JOIN analytics.publication_latest latest ON latest.publication_id=page.publication_id
-   AND NOT latest.synthetic AND latest.quality<>'invalid'
   LEFT JOIN LATERAL (
       SELECT value.external_id,value.public_url FROM ingest.publication_identity value
        WHERE value.publication_id=page.publication_id AND value.role='primary'

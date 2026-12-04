@@ -505,6 +505,14 @@ def _decimal(value: Any) -> Any:
     return Decimal(str(value)) if isinstance(value, float) else value
 
 
+def _optional_int(value: Any) -> int | None:
+    return None if value is None else int(value)
+
+
+def _optional_share(value: Any) -> float | None:
+    return None if value is None else round(float(value), 4)
+
+
 def finding(row: dict[str, Any]) -> dict[str, Any]:
     supported = PLATFORM_METRIC_CAPABILITIES[row["platform"]]
     return {
@@ -527,6 +535,8 @@ def finding(row: dict[str, Any]) -> dict[str, Any]:
         "shareIndex": number(row.get("share_index")),
         "interactionNorm": number(_decimal(row["interaction_norm"])),
         "viewNorm": number(_decimal(row["view_norm"])),
+        "interactionP95": number(_decimal(row.get("interaction_p95"))),
+        "viewP95": number(_decimal(row.get("view_p95"))),
         "commentNorm": number(_decimal(row.get("comment_norm"))),
         "shareNorm": number(_decimal(row.get("share_norm"))),
         "normSampleSize": row["norm_sample"] or 0,
@@ -542,6 +552,7 @@ def finding(row: dict[str, Any]) -> dict[str, Any]:
                          for entry in (row.get("top_reactions") or [])],
         "curve": _finding_curve(row.get("post_curve"), row.get("norm_curve")),
         "accountFindings": account_findings(row.get("account_findings")),
+        "accountPatternKinds": list(row.get("account_pattern_kinds") or ()),
         "promotion": bool(row.get("promotion")),
     }
 
@@ -555,6 +566,7 @@ def account_findings(value: Any) -> list[dict[str, Any]]:
 def anomalous_post(row: dict[str, Any]) -> dict[str, Any]:
     """Строка рейтинга «Аномальные посты»: пост, уровень и мера необычной динамики."""
     supported = PLATFORM_METRIC_CAPABILITIES[row["platform"]]
+    level = row.get("level")
     return {
         "publicationId": str(row["publication_id"]),
         "institutionId": str(row["institution_id"]),
@@ -567,11 +579,15 @@ def anomalous_post(row: dict[str, Any]) -> dict[str, Any]:
         "externalId": row["external_id"],
         "publicUrl": row["public_url"],
         "publishedAt": iso(row["published_at"]),
-        "anomalyLevel": int(row["level"]),
-        "anomalyShare": None if row["anomaly_share"] is None else round(float(row["anomaly_share"]), 4),
-        "anomalyGrowth": None if row["anomaly_growth"] is None else max(0, round(float(row["anomaly_growth"]))),
-        "anomalyMetric": row["anomaly_metric"],
-        "anomalyPattern": row["anomaly_pattern"],
+        "anomalyLevel": 0 if level is None else int(level),
+        "anomalyShare": _optional_share(row.get("anomaly_share")),
+        "anomalyGrowth": None if row.get("anomaly_growth") is None else max(0, round(float(row["anomaly_growth"]))),
+        "anomalyMetric": row.get("anomaly_metric"),
+        "anomalyPattern": row.get("anomaly_pattern"),
+        "discountedReactions": _optional_int(row.get("discounted_reactions")),
+        "discountedReactionsShare": _optional_share(row.get("discounted_reactions_share")),
+        "discountedViews": _optional_int(row.get("discounted_views")),
+        "discountedViewsShare": _optional_share(row.get("discounted_views_share")),
         "signals": [{"pattern": int(item["pattern"]), "title": item["title"], "metric": item["metric"],
                      "strength": None if item["strength"] is None else float(item["strength"])}
                     for item in (json.loads(row["anomaly_signals"]) if isinstance(row["anomaly_signals"], str)
@@ -581,6 +597,7 @@ def anomalous_post(row: dict[str, Any]) -> dict[str, Any]:
         "comments": row["comments"] if "comments" in supported else None,
         "shares": row["shares"] if "shares" in supported else None,
         "accountFindings": account_findings(row.get("account_findings")),
+        "accountPatternKinds": list(row.get("account_pattern_kinds") or ()),
         "promotion": bool(row.get("promotion")),
     }
 
