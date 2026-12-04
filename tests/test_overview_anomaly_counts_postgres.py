@@ -45,14 +45,19 @@ def connection():
                    "previous_publication_count integer"]
         for metric in ("views", "reactions", "comments", "shares"):
             columns.extend([f"total_{metric} numeric",f"median_{metric} numeric",f"{metric}_samples integer",
-                            f"previous_total_{metric} numeric",f"previous_median_{metric} numeric"])
+                            f"previous_total_{metric} numeric",f"previous_median_{metric} numeric",
+                            f"previous_{metric}_samples integer DEFAULT 0"])
         db.execute("CREATE TABLE analytics.overview_card_metrics("+",".join(columns)+")")
         db.execute("""CREATE TABLE rating.official_institution_rating_observation(
             id bigint,institution_id uuid,category text,rank integer,score numeric,period text,fetched_at timestamptz)""")
         db.execute("""CREATE TABLE analytics.post_anomaly_state(publication_id uuid PRIMARY KEY,
             level integer,analyzed_at timestamptz,review_status text,signals jsonb);
             CREATE TABLE analytics.post_anomaly_context_recheck(publication_id uuid PRIMARY KEY,
-            source_level integer,source_analyzed_at timestamptz,effective_level integer)""")
+            source_level integer,source_analyzed_at timestamptz,effective_level integer);
+            CREATE TABLE analytics.account_anomaly_finding(
+            account_id uuid,kind text,platform text,status smallint,
+            window_start date,window_end date,metrics jsonb,
+            members uuid[],method_version text,computed_at timestamptz)""")
         for index, institution in enumerate((INSTITUTION,OTHER),1):
             db.execute("INSERT INTO catalog.visible_institution VALUES (%s,%s,NULL)",(institution,f"University {index}"))
             db.execute("INSERT INTO catalog.legacy_entity_alias VALUES (%s,'institutions',%s,NULL)",(institution,index))
@@ -175,7 +180,16 @@ def test_all_platform_read_model_sums_accounts_and_pools_medians_without_filling
         connection.execute("""CREATE TABLE ingest.publication_metric_snapshot(
             id bigint,publication_id uuid,published_month date,observed_at timestamptz,
             synthetic boolean,quality text,views_count bigint,reactions_count bigint,
-            comments_count bigint,shares_count bigint)""")
+            comments_count bigint,shares_count bigint,
+            views_quality text DEFAULT 'exact',reactions_quality text DEFAULT 'exact',
+            comments_quality text DEFAULT 'exact',shares_quality text DEFAULT 'exact')""")
+        connection.execute("""CREATE TABLE ingest.publication_metric_history(
+            publication_id uuid PRIMARY KEY,late_rows boolean NOT NULL DEFAULT false,
+            point_count integer NOT NULL,first_observed_at timestamptz NOT NULL,
+            observed_at timestamptz[] NOT NULL,codes integer[] NOT NULL,
+            snapshot_id bigint[] NOT NULL,views_count bigint[] NOT NULL,
+            reactions_count bigint[] NOT NULL,comments_count bigint[] NOT NULL,
+            shares_count bigint[] NOT NULL)""")
         for index,account,platform,institution,views,reactions,comments in [
             (1,TG,"telegram",INSTITUTION,10,2,0),
             (2,TG,"telegram",INSTITUTION,100,20,None),
