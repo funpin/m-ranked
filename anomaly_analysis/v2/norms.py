@@ -29,7 +29,7 @@ from scipy.optimize import least_squares
 from .domain import Level, Metric, PostSeries
 from .series import (
     AGE_BAND_EDGES, DAY, HOUR, PreparedSeries, age_band, counter_estimate_at, engagement_estimate_at, value_at,
-    views_belong_to_source,
+    views_belong_to_source, views_ratio_unreliable,
 )
 
 NORM_MODEL_VERSION = "2.2.0"
@@ -239,7 +239,7 @@ def _collect(posts: Iterable[PreparedSeries], excluded: frozenset[UUID], final_a
         # ERV — той же оценкой счётчиков, что у детектора: только по точным
         # просмотрам норма Telegram собиралась бы из постов, не дошедших до
         # тысячи, — показанное с тысячи число округлено.
-        if Metric.VIEWS in series.values and not views_belong_to_source(series):
+        if Metric.VIEWS in series.values and not views_ratio_unreliable(series):
             for band, end in enumerate(ends):
                 seen = counter_estimate_at(prepared, Metric.VIEWS, float(end))
                 engaged = engagement_estimate_at(prepared, float(end))

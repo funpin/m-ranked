@@ -25,7 +25,7 @@ from datetime import timedelta
 import numpy as np
 
 from ..domain import Family, Metric, Sign
-from ..series import DAY, HOUR, PreparedSeries
+from ..series import DAY, HOUR, PreparedSeries, views_ratio_unreliable
 from .base import DetectorContext, age_text, expected_step, make_sign, number, scale_text, strongest
 
 ID = "late_spike"
@@ -171,6 +171,8 @@ def _consistent(prepared, context, metric, start_age, end_age) -> bool:
     Сравниваются избытки над моделями обеих метрик, а не полные приросты: иначе
     органический фон партнёра замаскировал бы волну, пришедшую без него.
     """
+    if views_ratio_unreliable(prepared.series):
+        return False
     partner = PARTNER[metric]
     own, other = prepared.metrics[metric], prepared.metrics.get(partner)
     own_fit, other_fit = context.early_fit(prepared, metric), context.early_fit(prepared, partner)
