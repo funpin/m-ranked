@@ -393,12 +393,16 @@ LATE_MEMBER_REACTIONS = 3
 
 
 def _late_member(ledger: TailLedger) -> bool:
-    late, early = ledger.late, ledger.early
-    if late is None or early is None or late[1] < LATE_MEMBER_REACTIONS:
+    early = ledger.early
+    if early is None:
         return False
-    late_rate = (late[1] + 0.5) / (late[0] + 1)
     early_rate = (early.reactions + 0.5) / (early.views + 1)
-    return late_rate >= LATE_MEMBER_RATIO * early_rate
+    for window in (ledger.late, ledger.far_late):
+        if window is None or window[1] < LATE_MEMBER_REACTIONS:
+            continue
+        if (window[1] + 0.5) / (window[0] + 1) >= LATE_MEMBER_RATIO * early_rate:
+            return True
+    return False
 
 
 def _pack_stats(items: Sequence[LedgerPost], min_posts: int = PACK_MIN_POSTS) -> dict[str, Any] | None:
@@ -440,9 +444,15 @@ def _regular_stats(items: Sequence[LedgerPost], min_posts: int = REGULAR_MIN_POS
     ordered = sorted(reactions)
     window_extra = round(math.sqrt(max(variance - poisson, 0.0)), 4)
     day = _day_spread([(post.published_at, mark.reactions) for post, mark in rows], min_days)
+    even_days = day.pop("evenDays")
     extra, measure = window_extra, "window"
     if day["dayExtra"] is not None and day["dayExtra"] < window_extra:
         extra, measure = day["dayExtra"], "day"
+    members = [
+        post.publication_id
+        for post, _ in rows
+        if measure == "window" or post.published_at.astimezone(MOSCOW).date() in even_days
+    ]
     return {
         "posts": len(rows), "extra": extra, "measure": measure, "windowExtra": window_extra, **day,
         "sdLogReactions": round(math.sqrt(variance), 4),
@@ -454,7 +464,7 @@ def _regular_stats(items: Sequence[LedgerPost], min_posts: int = REGULAR_MIN_POS
         "points72": [[post.published_at.astimezone(MOSCOW).date().isoformat(), mark.reactions]
                      for post, mark in sorted(rows, key=lambda row: row[0].published_at)][-REGULAR_POINTS_MAX:],
         "dayMinPosts": REGULAR_DAY_MIN_POSTS,
-        "members": [post.publication_id for post, _ in rows],
+        "members": members,
     }
 
 
@@ -468,9 +478,11 @@ def _day_spread(rows: Sequence[tuple[datetime, int]], min_days: int) -> dict[str
     by_day: dict[date, list[int]] = {}
     for published, value in rows:
         by_day.setdefault(published.astimezone(MOSCOW).date(), []).append(value)
-    days = [values for values in by_day.values() if len(values) >= REGULAR_DAY_MIN_POSTS]
+    day_groups = {day: values for day, values in by_day.items() if len(values) >= REGULAR_DAY_MIN_POSTS}
+    days = list(day_groups.values())
     if len(days) < min_days:
-        return {"dayExtra": None, "days": len(days), "chi2": None, "chi2Df": None, "subPoisson": False}
+        return {"dayExtra": None, "days": len(days), "chi2": None, "chi2Df": None,
+                "subPoisson": False, "evenDays": frozenset()}
     squares = df = 0.0
     inverse = []
     chi2 = 0.0
@@ -485,7 +497,7 @@ def _day_spread(rows: Sequence[tuple[datetime, int]], min_days: int) -> dict[str
     day_extra = round(math.sqrt(max(pooled - sum(inverse) / len(inverse), 0.0)), 4)
     critical = df * (1 - 2 / (9 * df) + SUBPOISSON_Z * math.sqrt(2 / (9 * df))) ** 3
     return {"dayExtra": day_extra, "days": len(days), "chi2": round(chi2, 1), "chi2Df": int(df),
-            "subPoisson": df >= SUBPOISSON_MIN_DF and chi2 < critical}
+            "subPoisson": df >= SUBPOISSON_MIN_DF and chi2 < critical, "evenDays": frozenset(day_groups)}
 
 
 def _growth_stats(items: Sequence[LedgerPost]) -> dict[str, Any] | None:
@@ -837,9 +849,23 @@ def summary(finding: AccountFinding) -> str:
             text += (f"; ночь определена по просмотрам: судя по ним, вуз в другом часовом поясе "
                      f"(≈ UTC{MOSCOW_UTC_OFFSET - data['shiftHours']:+d})")
         return text
-    ratio = data.get("ratio") or data.get("k")
-    return ("Поздний отклик на посты 4–28 суток устойчиво выше, чем у аккаунтов площадки"
+    ratio, _ = _late_engagement_values(data)
+    return ("Поздний отклик на посты 4–30 суток устойчиво выше, чем у аккаунтов площадки"
             + (f" (поздняя доля реакций к ранней — {_ru(float(ratio), 2)})" if ratio else ""))
+
+
+def _late_engagement_values(data: Mapping[str, Any]) -> tuple[float | None, float | None]:
+    ratio = data.get("ratio") or data.get("k")
+    typical = (data.get("cohort") or {}).get("median")
+    near_threshold = (data.get("cohort") or {}).get("threshold")
+    far = data.get("farTail") or {}
+    far_ratio = far.get("ratio")
+    if far_ratio is not None and (
+        ratio is None or (near_threshold is not None and ratio < near_threshold)
+    ):
+        far_typical = (far.get("cohort") or {}).get("median")
+        return far_ratio, (far_typical if far_typical is not None else typical)
+    return ratio, typical
 
 
 def _reaction_word(count: int) -> str:
@@ -910,7 +936,8 @@ def figure(finding: AccountFinding) -> dict[str, Any] | None:
     elif finding.kind == "night_reactions":
         value, unit, label, direction = data["lift"], "times", "доля реакций ночью к доле просмотров", "higher"
     else:
-        value, unit, label, direction = data.get("ratio"), "times", "поздняя доля реакций к ранней", "higher"
+        value, typical = _late_engagement_values(data)
+        unit, label, direction = "times", "поздняя доля реакций к ранней", "higher"
     if value is None or typical is None:
         return None
     return {"value": value, "typical": typical, "unit": unit, "label": label, "direction": direction}

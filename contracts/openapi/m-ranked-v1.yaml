@@ -7182,6 +7182,41 @@ components:
         peakInDaytime: { type: boolean }
         warning: { type: [string, 'null'] }
         cohortP90: { type: [number, 'null'], minimum: 0 }
+    AccountFarTailMetrics:
+      type: object
+      additionalProperties: false
+      required: [posts, lateViews, lateReactions, ratio, cohort]
+      properties:
+        posts: { type: integer, minimum: 0 }
+        earlyViews: { type: integer, minimum: 0 }
+        earlyReactions: { type: integer, minimum: 0 }
+        lateViews: { type: integer, minimum: 0 }
+        lateReactions: { type: integer, minimum: 0 }
+        earlyRate: { type: number, minimum: 0 }
+        lateRate: { type: number, minimum: 0 }
+        ratio: { type: [number, 'null'], minimum: 0 }
+        farLateShare: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        halves:
+          type: object
+          additionalProperties: false
+          required: [earlier, recent]
+          properties:
+            earlier: { $ref: '#/components/schemas/TailTotals' }
+            recent: { $ref: '#/components/schemas/TailTotals' }
+        activeDays: { type: integer, minimum: 0 }
+        activeWeeks: { type: integer, minimum: 0 }
+        cohort:
+          oneOf:
+            - type: 'null'
+            - type: object
+              additionalProperties: false
+              required: [accounts, median, p90, threshold]
+              properties:
+                accounts: { type: integer, minimum: 0 }
+                median: { type: number, minimum: 0 }
+                p90: { type: number, minimum: 0 }
+                threshold: { type: number, minimum: 0 }
+                rank: { type: number, minimum: 0, maximum: 1 }
     AccountTailMetrics:
       type: object
       additionalProperties: false
@@ -7189,6 +7224,10 @@ components:
                  lateReactions, earlyRate, lateRate, ratio, halves, days, activeDays, activeWeeks, wideDays,
                  breadth, roundedPosts, cohort]
       properties:
+        farTail:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/AccountFarTailMetrics'
         rhythm:
           oneOf:
             - type: 'null'

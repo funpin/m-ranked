@@ -154,6 +154,51 @@ def test_persistently_unusual_tail_profile_becomes_a_finding_with_late_posts():
     assert finding.members == (UUID(int=11), UUID(int=12), late.publication_id)
 
 
+def test_regular_reactions_populates_members_from_even_days():
+    rng = random.Random(41)
+    cohort = [item for account in range(2, 12) for item in organic(account, 40, rng)]
+    # 15 flat multi-post days (4 posts/day, shifting level on day 8 so measure == "day")
+    flat_days = daily_posts(1, 15, 4, lambda day, r: _poisson(80 if day < 8 else 200, r), rng)
+    # 5 single-post days with wild counts: excluded from day groups, should not enter members.
+    single_days = []
+    for offset, count in enumerate((15, 450, 20, 500, 25)):
+        published = datetime(2026, 9, 25, 9, tzinfo=timezone.utc) + timedelta(days=offset)
+        marks = {"h2": Point(2 * HOUR, 300, count // 2),
+                 "h24": Point(24 * HOUR, 700, max(1, count - 2)), "h72": Point(72 * HOUR, 900, count)}
+        single_days.append(LedgerPost(UUID(int=19_000 + offset), UUID(int=1), "max", published, False,
+                                      TailLedger(None, None, None, marks=marks)))
+    result = findings(cohort + flat_days + single_days, TODAY)
+    (finding,) = [item for item in result if item.kind == "regular_reactions" and item.account_id == UUID(int=1)]
+    assert finding.metrics["measure"] == "day"
+    assert set(finding.members) == {item.publication_id for item in flat_days}
+
+
+def test_late_engagement_populates_members_from_far_tail():
+    from anomaly_analysis.v2.account_findings import figure
+    from anomaly_analysis.v2.tail_ledger import DAY
+    tail = {UUID(int=1): ("max", 2, {
+        "ratio": 0.25, "cohort": {"median": 0.20, "threshold": 0.60},
+        "farTail": {"ratio": 8.0, "cohort": {"median": 0.15, "threshold": 0.45}},
+    })}
+    published = datetime(2026, 9, 10, 9, tzinfo=timezone.utc)
+    # Clean on 4-14d (1 reaction on 200 views), strong growth on 14-30d (40 reactions on 100 views).
+    far_only = LedgerPost(
+        UUID(int=5001), UUID(int=1), "max", published, False,
+        TailLedger(Point(DAY, 1000, 30), Point(4 * DAY, 1100, 31), Point(14 * DAY, 1300, 32),
+                   far_start=Point(14 * DAY, 1300, 32), far_end=Point(28 * DAY, 1400, 72)),
+    )
+    clean = LedgerPost(
+        UUID(int=5002), UUID(int=1), "max", published + timedelta(days=1), False,
+        TailLedger(Point(DAY, 1000, 30), Point(4 * DAY, 1100, 31), Point(14 * DAY, 1300, 32),
+                   far_start=Point(14 * DAY, 1300, 32), far_end=Point(28 * DAY, 1500, 33)),
+    )
+    (finding,) = findings([far_only, clean], TODAY, {}, tail)
+    assert finding.kind == "late_engagement"
+    assert finding.members == (far_only.publication_id,)
+    assert "4–30 суток" in summary(finding) and "8" in summary(finding)
+    assert figure(finding)["value"] == 8.0 and figure(finding)["typical"] == 0.15
+
+
 def test_posts_outside_the_thirty_day_window_are_ignored():
     old = [post(1, index, (250, 60), (650, 62)) for index in range(40)]
     shifted = [LedgerPost(item.publication_id, item.account_id, item.platform,

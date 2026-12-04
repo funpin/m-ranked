@@ -36,11 +36,12 @@ import numpy as np
 
 from .domain import Metric, PostSeries
 
-VERSION = 7
+VERSION = 8
 # Сводки третьей версии читаются: в них нет только почасовой раскладки;
 # четвёртой — часов притока (surges); пятой — суток ВК (days); шестой —
-# комментариев к трём суткам и всплеска просмотров (comments72, burst).
-READABLE_VERSIONS = (3, 4, 5, 6, 7)
+# комментариев к трём суткам и всплеска просмотров (comments72, burst);
+# седьмой — без дальнего позднего окна 14–30 суток (farStart, farEnd).
+READABLE_VERSIONS = (3, 4, 5, 6, 7, 8)
 MOSCOW = ZoneInfo("Europe/Moscow")
 HOUR = 3600
 # С этого значения Telegram показывает просмотры сокращённо («1,2K»).
@@ -57,6 +58,11 @@ LATE_START_WINDOW = (3 * DAY, 4 * DAY + 12 * HOUR)
 LATE_UNTIL = 14 * DAY
 # Окно короче суток не несёт позднего отклика — только шум счётчика.
 MIN_LATE_SPAN = DAY
+# Дальнее позднее окно: 14–30 суток жизни поста, не короче трёх суток.
+FAR_FROM = LATE_UNTIL
+FAR_START_MIN = 13 * DAY
+FAR_UNTIL = 30 * DAY
+MIN_FAR_SPAN = 3 * DAY
 # Площадки, чьи округлённые счётчики допускаются в сводку с пометкой.
 ROUNDED_PLATFORMS = frozenset({"telegram"})
 # Соседние замеры дальше друг от друга — рост мог прийти в любые из суток пробела.
@@ -122,6 +128,9 @@ class TailLedger:
     comments72: int | None = None
     # Самый крупный всплеск просмотров: (исход, доля реакций внутри к доле вне, просмотры, −log₁₀ p).
     burst: tuple[str, float, int, float] | None = None
+    # Дальнее позднее окно 14–30 суток: точные концы; None — нет или до v8.
+    far_start: Point | None = None
+    far_end: Point | None = None
 
     @property
     def late(self) -> tuple[int, int] | None:
@@ -130,6 +139,14 @@ class TailLedger:
             return None
         return (max(0, self.end.views - self.start.views),
                 max(0, self.end.reactions - self.start.reactions))
+
+    @property
+    def far_late(self) -> tuple[int, int] | None:
+        """Чистый дальний прирост 14–30 суток (просмотры, реакции); None — окна нет."""
+        if self.far_start is None or self.far_end is None:
+            return None
+        return (max(0, self.far_end.views - self.far_start.views),
+                max(0, self.far_end.reactions - self.far_start.reactions))
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -146,6 +163,8 @@ class TailLedger:
             **({"days": [list(item) for item in self.days]} if self.days else {}),
             **({"c72": self.comments72} if self.comments72 is not None else {}),
             **({"burst": list(self.burst)} if self.burst else {}),
+            **({"farStart": self.far_start.payload()} if self.far_start is not None else {}),
+            **({"farEnd": self.far_end.payload()} if self.far_end is not None else {}),
         }
 
 
@@ -166,7 +185,9 @@ def ledger_from_payload(payload: Mapping[str, Any] | None) -> TailLedger | None:
                       tuple((str(item[0]), int(item[1]), int(item[2]), int(item[3]))
                             for item in payload.get("days") or ()),
                       payload.get("c72"),
-                      (lambda burst: None if not burst else (str(burst[0]), float(burst[1]), int(burst[2]), float(burst[3])))(payload.get("burst")))
+                      (lambda burst: None if not burst else (str(burst[0]), float(burst[1]), int(burst[2]), float(burst[3])))(payload.get("burst")),
+                      point(payload.get("farStart")),
+                      point(payload.get("farEnd")))
 
 
 def _hours_from(value) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
@@ -210,13 +231,14 @@ def build_ledger(series: PostSeries, analyzed_at: datetime | None = None, *, sur
         return TailLedger(None, None, None, marks=marks)
     early = _early(joint)
     start, end = _late_window(joint)
+    far_start, far_end = _far_window(joint)
     covered, growth = _days(exact_r, published)
-    rounded = any(point is not None and point.age in inexact for point in (early, start, end))
+    rounded = any(point is not None and point.age in inexact for point in (early, start, end, far_start, far_end))
     return TailLedger(early, start, end, covered, growth, rounded, marks,
                       _hours(joint, inexact, published),
                       _surges(series, joint, early, published) if surges else (),
                       _post_days(joint, inexact, published) if surges and series.platform in DAYS_PLATFORMS else (),
-                      _comments72(series, published, limit, allowed), burst)
+                      _comments72(series, published, limit, allowed), burst, far_start, far_end)
 
 
 # Сутки поста ВК для находки «похоже на продвижение» (reach_findings): прирост
@@ -378,8 +400,19 @@ def _late_window(points: list[Point]) -> tuple[Point | None, Point | None]:
     return start, end
 
 
+def _far_window(points: list[Point]) -> tuple[Point | None, Point | None]:
+    before = [item for item in points if FAR_START_MIN <= item.age <= FAR_FROM]
+    start = before[-1] if before else next((item for item in points if item.age > FAR_FROM), None)
+    if start is None:
+        return None, None
+    end = next((item for item in reversed(points) if item.age <= FAR_UNTIL), None)
+    if end is None or end.age - start.age < MIN_FAR_SPAN:
+        return None, None
+    return start, end
+
+
 def _days(points: list[tuple[float, int]], published: float) -> tuple[tuple[str, ...], dict[str, int]]:
-    """Московские сутки позднего окна с известным чистым приростом реакций."""
+    """Московские сутки позднего окна (4–30 суток) с известным чистым приростом реакций."""
     if len(points) < 2:
         return (), {}
     instants = [item[0] for item in points]
@@ -389,7 +422,7 @@ def _days(points: list[tuple[float, int]], published: float) -> tuple[tuple[str,
     covered: list[str] = []
     growth: dict[str, int] = {}
     day = first_day
-    while day.timestamp() - published < LATE_UNTIL:
+    while day.timestamp() - published < FAR_UNTIL:
         start, end = day.timestamp(), (day + timedelta(days=1)).timestamp()
         if end > instants[-1]:
             break

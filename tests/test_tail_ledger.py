@@ -193,7 +193,17 @@ def test_version_three_ledgers_are_still_readable_without_hours():
     payload.pop("hours", None)
     old = ledger_from_payload(payload)
     assert old is not None and old.hours is None and old.early.views == 1000
-    assert build_ledger(_series(points)).payload()["v"] == 7
+    assert build_ledger(_series(points)).payload()["v"] == 8
+
+
+def test_far_window_requires_at_least_three_days_between_its_ends():
+    points = [(24 * HOUR, 1000, 30), *_daily(4 * DAY, 11, 1100, 35, 10, 0), (16 * DAY, 1300, 60)]
+    ledger = build_ledger(_series(points))
+    assert ledger.far_start is None and ledger.far_end is None and ledger.far_late is None
+    points.append((17 * DAY, 1320, 75))
+    ledger_three = build_ledger(_series(points))
+    assert ledger_three.far_start.age == 14 * DAY and ledger_three.far_end.age == 17 * DAY
+    assert ledger_three.far_late == (120, 40)
 
 
 def _old_post_with_wave(rounded=False):
