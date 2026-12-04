@@ -281,8 +281,8 @@ def _measure(items: Sequence[PostLedger], split: datetime, far_split: datetime,
                 far_earlier = far_earlier.add(ledger, far_late)
             else:
                 far_recent = far_recent.add(ledger, far_late)
-        if has_near or has_far:
-            rounded += ledger.rounded
+        if (has_near and ledger.rounded) or (has_far and ledger.far_rounded):
+            rounded += 1
     abstain = _abstain_reason(whole)
     far_abstain = _abstain_reason(far_whole)
     far_late_share = (round(min(1.0, far_whole.late_reactions / far_end_reactions), 4)

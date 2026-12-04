@@ -131,6 +131,8 @@ class TailLedger:
     # Дальнее позднее окно 14–30 суток: точные концы; None — нет или до v8.
     far_start: Point | None = None
     far_end: Point | None = None
+    # Хотя бы одна точка дальнего окна (14–30 суток) взята из округлённого счётчика.
+    far_rounded: bool = False
 
     @property
     def late(self) -> tuple[int, int] | None:
@@ -165,6 +167,7 @@ class TailLedger:
             **({"burst": list(self.burst)} if self.burst else {}),
             **({"farStart": self.far_start.payload()} if self.far_start is not None else {}),
             **({"farEnd": self.far_end.payload()} if self.far_end is not None else {}),
+            **({"farRounded": True} if self.far_rounded else {}),
         }
 
 
@@ -187,7 +190,8 @@ def ledger_from_payload(payload: Mapping[str, Any] | None) -> TailLedger | None:
                       payload.get("c72"),
                       (lambda burst: None if not burst else (str(burst[0]), float(burst[1]), int(burst[2]), float(burst[3])))(payload.get("burst")),
                       point(payload.get("farStart")),
-                      point(payload.get("farEnd")))
+                      point(payload.get("farEnd")),
+                      bool(payload.get("farRounded", False)))
 
 
 def _hours_from(value) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
@@ -233,12 +237,14 @@ def build_ledger(series: PostSeries, analyzed_at: datetime | None = None, *, sur
     start, end = _late_window(joint)
     far_start, far_end = _far_window(joint)
     covered, growth = _days(exact_r, published)
-    rounded = any(point is not None and point.age in inexact for point in (early, start, end, far_start, far_end))
+    rounded = any(point is not None and point.age in inexact for point in (early, start, end))
+    far_rounded = (far_start is not None and far_end is not None
+                   and any(point.age in inexact for point in (early, far_start, far_end) if point is not None))
     return TailLedger(early, start, end, covered, growth, rounded, marks,
                       _hours(joint, inexact, published),
                       _surges(series, joint, early, published) if surges else (),
                       _post_days(joint, inexact, published) if surges and series.platform in DAYS_PLATFORMS else (),
-                      _comments72(series, published, limit, allowed), burst, far_start, far_end)
+                      _comments72(series, published, limit, allowed), burst, far_start, far_end, far_rounded)
 
 
 # Сутки поста ВК для находки «похоже на продвижение» (reach_findings): прирост

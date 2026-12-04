@@ -188,3 +188,13 @@ def test_far_tail_one_day_spike_is_unusual_not_persistent_and_small_far_cohort_d
     small_res = _by_id(profiles(small_far_posts, small_far_accounts, COMPUTED_FOR))
     assert small_res[UUID(int=1)].abstain_reason is None
     assert small_res[UUID(int=1)].metrics["farTail"]["cohort"] is None
+
+    # A post rounded only in 14-30d (far_rounded=True, rounded=False) still counts in roundedPosts.
+    rounded_far = PostLedger(
+        UUID(int=777), UUID(int=2), "max", END - timedelta(days=20),
+        TailLedger(Point(DAY, 400, 10), Point(4 * DAY, 500, 12), Point(14 * DAY, 650, 13),
+                   rounded=False, far_start=Point(14 * DAY, 650, 13), far_end=Point(20 * DAY, 1200, 15),
+                   far_rounded=True),
+    )
+    rounded_res = _by_id(profiles(small_far_posts + [rounded_far], small_far_accounts, COMPUTED_FOR))
+    assert rounded_res[UUID(int=2)].metrics["roundedPosts"] == 1

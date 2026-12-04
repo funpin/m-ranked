@@ -57,6 +57,14 @@ from statistics import median
 from typing import Any, Iterable, Mapping, Sequence
 from uuid import UUID
 
+from .account_tail import (
+    MEDIAN_MULTIPLE as TAIL_MEDIAN_MULTIPLE,
+    MIN_ACTIVE_DAYS as TAIL_MIN_ACTIVE_DAYS,
+    MIN_ACTIVE_WEEKS as TAIL_MIN_ACTIVE_WEEKS,
+    MIN_HALF_EARLY_REACTIONS as TAIL_MIN_HALF_EARLY_REACTIONS,
+    MIN_HALF_POSTS as TAIL_MIN_HALF_POSTS,
+    MIN_LATE_REACTIONS as TAIL_MIN_LATE_REACTIONS,
+)
 from .audience_rhythm import account_rhythm
 from .series import NOT_AUDIENCE_TYPES
 from .tail_ledger import MOSCOW, Point, TailLedger
@@ -854,15 +862,43 @@ def summary(finding: AccountFinding) -> str:
             + (f" (поздняя доля реакций к ранней — {_ru(float(ratio), 2)})" if ratio else ""))
 
 
+def _near_tail_persistent(data: Mapping[str, Any]) -> bool:
+    ratio = data.get("ratio") or data.get("k")
+    cohort = data.get("cohort") or {}
+    threshold = cohort.get("threshold")
+    median_ratio = cohort.get("median")
+    if ratio is None or threshold is None or median_ratio is None:
+        return False
+    if ratio < threshold or ratio < 1.0:
+        return False
+    if "lateReactions" in data and data["lateReactions"] < TAIL_MIN_LATE_REACTIONS:
+        return False
+    if "activeDays" in data and data["activeDays"] < TAIL_MIN_ACTIVE_DAYS:
+        return False
+    if "activeWeeks" in data and data["activeWeeks"] < TAIL_MIN_ACTIVE_WEEKS:
+        return False
+    halves = data.get("halves")
+    if halves is not None:
+        for name in ("earlier", "recent"):
+            half = halves.get(name) or {}
+            half_ratio = half.get("ratio")
+            if half_ratio is None or half_ratio < TAIL_MEDIAN_MULTIPLE * median_ratio:
+                return False
+            if "posts" in half and half["posts"] < TAIL_MIN_HALF_POSTS:
+                return False
+            if "earlyReactions" in half and half["earlyReactions"] < TAIL_MIN_HALF_EARLY_REACTIONS:
+                return False
+    return True
+
+
 def _late_engagement_values(data: Mapping[str, Any]) -> tuple[float | None, float | None]:
     ratio = data.get("ratio") or data.get("k")
     typical = (data.get("cohort") or {}).get("median")
-    near_threshold = (data.get("cohort") or {}).get("threshold")
     far = data.get("farTail") or {}
     far_ratio = far.get("ratio")
-    if far_ratio is not None and (
-        ratio is None or (near_threshold is not None and ratio < near_threshold)
-    ):
+    far_threshold = (far.get("cohort") or {}).get("threshold")
+    far_ok = far_ratio is not None and (far_threshold is None or far_ratio >= far_threshold)
+    if far_ok and not _near_tail_persistent(data):
         far_typical = (far.get("cohort") or {}).get("median")
         return far_ratio, (far_typical if far_typical is not None else typical)
     return ratio, typical

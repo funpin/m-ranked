@@ -199,6 +199,52 @@ def test_late_engagement_populates_members_from_far_tail():
     assert figure(finding)["value"] == 8.0 and figure(finding)["typical"] == 0.15
 
 
+def test_late_engagement_values_selects_far_tail_when_near_fails_status_2():
+    from anomaly_analysis.v2.account_findings import AccountFinding, figure
+    far_block = {"ratio": 6.5, "lateReactions": 45, "cohort": {"median": 0.12, "threshold": 0.4}}
+    base_halves = {
+        "earlier": {"posts": 6, "earlyReactions": 30, "ratio": 2.0},
+        "recent": {"posts": 6, "earlyReactions": 30, "ratio": 2.0},
+    }
+    common = {"lateReactions": 30, "activeDays": 6, "activeWeeks": 2,
+              "cohort": {"median": 0.2, "threshold": 0.4}, "halves": base_halves, "farTail": far_block}
+
+    cases = [
+        # near threshold <= ratio < 1.0 -> status 1 on near, status 2 via farTail
+        {**common, "ratio": 0.8},
+        # near ratio >= 1.0, but lateReactions < 20 -> status 0 on near, status 2 via farTail
+        {**common, "ratio": 3.2, "lateReactions": 12},
+        # near ratio >= 1.0 and lateReactions >= 20, but recent half < 3 * median -> status 1 on near
+        {**common, "ratio": 2.4, "halves": {
+            "earlier": {"posts": 6, "earlyReactions": 30, "ratio": 4.0},
+            "recent": {"posts": 6, "earlyReactions": 30, "ratio": 0.3},
+        }},
+        # near ratio >= 1.0, but activeDays < 4 -> status 1 on near
+        {**common, "ratio": 2.4, "activeDays": 2},
+        # near ratio >= 1.0, but activeWeeks < 2 -> status 1 on near
+        {**common, "ratio": 2.4, "activeWeeks": 1},
+        # near ratio >= 1.0, but a half has < 4 posts -> status 1 on near
+        {**common, "ratio": 2.4, "halves": {
+            "earlier": {"posts": 3, "earlyReactions": 30, "ratio": 2.0},
+            "recent": {"posts": 6, "earlyReactions": 30, "ratio": 2.0},
+        }},
+    ]
+    for metrics in cases:
+        finding = AccountFinding(UUID(int=1), "max", "late_engagement", 2, TODAY - timedelta(days=30), TODAY, metrics)
+        assert "6,5" in summary(finding), metrics
+        assert figure(finding) == {
+            "value": 6.5, "typical": 0.12, "unit": "times",
+            "label": "поздняя доля реакций к ранней", "direction": "higher",
+        }
+
+    # When near genuinely satisfies status 2, near values stay selected.
+    near_persistent = AccountFinding(
+        UUID(int=1), "max", "late_engagement", 2, TODAY - timedelta(days=30), TODAY, {**common, "ratio": 2.4}
+    )
+    assert "2,4" in summary(near_persistent)
+    assert figure(near_persistent)["value"] == 2.4 and figure(near_persistent)["typical"] == 0.2
+
+
 def test_posts_outside_the_thirty_day_window_are_ignored():
     old = [post(1, index, (250, 60), (650, 62)) for index in range(40)]
     shifted = [LedgerPost(item.publication_id, item.account_id, item.platform,
