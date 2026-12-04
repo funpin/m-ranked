@@ -171,6 +171,13 @@ test("admin tabs show visitors and system state and the table scrolls inside its
   for(const label of ["CPU","RAM","Disk","Network","Services"]) await expect(host.locator(`[data-metric="${label}"]`)).toBeVisible();
   await expect(host.locator('[data-metric="CPU"] [data-slot="chart"]')).toHaveCount(2);
   await expect(host.locator('[data-metric="Network"]')).toContainText("/с");
+  const netCard=await host.locator('[data-metric="Network"]').boundingBox();
+  const netSpark=await host.locator('[data-metric="Network"] [data-sparkline]').boundingBox();
+  const cpuCard=await host.locator('[data-metric="CPU"]').boundingBox();
+  const cpuSpark=await host.locator('[data-metric="CPU"] [data-sparkline]').boundingBox();
+  expect(netCard&&netSpark&&cpuCard&&cpuSpark).toBeTruthy();
+  expect(Math.abs((netCard!.y+netCard!.height-16)-(netSpark!.y+netSpark!.height))).toBeLessThanOrEqual(2);
+  if(Math.abs(cpuCard!.y-netCard!.y)<4) expect(Math.abs((netSpark!.y+netSpark!.height)-(cpuSpark!.y+cpuSpark!.height))).toBeLessThanOrEqual(2);
   await expect(page.getByTestId("storage-cards")).toContainText("релизы");
   await expect(page.getByText("Дисковый ввод-вывод")).toBeVisible();
   await page.getByTestId("server-switch").getByRole("link",{name:/Сервер 1/}).click();
