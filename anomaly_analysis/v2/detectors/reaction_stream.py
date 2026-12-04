@@ -34,7 +34,7 @@ from ..series import HOUR, PreparedSeries
 from .base import DetectorContext, age_text, make_sign, number
 
 ID = "reaction_stream"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PATTERN = 17
 FAMILY = Family.COMPOSITION
 NEEDS_NORM = False
@@ -54,6 +54,12 @@ MIN_OUTSIDE = 10
 ORIGIN_WITHIN = HOUR
 # −log₁₀ p → сила: от 8 — слабый сигнал, от 15 — выраженная аномалия.
 LEVELS = ((15.0, 0.75), (8.0, 0.55))
+MIN_CONFIRMED_STREAM = 50
+MIN_CONFIRMED_SHARE = 0.90
+MIN_CONFIRMED_SURPRISE = 25.0
+MAX_CONFIRMED_OUTSIDE = 0.20
+CONFIRMED_STRENGTH = 0.92
+CONFIRMED_STREAM_MODE = "confirmed_reaction_stream_v1"
 # Виды, чьё число не реакция зрителя: платные звёзды и непрочитанные.
 SKIPPED_PREFIXES = ("paid:", "unknown:")
 SHOWN_SURPRISE_CAP = 99.0
@@ -76,6 +82,9 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
         return ()
     shown = min(surprise, SHOWN_SURPRISE_CAP)
     outside_share = found["outside_key"] / max(found["outside_all"], 1)
+    confirmed = bool(found.get("confirmed"))
+    if confirmed:
+        strength = max(strength, CONFIRMED_STRENGTH)
     formula = (f"«{found['key']}»: {number(found['key_delta'])} из {number(found['all_delta'])} новых реакций "
                f"({found['key_delta'] / found['all_delta']:.0%}) за t ∈ [{age_text(found['start'])}; "
                f"{age_text(found['end'])}] при доле {outside_share:.0%} вне окна "
@@ -84,6 +93,8 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
     render = {"kind": "stream", "reaction": found["key"], "keyDelta": int(found["key_delta"]),
               "allDelta": int(found["all_delta"]), "outsideShare": round(outside_share, 4),
               "surprise": round(shown, 2), "mode": MODE}
+    if confirmed:
+        render["plateauEvidence"] = CONFIRMED_STREAM_MODE
     return (make_sign(PATTERN, FAMILY, prepared, Metric.REACTIONS, strength, found["start"], found["end"],
                       timedelta(seconds=found["end"] - found["start"]), formula, render,
                       ("single_reaction_call", "content_invites_reaction")),)
@@ -109,6 +120,14 @@ def _points(prepared: PreparedSeries) -> list[tuple[float, dict[str, int]]]:
     return thinned
 
 
+def _pack_stream(keys, ages, i, k, ends, key_delta, all_delta, outside_key, outside_all,
+                 row: int, surprise: float, confirmed: bool) -> dict:
+    return {"key": keys[int(k[row])], "start": float(ages[i]), "end": float(ages[ends[row]]),
+            "key_delta": float(key_delta[row]), "all_delta": float(all_delta[row]),
+            "outside_key": float(outside_key[row]), "outside_all": float(outside_all[row]),
+            "surprise": surprise, "confirmed": confirmed}
+
+
 def best_stream(points: list[tuple[float, dict[str, int]]]) -> dict | None:
     keys = sorted({key for _, kinds in points for key in kinds})
     if not keys:
@@ -117,6 +136,7 @@ def best_stream(points: list[tuple[float, dict[str, int]]]) -> dict | None:
     counts = np.array([[kinds.get(key, 0) for key in keys] for _, kinds in points], dtype=float)
     totals = counts.sum(axis=1)
     best = None
+    best_confirmed = None
     # Все окна с началом i сразу: перебор в цикле стоил 2,5 мс на пост.
     for i in range(len(points) - 1):
         stop = int(np.searchsorted(ages, ages[i] + MAX_SPAN, side="right"))
@@ -139,11 +159,18 @@ def best_stream(points: list[tuple[float, dict[str, int]]]) -> dict | None:
         share = (outside_key[idx] + 1) / (outside_all[idx] + 2)
         tail = binom.logsf(key_delta[idx] - 1, all_delta[idx], share)
         surprise = np.where(np.isfinite(tail), -tail / math.log(10), math.inf)
+        conf = ((key_delta[idx] >= MIN_CONFIRMED_STREAM)
+                & (key_delta[idx] / all_delta[idx] >= MIN_CONFIRMED_SHARE)
+                & (outside_key[idx] / np.maximum(outside_all[idx], 1.0) <= MAX_CONFIRMED_OUTSIDE)
+                & (surprise >= MIN_CONFIRMED_SURPRISE))
+        if conf.any():
+            c_idx = np.flatnonzero(conf)
+            c_pick = int(c_idx[int(np.argmax(surprise[c_idx]))])
+            if best_confirmed is None or surprise[c_pick] > best_confirmed["surprise"]:
+                best_confirmed = _pack_stream(keys, ages, i, k, ends, key_delta, all_delta,
+                                              outside_key, outside_all, int(idx[c_pick]), float(surprise[c_pick]), True)
         pick = int(np.argmax(surprise))
         if best is None or surprise[pick] > best["surprise"]:
-            row = idx[pick]
-            best = {"key": keys[int(k[row])], "start": float(ages[i]), "end": float(ages[ends[row]]),
-                    "key_delta": float(key_delta[row]), "all_delta": float(all_delta[row]),
-                    "outside_key": float(outside_key[row]), "outside_all": float(outside_all[row]),
-                    "surprise": float(surprise[pick])}
-    return best
+            best = _pack_stream(keys, ages, i, k, ends, key_delta, all_delta,
+                                outside_key, outside_all, int(idx[pick]), float(surprise[pick]), False)
+    return best_confirmed if best_confirmed is not None else best

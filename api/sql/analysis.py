@@ -25,7 +25,8 @@ SELECT coalesce(recheck.effective_level, state.level) AS level,
        recheck.method_version AS recheck_method_version,
        recheck.evidence AS recheck_evidence,
        state.signals, state.quality, state.analyzed_at, state.lag_seconds,
-       state.norm_version_id, state.detector_versions, state.review_status
+       state.norm_version_id, state.detector_versions, state.review_status,
+       state.promotion_kind, state.promotion_meta
   FROM analytics.post_anomaly_state state
   LEFT JOIN analytics.post_anomaly_context_recheck recheck
     ON recheck.publication_id=state.publication_id
@@ -37,8 +38,8 @@ SELECT coalesce(recheck.effective_level, state.level) AS level,
 
 # Уровни постов аккаунта для колонки в таблице публикаций: по индексу
 # (аккаунт, дата публикации) и первичному ключу состояния, без признаков.
-# Пометка продвижения — посты из находки «продвижение» этого же аккаунта:
-# одна строка по первичному ключу находки (аккаунт, вид).
+# Пометка продвижения — постовой контекст или находка «продвижение» этого же
+# аккаунта: одна строка по первичному ключу находки (аккаунт, вид).
 ACCOUNT_LEVELS = """
 WITH promoted AS MATERIALIZED (
     SELECT DISTINCT member AS publication_id
@@ -49,7 +50,7 @@ WITH promoted AS MATERIALIZED (
 SELECT publication.id AS publication_id,
        coalesce(recheck.effective_level, state.level) AS level,
        coalesce(state.quality->'codes' ? 'no_precise_metrics', false) AS insufficient_data,
-       publication.id IN (SELECT publication_id FROM promoted) AS promotion
+       (state.promotion_kind IS NOT NULL OR publication.id IN (SELECT publication_id FROM promoted)) AS promotion
   FROM ingest.visible_publication publication
   JOIN catalog.visible_platform_account account ON account.id=publication.primary_account_id
   JOIN analytics.post_anomaly_state state ON state.publication_id=publication.id

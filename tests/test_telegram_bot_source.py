@@ -257,3 +257,61 @@ def test_cache_is_bounded():
     assert len(source._cache) == module.CACHE_ENTRIES
     asyncio.run(source.anomalous(institution=0, period="7d"))  # самый старый вытеснен
     assert len(seen) == module.CACHE_ENTRIES + 6
+
+
+def test_findings_all_pages_paginates_deduplicates_caps_and_reuses_cache():
+    clock = Clock()
+    pages = {
+        None: {
+            "items": [{"publicationId": "p1"}, {"publicationId": "p2"}],
+            "hasMore": True,
+            "nextCursor": "c2",
+            "asOf": "2026-10-16T12:00:00Z",
+            "datasetRevision": 5,
+        },
+        "c2": {
+            "items": [{"publicationId": "p2"}, {"publicationId": "p3"}],
+            "hasMore": True,
+            "nextCursor": "c3",
+        },
+        "c3": {
+            "items": [{"publicationId": "p4"}],
+            "hasMore": True,
+            "nextCursor": "c4",
+        },
+        "c4": {
+            "items": [{"publicationId": "p5"}],
+            "hasMore": True,
+            "nextCursor": "c5",
+        },
+        "c5": {
+            "items": [{"publicationId": "p6"}],
+            "hasMore": False,
+            "nextCursor": None,
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("cursor")
+        return httpx.Response(200, json=pages[cursor])
+
+    source, seen = source_with(handler, clock=clock)
+    body = asyncio.run(source.findings_all_pages(
+        institution=OUR_ID, platform="all", period="7d", suspicious=True,
+    ))
+    assert [item["publicationId"] for item in body["items"]] == ["p1", "p2", "p3", "p4", "p5"]
+    assert [r.url.params.get("cursor") for r in seen] == [None, "c2", "c3", "c4"]
+    assert all(r.url.params.get("mode") == "institution" and r.url.params.get("institution") == "4"
+               and r.url.params.get("anomalies") == "include" for r in seen)
+
+    # Cache hit for all pages within FRESH_SECONDS, and shared page-1 cache with findings().
+    clock.now += 100
+    body_cached = asyncio.run(source.findings_all_pages(
+        institution=OUR_ID, platform="all", period="7d", suspicious=True,
+    ))
+    page1 = asyncio.run(source.findings(
+        institution=OUR_ID, platform="all", period="7d", suspicious=True,
+    ))
+    assert len(seen) == 4
+    assert [item["publicationId"] for item in body_cached["items"]] == ["p1", "p2", "p3", "p4", "p5"]
+    assert [item["publicationId"] for item in page1["items"]] == ["p1", "p2"]

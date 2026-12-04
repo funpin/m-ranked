@@ -66,7 +66,7 @@ function finding(id: number, platform: "telegram" | "vk" | "max" | "rutube", ins
     // MAX нумерует посты 18-значными числами: карточка не должна от них разъезжаться.
     externalId: platform === "max" ? `11497403${String(id).padStart(10, "0")}` : String(id), publicUrl: `https://example.test/${id}`, publishedAt: asOf,
     ageHours: id === 2 ? 6 : id === 7 ? 12 : 24, preliminary: id === 2, interactionIndex: id === 4 ? null : 5 - id / 20,
-    viewIndex: 1.5, interactionNorm: 20, viewNorm: 1000, normSampleSize: 12,
+    viewIndex: 1.5, interactionNorm: 20, viewNorm: 1000, interactionP95: 35, viewP95: 1800, normSampleSize: 12,
     interactions: id === 3 ? 0 : 100 - id, reactions: 80, comments: platform === "max" ? null : 15,
     shares: platform === "vk" ? 5 : null, views: 2000, erv: id === 3 ? 0 : 5,
     anomalyLevel: id === 2 || id === 5 ? 1 : id === 6 ? null : 0,
@@ -79,6 +79,7 @@ function finding(id: number, platform: "telegram" | "vk" | "max" | "rutube", ins
     curve: { hours: [1, 3, 6, 12, 24], post: [10, 30, 55, id === 2 ? null : 80, id === 2 ? null : 100 - id],
       norm: [4, 9, 13, 17, 20] },
     accountFindings: fixtureAccountFindings(institution),
+    accountPatternKinds: [],
     // Пост 3 ВК — участник находки «похоже на продвижение».
     promotion: platform === "vk" && id === 3,
   };
@@ -88,19 +89,28 @@ function fixtureAccountFindings(institution: number): Schema["PostAccountFinding
   return institution === 1 ? [{ kind: "view_waves", status: 2 }, { kind: "early_pack", status: 1 }] : [];
 }
 function anomalousPost(id: number, platform: "telegram" | "vk" | "max" | "rutube", institution = 1): Schema["AnomalousPost"] {
+  const accountOnly = id >= 19;
+  const uncomputed = id === 4;
   return {
     publicationId: uuid(6, id), institutionId: uuid(9, institution), institutionLegacyId: institution,
     institutionShortName: `Вуз ${String(institution).padStart(3, "0")}`,
     institutionCanonicalName: `Полное название университета ${String(institution).padStart(3, "0")}`,
     accountId: uuid(1, institution), platform, publicationType: id % 3 === 0 ? "video" : "photo",
     externalId: String(id), publicUrl: `https://example.test/${id}`, publishedAt: asOf,
-    anomalyLevel: id <= 10 ? 3 : 2, anomalyShare: id === 4 ? null : Math.max(0.05, 0.95 - id / 40),
-    anomalyGrowth: id === 4 ? null : 5000 - id * 100, anomalyMetric: id === 4 ? null : id % 2 ? "views" : "reactions",
-    anomalyPattern: id === 4 ? null : id % 2 ? 1 : 9,
-    signals: [{ pattern: id % 2 ? 1 : 9, title: id % 2 ? "Линейная подача" : "Рывок, обрывающийся в плато", metric: id % 2 ? "views" : "reactions", strength: 0.95 },
+    anomalyLevel: accountOnly ? (id === 19 ? 0 : 1) : id <= 10 ? 3 : 2,
+    anomalyShare: uncomputed || accountOnly ? null : Math.max(0.05, 0.95 - id / 40),
+    anomalyGrowth: uncomputed || accountOnly ? null : 5000 - id * 100,
+    anomalyMetric: uncomputed || accountOnly ? null : id % 2 ? "views" : "reactions",
+    anomalyPattern: uncomputed || accountOnly ? null : id % 2 ? 1 : 9,
+    discountedReactions: uncomputed ? null : id === 1 ? null : id === 2 ? 180 : accountOnly ? 90 : 50 + id,
+    discountedReactionsShare: uncomputed ? null : id === 1 ? null : id === 2 ? 0.6 : accountOnly ? 0.3 : 0.25,
+    discountedViews: uncomputed ? null : id === 1 ? 4900 : id === 2 ? 3600 : accountOnly ? 2400 : 1000,
+    discountedViewsShare: uncomputed ? null : id === 1 ? 0.9249 : id === 2 ? 0.3 : accountOnly ? 0.2 : 0.1,
+    signals: accountOnly ? [] : [{ pattern: id % 2 ? 1 : 9, title: id % 2 ? "Линейная подача" : "Рывок, обрывающийся в плато", metric: id % 2 ? "views" : "reactions", strength: 0.95 },
       { pattern: 2, title: "Поздний скачок", metric: "views", strength: 0.75 }],
     views: 12000, reactions: 300, comments: platform === "max" ? null : 4, shares: platform === "vk" ? 2 : null,
     accountFindings: fixtureAccountFindings(institution),
+    accountPatternKinds: accountOnly ? ["early_pack", "view_waves"] : id === 2 ? ["early_pack"] : [],
     promotion: platform === "vk" && id === 3,
   };
 }
@@ -680,7 +690,7 @@ const server = createServer(async (request, response) => {
       mode: mode as Schema["Findings"]["mode"], institution, platform,
       period: (url.searchParams.get("period") ?? "7d") as Schema["Findings"]["period"],
       types: url.searchParams.getAll("types") as Schema["Findings"]["types"],
-      sort: (url.searchParams.get("sort") ?? "interaction_index") as Schema["Findings"]["sort"],
+      sort: (url.searchParams.get("sort") ?? "strong_lift") as Schema["Findings"]["sort"],
       direction: (url.searchParams.get("direction") ?? "desc") as Schema["Findings"]["direction"],
       group, q: url.searchParams.get("q") ?? "",
       anomalies: (url.searchParams.get("anomalies") ?? "exclude") as Schema["Findings"]["anomalies"],
@@ -707,17 +717,25 @@ const server = createServer(async (request, response) => {
     const group = (url.searchParams.get("group") ?? "none") as Schema["AnomalousFindings"]["group"];
     const clean = url.searchParams.get("clean") === "1";
     const promotion = (url.searchParams.get("promotion") ?? "all") as Schema["AnomalousFindings"]["promotion"];
+    const source = (url.searchParams.get("source") ?? "all") as NonNullable<Schema["AnomalousFindings"]["source"]>;
+    const sort = (url.searchParams.get("sort") ?? "anomaly") as Schema["AnomalousFindings"]["sort"];
     const rowPlatform = platform === "all" ? "vk" : platform;
     const all = empty ? [] : Array.from({ length: 20 }, (_, index) => anomalousPost(index + 1, rowPlatform, mode === "institution" ? institution! : (index % 2) + 1));
     const items = (clean ? all.filter((item) => !item.accountFindings.some((entry) => entry.status === 2)) : all)
-      .filter((item) => promotion === "all" || (promotion === "only") === item.promotion);
+      .filter((item) => promotion === "all" || (promotion === "only") === item.promotion)
+      .filter((item) => source === "all"
+        || (source === "post" && item.anomalyLevel >= 2)
+        || (source === "account_pattern" && (item.accountPatternKinds?.length ?? 0) > 0));
+    if (sort === "discounted_reactions") items.sort((a, b) => (b.discountedReactions ?? -1) - (a.discountedReactions ?? -1));
+    if (sort === "discounted_reactions_share") items.sort((a, b) => (b.discountedReactionsShare ?? -1) - (a.discountedReactionsShare ?? -1));
+    if (sort === "discounted_views") items.sort((a, b) => (b.discountedViews ?? -1) - (a.discountedViews ?? -1));
     const body: Schema["AnomalousFindings"] = {
       mode: mode as Schema["AnomalousFindings"]["mode"], institution, platform,
       period: (url.searchParams.get("period") ?? "7d") as Schema["AnomalousFindings"]["period"],
       types: url.searchParams.getAll("types") as Schema["AnomalousFindings"]["types"],
-      sort: (url.searchParams.get("sort") ?? "anomaly") as Schema["AnomalousFindings"]["sort"],
+      sort,
       direction: (url.searchParams.get("direction") ?? "desc") as Schema["AnomalousFindings"]["direction"],
-      group, q: url.searchParams.get("q") ?? "", clean, promotion,
+      group, q: url.searchParams.get("q") ?? "", clean, promotion, source,
       items: group === "none" ? items : [],
       groups: group === "institution" && !empty ? [1, 2].map((number) => ({
         institutionLegacyId: number, institutionShortName: `Вуз ${String(number).padStart(3, "0")}`,

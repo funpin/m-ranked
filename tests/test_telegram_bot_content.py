@@ -31,11 +31,16 @@ def at(day: int, hour: int, minute: int = 0) -> datetime:
     return datetime(2026, 10, day, hour, minute, tzinfo=MSK)
 
 
-def post(pid: str, *, index: float = 3.0, age: float = 10.0, promotion: bool = False,
-         url: str = "https://example.org/p/1", views: int = 9200, level: int = 0) -> dict:
+def post(pid: str, *, index: float = 4.0, age: float = 10.0, promotion: bool = False,
+         url: str = "https://example.org/p/1", views: int | None = 9200, level: int = 0,
+         interactions: int = 60, interaction_norm: float = 10.0, interaction_p95: float | None = 50.0,
+         norm_sample: int = 12, account_pattern_kinds: list[str] | None = None) -> dict:
     return {"publicationId": pid, "institutionLegacyId": OUR_ID, "platform": "telegram",
             "publicationType": "photo", "publicUrl": url, "ageHours": age,
-            "interactionIndex": index, "views": views, "promotion": promotion,
+            "interactionIndex": index, "interactions": interactions,
+            "interactionNorm": interaction_norm, "interactionP95": interaction_p95,
+            "normSampleSize": norm_sample, "views": views, "promotion": promotion,
+            "accountPatternKinds": [] if account_pattern_kinds is None else account_pattern_kinds,
             "anomalyLevel": level}
 
 
@@ -60,6 +65,11 @@ class FakeSource(_HandlersSource):
         if suspicious:
             return {"items": copy.deepcopy(self.spikes)}
         return fixture("findings_all.json" if institution is None else "findings_institution.json")
+
+    async def findings_all_pages(self, *, institution, platform, period, suspicious,
+                                 max_pages: int = 4) -> dict:
+        return await self.findings(institution=institution, platform=platform,
+                                   period=period, suspicious=suspicious)
 
     async def top_body(self, query, our_id) -> dict:
         # Как ApiSource.top_body для «наших»: один запрос «Находок» (догрузку
@@ -181,7 +191,8 @@ def test_due_uses_moscow_calendar_day():
 def test_spike_thresholds():
     bot, telegram, source, store = make()
     seeded(store, "spike")
-    source.spikes = [post("a", age=47.0, index=3.0), post("b", age=49.0), post("c", index=2.9), post("d", age=48.0)]
+    source.spikes = [post("a", age=47.0, index=3.5), post("b", age=49.0),
+                     post("c", index=3.4), post("d", age=48.0), post("e", age=5.0)]
     assert run(content.check_spikes(bot)) == 1
     assert len(group_texts(telegram)) == 1
     assert source.findings_args[0] == dict(institution=OUR_ID, platform="all", period="7d",
@@ -205,20 +216,21 @@ def test_spike_skips_flagged_posts():
 def test_spike_text():
     bot, telegram, source, store = make()
     seeded(store, "spike")
-    source.spikes = [{**post(PID, index=8.44, age=20.0, promotion=True, views=9200,
+    source.spikes = [{**post(PID, index=8.44, age=20.0, promotion=False, views=9200,
                              url="https://example.org/p?a=1&b=2"),
                       "reactions": 412, "comments": 1, "shares": 22}]
     run(content.check_spikes(bot))
     text = group_texts(telegram)[0]
     assert text == (f"{icon('spike')} <b>Наш пост выстрелил</b>\n"
                     f'{icon("telegram")} <a href="https://example.org/p?a=1&amp;b=2">фото</a>'
-                    f" · ×8,4 · 20 ч назад · {icon('promo')} продвижение\n"
+                    " · ×8,4 · 20 ч назад\n"
                     "412 реакций · 1 комментарий · 22 репоста · 9,2 тыс. просм.\n"
                     f'{icon("logo")} <a href="https://m.funpin.org/publications/{PID}">Разбор на сайте</a>')
     assert "Telegram" not in text  # площадка — нашим значком, не подписью
-    source.spikes = [post("b")]
-    run(content.check_spikes(bot))
-    assert "продвижение" not in group_texts(telegram)[-1]
+    promo_text = content.spike_message({**post(PID, index=8.44, age=20.0, promotion=True, views=9200,
+                                               url="https://example.org/p?a=1&b=2"),
+                                        "reactions": 412, "comments": 1, "shares": 22}).text
+    assert f"· ×8,4 · 20 ч назад · {icon('promo')} продвижение" in promo_text
 
 
 def test_spike_engagement_follows_platform_capabilities():
@@ -323,6 +335,162 @@ def test_empty_first_run_does_not_swallow_the_first_real_post():
     source.spikes = [post("a")]
     assert run(content.check_spikes(bot)) == 1   # он не должен сойти за «первый прогон»
     assert len(group_texts(telegram)) == 1
+
+
+def test_is_spike_requires_age_6_p95_index_and_excess():
+    base = {
+        "publicationId": PID,
+        "institutionLegacyId": OUR_ID,
+        "platform": "telegram",
+        "publicationType": "photo",
+        "publicUrl": "https://example.org/p/1",
+        "ageHours": 6.0,
+        "anomalyLevel": 0,
+        "promotion": False,
+        "accountPatternKinds": [],
+        "normSampleSize": 12,
+        "interactions": 45,
+        "interactionNorm": 10,
+        "interactionP95": 40,
+        "interactionIndex": 3.6,
+        "views": 1000,
+        "viewNorm": 600,
+        "viewP95": 1500,
+        "viewIndex": 1.6,
+    }
+    # 1h post with x4.0 -> False (below min age 6h)
+    assert content._is_spike({**base, "ageHours": 1.0, "interactionIndex": 4.0}) is False
+    # 5h post -> False; 48h post -> False
+    assert content._is_spike({**base, "ageHours": 5.0}) is False
+    assert content._is_spike({**base, "ageHours": 48.0}) is False
+    # 6h post below interactionP95 -> False
+    assert content._is_spike({**base, "interactions": 39, "interactionP95": 40}) is False
+    # 6h post below SPIKE_INDEX (3.5) -> False
+    assert content._is_spike({**base, "interactionIndex": 3.49}) is False
+    # 6h post with excess < 25 -> False
+    assert content._is_spike({**base, "interactions": 34, "interactionNorm": 10, "interactionP95": 30}) is False
+    # 6h post with normSampleSize < 10 -> False
+    assert content._is_spike({**base, "normSampleSize": 9}) is False
+    # 6h post with x3.6, >= p95, excess +35 -> True
+    assert content._is_spike(base) is True
+    # Views branch: views >= viewP95, viewIndex = 3.2, excess +600 -> True (even without interaction spike)
+    views_hit = {
+        **base,
+        "platform": "rutube",
+        "publicationType": "video",
+        "interactions": 5,
+        "interactionNorm": 4,
+        "interactionP95": 15,
+        "interactionIndex": 1.2,
+        "views": 1600,
+        "viewNorm": 1000,
+        "viewP95": 1500,
+        "viewIndex": 3.2,
+    }
+    assert content._is_spike(views_hit) is True
+    assert content._is_spike({**views_hit, "interactionIndex": None}) is True
+    assert content._is_spike({**views_hit, "views": 1499}) is False
+    assert content._is_spike({**views_hit, "viewIndex": 2.99}) is False
+    assert content._is_spike({**views_hit, "views": 1499, "viewP95": 1400, "viewNorm": 1000}) is False
+
+
+def test_is_spike_excludes_promotion_and_account_patterns_and_missing_p95():
+    base = {
+        "publicationId": PID,
+        "ageHours": 12.0,
+        "anomalyLevel": 0,
+        "promotion": False,
+        "accountPatternKinds": [],
+        "normSampleSize": 15,
+        "interactions": 80,
+        "interactionNorm": 15,
+        "interactionP95": 60,
+        "interactionIndex": 4.2,
+        "views": 4000,
+        "viewNorm": 800,
+        "viewP95": 3000,
+        "viewIndex": 3.5,
+    }
+    assert content._is_spike(base) is True
+    assert content._is_spike({**base, "promotion": True}) is False
+    assert content._is_spike({**base, "accountPatternKinds": ["early_pack"]}) is False
+    assert content._is_spike({**base, "anomalyLevel": 2}) is False
+    assert content._is_spike({**base, "anomalyLevel": 1}) is True
+    # Missing interactionP95 / viewP95 during rolling deploy must return False safely, never TypeError.
+    assert content._is_spike({**base, "interactionP95": None, "viewP95": None}) is False
+    assert content._is_spike({**base, "interactionP95": None, "views": 1000, "viewIndex": 1.2}) is False
+    assert content._is_spike({**base, "interactions": 5, "interactionIndex": 1.0, "viewP95": None}) is False
+
+
+def test_check_spikes_paginates_next_cursor_for_views_spike_past_limit_50():
+    import httpx
+
+    from telegram_bot.source import ApiSource, make_client
+
+    page1_items = [
+        {
+            "publicationId": f"00000000-0000-4000-8000-{i:012d}",
+            "institutionLegacyId": OUR_ID,
+            "platform": "telegram",
+            "publicationType": "photo",
+            "publicUrl": f"https://t.me/example/{i}",
+            "ageHours": 12.0,
+            "anomalyLevel": 0,
+            "promotion": False,
+            "accountPatternKinds": [],
+            "normSampleSize": 20,
+            "interactions": 12,
+            "interactionNorm": 8,
+            "interactionP95": 30,
+            "interactionIndex": 1.6,
+            "views": 500,
+            "viewNorm": 400,
+            "viewP95": 1200,
+            "viewIndex": 1.3,
+        }
+        for i in range(1, 51)
+    ]
+    views_spike = {
+        "publicationId": PID,
+        "institutionLegacyId": OUR_ID,
+        "platform": "rutube",
+        "publicationType": "video",
+        "publicUrl": "https://rutube.ru/video/abc/",
+        "ageHours": 14.0,
+        "anomalyLevel": 0,
+        "promotion": False,
+        "accountPatternKinds": [],
+        "normSampleSize": 20,
+        "interactions": 4,
+        "interactionNorm": 5,
+        "interactionP95": 18,
+        "interactionIndex": None,
+        "views": 2600,
+        "viewNorm": 1000,
+        "viewP95": 2200,
+        "viewIndex": 3.2,
+    }
+    seen_cursors: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("cursor")
+        seen_cursors.append(cursor)
+        if cursor is None:
+            return httpx.Response(200, json={"items": page1_items, "hasMore": True, "nextCursor": "c2"})
+        if cursor == "c2":
+            return httpx.Response(200, json={"items": [views_spike], "hasMore": False, "nextCursor": None})
+        raise AssertionError(f"unexpected cursor {cursor}")
+
+    bot, telegram, _, store = make()
+    seeded(store, "spike")
+    bot.source = ApiSource(make_client("http://api.test", transport=httpx.MockTransport(handler)))
+    assert run(content.check_spikes(bot)) == 1
+    assert seen_cursors == [None, "c2"]
+    texts = group_texts(telegram)
+    assert len(texts) == 1
+    assert "Наш пост выстрелил" in texts[0]
+    assert "×3,2" in texts[0]
+    assert f"https://m.funpin.org/publications/{PID}" in texts[0]
 
 
 # --- «накрутка» --------------------------------------------------------------

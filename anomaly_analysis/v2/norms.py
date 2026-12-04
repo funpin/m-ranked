@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import Enum
+import logging
 from typing import Iterable, Mapping, Protocol, Sequence
 from uuid import UUID
 
@@ -32,7 +33,8 @@ from .series import (
     views_belong_to_source, views_ratio_unreliable,
 )
 
-NORM_MODEL_VERSION = "2.2.0"
+NORM_MODEL_VERSION = "2.3.0"
+log = logging.getLogger("anomaly_analysis.v2.norms")
 
 # Показатель затухания. Crane и Sornette (PNAS 2008) различают три класса
 # релаксации с показателями 1−2θ, 1−θ и 1+θ; на YouTube θ ≈ 0.4, то есть около
@@ -58,6 +60,11 @@ FULL_CONFIDENCE_POSTS = 50
 # одного поста — это шум, а не голос аккаунта.
 MIN_POSTS_FOR_PLATFORM = 3
 FULL_CONFIDENCE_ACCOUNTS = 30
+# Защита от каскадного дрейфа при изоляции аккаунтов: на зрелой площадке при
+# падении чистых голосов ниже 15 пишем предупреждение и сохраняем чистую выборку,
+# если в ней осталось хотя бы 3 аккаунта; иначе откатываемся к полной.
+MIN_CLEAN_PLATFORM_VOTERS = 15
+MIN_CLEAN_FALLBACK_VOTERS = MIN_POSTS_FOR_PLATFORM
 # Ниже этой уверенности признаки, завязанные на норму, не поднимаются выше
 # слабого сигнала.
 LOW_CONFIDENCE = 0.5
@@ -369,18 +376,39 @@ def raw_account_norm(platform: str, account_id: UUID, posts: Iterable[PreparedSe
     return _account_norm(platform, account_id, _collect(posts, excluded, final_age))
 
 
-def combine(platform: str, raw: Mapping[UUID, Norm]) -> NormSet:
+def combine(platform: str, raw: Mapping[UUID, Norm], *,
+            isolated: frozenset[UUID] = frozenset()) -> NormSet:
     """Норма площадки — медиана норм аккаунтов; нормы аккаунтов — с якорем к ней."""
     ordered = sorted(raw.items(), key=lambda item: str(item[0]))
-    voters = [norm for _, norm in ordered if norm.posts >= MIN_POSTS_FOR_PLATFORM]
+    all_voters = [norm for _, norm in ordered if norm.posts >= MIN_POSTS_FOR_PLATFORM]
+    clean_voters = [
+        norm for account, norm in ordered
+        if norm.posts >= MIN_POSTS_FOR_PLATFORM and account not in isolated
+    ]
+    voters = clean_voters
+    if len(all_voters) >= MIN_CLEAN_PLATFORM_VOTERS and len(clean_voters) < MIN_CLEAN_PLATFORM_VOTERS:
+        if len(clean_voters) >= MIN_CLEAN_FALLBACK_VOTERS:
+            log.warning(
+                "platform %s: excluding isolated accounts leaves %d/%d clean voters (< %d); "
+                "keeping platform norm from clean voters",
+                platform, len(clean_voters), len(all_voters), MIN_CLEAN_PLATFORM_VOTERS,
+            )
+        else:
+            log.warning(
+                "platform %s: excluding isolated accounts leaves %d/%d clean voters (< %d); "
+                "falling back to all voters for platform norm",
+                platform, len(clean_voters), len(all_voters), MIN_CLEAN_FALLBACK_VOTERS,
+            )
+            voters = all_voters
     platform_norm = _median_norm(platform, voters)
     accounts = {account: _anchor(norm, platform_norm) for account, norm in ordered
-                if norm.posts >= MIN_ACCOUNT_POSTS}
+                if norm.posts >= MIN_ACCOUNT_POSTS and account not in isolated}
     return NormSet(platform_norm, accounts)
 
 
 def build_norms(platform: str, posts_by_account: Mapping[UUID, Sequence[PreparedSeries]], *,
-                excluded: frozenset[UUID] = frozenset(), final_age: float = 30 * DAY) -> NormSet:
+                excluded: frozenset[UUID] = frozenset(), final_age: float = 30 * DAY,
+                isolated: frozenset[UUID] = frozenset()) -> NormSet:
     """Нормы площадки и аккаунтов по подготовленным рядам.
 
     `excluded` — посты, помеченные абсолютными детекторами, получившие средний
@@ -388,7 +416,8 @@ def build_norms(platform: str, posts_by_account: Mapping[UUID, Sequence[Prepared
     """
     return combine(platform, {account: raw_account_norm(platform, account, posts, excluded=excluded,
                                                         final_age=final_age)
-                              for account, posts in posts_by_account.items()})
+                              for account, posts in posts_by_account.items()},
+                   isolated=isolated)
 
 
 def build_account_norm(platform_norm: Norm, account_id: UUID, posts: Sequence[PreparedSeries], *,

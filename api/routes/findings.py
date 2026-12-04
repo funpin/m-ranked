@@ -13,7 +13,7 @@ from ..db import Database
 from ..errors import NotFound
 from ..findings import (
     ANOMALOUS_MIN_LEVEL, COMMENT_NORM_FLOOR, FINDING_MIN_COMMENTS, FINDING_MIN_INDEX, FINDING_MIN_INTERACTIONS,
-    FINDING_MIN_SHARES, FINDINGS_PERIOD_DAYS, INTERACTION_NORM_FLOOR, MIN_NORM_SAMPLE,
+    FINDING_MIN_SHARES, FINDING_MIN_VIEWS, FINDINGS_PERIOD_DAYS, INTERACTION_NORM_FLOOR, MIN_NORM_SAMPLE,
     NORM_WINDOW_DAYS, PAGE_CAP, SHARE_NORM_FLOOR, TOP_REACTIONS, VIEW_NORM_FLOOR,
 )
 from ..findings_norms import NormsCache
@@ -70,7 +70,9 @@ def findings_body(query: normalize.FindingsQuery, rows: list[dict[str, Any]],
         "limit": page_size, "offset": offset, "hasMore": has_more, "nextCursor": next_cursor,
         "datasetRevision": revision, "asOf": committed_at.isoformat(),
     }
-    if not anomalous:
+    if anomalous:
+        body.update(source=query.source)
+    else:
         body.update(anomalies=query.anomalies, hiddenAnomalous=hidden)
     return body
 
@@ -113,7 +115,7 @@ async def findings(
             "min_sample": MIN_NORM_SAMPLE, "interaction_floor": INTERACTION_NORM_FLOOR,
             "view_floor": VIEW_NORM_FLOOR, "mode": query.mode,
             "min_index": FINDING_MIN_INDEX, "min_interactions": FINDING_MIN_INTERACTIONS,
-            "sort": query.sort, "direction": query.direction,
+            "min_views": FINDING_MIN_VIEWS, "sort": query.sort, "direction": query.direction,
             "exclude_anomalies": query.anomalies == "exclude", "group": query.group,
             "cap": PAGE_CAP, "comment_floor": COMMENT_NORM_FLOOR, "share_floor": SHARE_NORM_FLOOR,
             "min_comments": FINDING_MIN_COMMENTS, "min_shares": FINDING_MIN_SHARES,
@@ -144,13 +146,14 @@ async def anomalous_findings(
     q: str | None = Query(None),
     clean: str | None = Query(None),
     promotion: str | None = Query(None),
+    source: str | None = Query(None),
     limit: int = Query(50),
     cursor: str | None = Query(None),
 ) -> Response:
-    """Рейтинг постов периода с выраженной аномалией по доле необычного прироста."""
+    """Рейтинг постов периода с выраженной аномалией или устойчивой схемой аккаунта."""
     query = normalize.findings_query(mode, institution, platform, period, types, sort,
                                      direction, group, q, None, clean, view="anomalous",
-                                     promotion=promotion)
+                                     promotion=promotion, source=source)
     page_size = normalize.limit(limit, default=50, maximum=50)
 
     async def build(revision: int, committed_at: Any) -> dict[str, Any]:
@@ -165,6 +168,7 @@ async def anomalous_findings(
             "username_pattern": _like_pattern(username_search), "min_level": ANOMALOUS_MIN_LEVEL,
             "sort": query.sort, "direction": query.direction, "group": query.group,
             "cap": PAGE_CAP, "clean": query.clean, "promotion": query.promotion,
+            "source": query.source,
         })
         institutions = await db.fetch_all(sql.INSTITUTIONS, {})
         institutions.sort(key=lambda row: (row["short_name"] or row["canonical_name"]).lower())

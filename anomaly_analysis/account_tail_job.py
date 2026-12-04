@@ -22,6 +22,7 @@ from .v2.account_findings import (
     METHOD_VERSION as FINDINGS_VERSION, WINDOW_DAYS, LedgerPost, SynchronyEvent, findings, with_texts,
 )
 from .v2.account_tail import POSTS_FROM_DAYS, POSTS_UNTIL_DAYS, PostLedger, profiles, window_end
+from .v2.discount import account_reaction_discounts
 from .v2 import reach_findings
 from .v2.store import PostgresAnomalyStore
 from .v2.tail_ledger import MOSCOW, ledger_from_payload
@@ -55,7 +56,8 @@ def run_findings(store: PostgresAnomalyStore, computed_for: date, tail_profiles=
         if ledger is not None:
             posts.append(LedgerPost(row["publication_id"], row["account_id"], row["platform"],
                                     row["published_at"], bool(row["is_repost"]), ledger,
-                                    row.get("institution_id"), row.get("publication_type")))
+                                    row.get("institution_id"), row.get("publication_type"),
+                                    row.get("promotion_kind")))
     tail_status = {item.account_id: (item.platform, item.status, {**item.metrics})
                    for item in tail_profiles if item.status is not None}
     persistent = [account for account, (_, status, _) in tail_status.items() if status == 2]
@@ -82,6 +84,8 @@ def run_findings(store: PostgresAnomalyStore, computed_for: date, tail_profiles=
     result += [with_texts(item) for item in reach]
     store.write_account_findings(result, FINDINGS_VERSION)
     store.write_view_discounts(reach_findings.view_discounts(posts, waves))
+    profile_metrics = {item.account_id: item.metrics for item in tail_profiles}
+    store.write_account_reaction_discounts(account_reaction_discounts(posts, result, profile_metrics))
     return result
 
 

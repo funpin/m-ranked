@@ -179,10 +179,50 @@ class ApiSource:
                 "limit": PAGE_LIMIT}
 
     async def findings(self, *, institution: int | None, platform: str, period: str,
-                       suspicious: bool) -> dict:
+                       suspicious: bool, cursor: str | None = None) -> dict:
         params = self._findings_params(institution, period)
         params.update(platform=platform, anomalies="include" if suspicious else "exclude")
+        if cursor is not None:
+            params["cursor"] = cursor
         return await self._get("/api/v1/findings", params)
+
+    async def findings_all_pages(self, *, institution: int | None, platform: str, period: str,
+                                 suspicious: bool, max_pages: int = 4) -> dict:
+        """Догрузить до `max_pages` страниц «Находок» (PAGE_CAP = 200), пока hasMore."""
+        if max_pages < 1:
+            raise ValueError("max_pages должен быть >= 1")
+        first = await self.findings(institution=institution, platform=platform,
+                                    period=period, suspicious=suspicious)
+        items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_cursors: set[str] = set()
+
+        def append_items(page: dict[str, Any]) -> None:
+            for item in page.get("items") or []:
+                pid = item.get("publicationId")
+                if pid is not None:
+                    key = str(pid)
+                    if key in seen_ids:
+                        continue
+                    seen_ids.add(key)
+                items.append(item)
+
+        append_items(first)
+        last = first
+        for _ in range(max_pages - 1):
+            cursor = last.get("nextCursor")
+            if not last.get("hasMore") or not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            last = await self.findings(institution=institution, platform=platform,
+                                       period=period, suspicious=suspicious, cursor=cursor)
+            append_items(last)
+        return {
+            **first,
+            "items": items,
+            "hasMore": bool(last.get("hasMore")),
+            "nextCursor": last.get("nextCursor"),
+        }
 
     async def anomalous(self, *, institution: int, period: str) -> dict:
         return await self._get("/api/v1/findings/anomalous",

@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass
 
 from .errors import BadRequest
-from .findings import ANOMALOUS_SORTS, FINDING_TYPES, FINDINGS_PERIOD_DAYS
+from .findings import ANOMALOUS_SORTS, ANOMALOUS_SOURCES, FINDING_TYPES, FINDINGS_PERIOD_DAYS
 
 PLATFORMS = ("all", "telegram", "vk", "max", "rutube")
 PERIODS = ("3h", "1d", "7d", "30d")
@@ -112,9 +112,17 @@ def statistics_query(view_value: str | None, platform_value: str | None,
 
 
 FINDINGS_SORTS = frozenset({
-    "interaction_index", "view_index", "comment_index", "share_index",
-    "interactions24", "views24", "erv24", "published_at",
+    "strong_lift", "interaction_index", "view_index", "share_index",
+    "interactions24", "views24", "published_at",
 })
+FINDINGS_SORT_ALIASES = {
+    "comment_index": "strong_lift",
+    "erv24": "strong_lift",
+}
+ANOMALOUS_SORT_ALIASES = {
+    "anomaly_share": "discounted_reactions_share",
+    "anomaly_volume": "discounted_reactions",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,20 +143,24 @@ class FindingsQuery:
     view: str = "above_norm"
     # Посты с пометкой «похоже на продвижение»: all — все, only — только они, hide — без них.
     promotion: str = "all"
+    # Источник антинаходок: all — все, post — постовые (L2–L3), account_pattern — по схеме аккаунта.
+    source: str = "all"
 
     @property
     def dimensions(self) -> str:
         return ":".join((self.view, self.mode, str(self.institution or ""), self.platform, self.period,
                          ",".join(self.types), self.sort, self.direction, self.group,
                          self.search, self.anomalies, "clean" if self.clean else "")) \
-            + ("" if self.promotion == "all" else f":promotion={self.promotion}")
+            + ("" if self.promotion == "all" else f":promotion={self.promotion}") \
+            + ("" if self.source == "all" else f":source={self.source}")
 
 
 def findings_query(mode: str | None, institution: str | None, platform: str | None,
                    period: str | None, types: list[str] | None, sort: str | None,
                    direction: str | None, group: str | None, q: str | None,
                    anomalies: str | None, clean: str | None = None,
-                   view: str = "above_norm", promotion: str | None = None) -> FindingsQuery:
+                   view: str = "above_norm", promotion: str | None = None,
+                   source: str | None = None) -> FindingsQuery:
     resolved_mode = mode or "all"
     if resolved_mode not in ("all", "institution"):
         raise BadRequest("режим должен быть all или institution")
@@ -163,8 +175,14 @@ def findings_query(mode: str | None, institution: str | None, platform: str | No
     requested_types = set(types or ())
     if requested_types - set(FINDING_TYPES):
         raise BadRequest(f"тип публикации должен быть одним из {', '.join(FINDING_TYPES)}")
-    sorts = frozenset(ANOMALOUS_SORTS) if view == "anomalous" else FINDINGS_SORTS
-    resolved_sort = sort or ("anomaly" if view == "anomalous" else "interaction_index")
+    if view == "anomalous":
+        sorts = frozenset(ANOMALOUS_SORTS)
+        raw_sort = sort or "anomaly"
+        resolved_sort = ANOMALOUS_SORT_ALIASES.get(raw_sort, raw_sort)
+    else:
+        sorts = FINDINGS_SORTS
+        raw_sort = sort or "strong_lift"
+        resolved_sort = FINDINGS_SORT_ALIASES.get(raw_sort, raw_sort)
     if resolved_sort not in sorts:
         raise BadRequest(f"сортировка должна быть одной из {', '.join(sorted(sorts))}")
     resolved_direction = direction or "desc"
@@ -189,6 +207,11 @@ def findings_query(mode: str | None, institution: str | None, platform: str | No
     resolved_promotion = promotion or "all"
     if resolved_promotion not in ("all", "only", "hide"):
         raise BadRequest("значение promotion должно быть all, only или hide")
+    resolved_source = source or "all"
+    if resolved_source not in ANOMALOUS_SOURCES:
+        raise BadRequest(f"источник должен быть одним из {', '.join(ANOMALOUS_SOURCES)}")
+    if view != "anomalous":
+        resolved_source = "all"
     text = (q or "").strip()
     if len(text) > 200:
         raise BadRequest("поисковый фрагмент длиннее 200 символов")
@@ -196,7 +219,7 @@ def findings_query(mode: str | None, institution: str | None, platform: str | No
         resolved_mode, resolved_institution, resolved_platform, resolved_period,
         tuple(value for value in FINDING_TYPES if value in requested_types),
         resolved_sort, resolved_direction, resolved_group, text, resolved_anomalies,
-        clean == "1", view, resolved_promotion,
+        clean == "1", view, resolved_promotion, resolved_source,
     )
 
 

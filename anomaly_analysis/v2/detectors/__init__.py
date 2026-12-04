@@ -19,6 +19,7 @@ ABSOLUTE_DETECTORS = (linear_feed, reactions_before_views, reactions_exceed_view
                       synchronous_rise, burst_plateau, bounded_reaction_burst, late_engagement,
                       engagement_regime, reaction_write_off, joint_cliff, reaction_stream,
                       night_reaction_stream, view_burst_response, view_packet, view_late_start)
+ABSOLUTE_PATTERNS: frozenset[int] = frozenset(detector.PATTERN for detector in ABSOLUTE_DETECTORS)
 NORM_RELATIVE_DETECTORS = (late_spike, gap_growth, reactions_catch_up, erv_outlier)
 # Репост: просмотры собственные (series.views_belong_to_source), но содержание
 # чужое, а нормы и поздний отклик строятся без репостов. Остаются проверки,
@@ -27,5 +28,5 @@ REPOST_DETECTORS = (linear_feed, burst_plateau, bounded_reaction_burst, reaction
                     reactions_exceed_views, engagement_regime, reaction_write_off, joint_cliff, reaction_stream,
                     view_burst_response, view_packet, view_late_start)
 
-__all__ = ["ABSOLUTE_DETECTORS", "Detector", "DetectorContext", "NORM_RELATIVE_DETECTORS",
-           "REPOST_DETECTORS", "SiblingActivity"]
+__all__ = ["ABSOLUTE_DETECTORS", "ABSOLUTE_PATTERNS", "Detector", "DetectorContext",
+           "NORM_RELATIVE_DETECTORS", "REPOST_DETECTORS", "SiblingActivity"]

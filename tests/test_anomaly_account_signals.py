@@ -157,3 +157,112 @@ def _wall(account, covered):
 def test_a_wave_over_every_third_post_is_still_a_wave():
     (finding,) = [item for item in wave_findings(_wall(1, 33) + _wall(2, 0), TODAY) if item.account_id == UUID(int=1)]
     assert finding.metrics["viewsWithoutWaves"] < finding.metrics["viewsWithoutWaves"] + finding.metrics["views"]
+
+
+def test_tail_ledger_v8_records_14_to_30d_far_tail_and_reads_v7():
+    import json
+    from anomaly_analysis.v2.domain import Metric, PostSeries
+    from anomaly_analysis.v2.tail_ledger import VERSION, build_ledger
+
+    published = datetime(2026, 9, 1, 9, tzinfo=timezone.utc)
+    points = [(24 * HOUR, 1000, 30)]
+    views, reactions = 1200, 40
+    for day_age in range(4, 29):
+        views += 10
+        if 16 <= day_age <= 27:
+            reactions += 3 if day_age < 24 else 4  # 8 * 3 + 4 * 4 = 40
+        points.append((day_age * DAY, views, reactions))
+    series = PostSeries(
+        UUID(int=1), UUID(int=2), "max", published, False,
+        tuple(published + timedelta(seconds=age) for age, _, _ in points),
+        {Metric.VIEWS: tuple(v for _, v, _ in points), Metric.REACTIONS: tuple(r for _, _, r in points)},
+    )
+    ledger = build_ledger(series)
+    assert VERSION == 8
+    assert ledger.far_start is not None and ledger.far_end is not None
+    assert ledger.far_start.age == 14 * DAY and ledger.far_end.age == 28 * DAY
+    dv = ledger.far_end.views - ledger.far_start.views
+    assert ledger.far_late == (dv, 40)
+    far_growth_keys = [day for day in ledger.growth if day >= "2026-09-16"]
+    assert far_growth_keys and sum(ledger.growth[day] for day in far_growth_keys) == 40
+    assert any(day >= "2026-09-25" for day in ledger.covered)
+
+    payload = ledger.payload()
+    assert payload["v"] == 8 and "farStart" in payload and "farEnd" in payload
+    assert ledger_from_payload(payload) == ledger
+
+    # Compactness: omitting farStart/farEnd when None keeps average payload <= 500 bytes/post.
+    young_points = points[:11]  # up to age 13d -> no far window
+    young = PostSeries(
+        UUID(int=3), UUID(int=2), "max", published, False,
+        tuple(published + timedelta(seconds=age) for age, _, _ in young_points),
+        {Metric.VIEWS: tuple(v for _, v, _ in young_points), Metric.REACTIONS: tuple(r for _, _, r in young_points)},
+    )
+    young_payload = build_ledger(young).payload()
+    assert "farStart" not in young_payload and "farEnd" not in young_payload
+    avg_bytes = (len(json.dumps(payload, separators=(",", ":")))
+                 + len(json.dumps(young_payload, separators=(",", ":")))) / 2
+    assert avg_bytes <= 500
+
+    # Backward compatibility with v3..v7 payloads.
+    for old_v in (3, 4, 5, 6, 7):
+        legacy = {key: value for key, value in payload.items() if key not in ("farStart", "farEnd")}
+        legacy["v"] = old_v
+        if old_v < 7:
+            legacy.pop("c72", None)
+            legacy.pop("burst", None)
+        if old_v < 4:
+            legacy.pop("hours", None)
+        restored = ledger_from_payload(legacy)
+        assert restored is not None
+        assert restored.far_start is None and restored.far_end is None and restored.far_late is None
+
+
+def test_account_tail_detects_persistent_14_to_30d_far_tail():
+    from anomaly_analysis.v2.account_tail import PostLedger, profiles, window_end
+
+    computed_for = date(2026, 10, 5)
+    end = window_end(computed_for)
+
+    def make_posts(account: int, *, far_reactions: int, active_days_count: int = 8) -> list[PostLedger]:
+        items = []
+        # 26 daily posts across ages 4..29d; ages 17..29d have eligible 14-30d far windows.
+        active_dates = {(end - timedelta(days=offset)).date().isoformat()
+                        for offset in range(1, active_days_count * 2 + 1, 2)}
+        for age in range(4, 30):
+            published = end - timedelta(days=age)
+            covered = tuple((published + timedelta(days=offset)).date().isoformat()
+                            for offset in range(5, min(age, 30))
+                            if published + timedelta(days=offset + 1) <= end)
+            has_far = age >= 17
+            far_start = Point(14 * DAY, 1200, 32) if has_far else None
+            far_end = Point(min(age, 29) * DAY, 1300, 32 + far_reactions) if has_far else None
+            growth = {day: 2 for day in covered if day in active_dates and (
+                datetime.fromisoformat(day).date() >= (published + timedelta(days=14)).date()
+            )}
+            ledger = TailLedger(
+                Point(DAY, 1000, 30), Point(4 * DAY, 1100, 31), Point(min(age, 14) * DAY, 1200, 32),
+                covered=covered, growth=growth, far_start=far_start, far_end=far_end,
+            )
+            items.append(PostLedger(UUID(int=account * 1000 + age), UUID(int=account), "max", published, ledger))
+        return items
+
+    posts: list[PostLedger] = []
+    accounts: dict[UUID, str] = {}
+    for acc in range(1, 21):
+        accounts[UUID(int=acc)] = "max"
+        posts += make_posts(acc, far_reactions=1 + acc % 2, active_days_count=1)
+    accounts[UUID(int=99)] = "max"
+    posts += make_posts(99, far_reactions=30, active_days_count=8)
+
+    result = {item.account_id: item for item in profiles(posts, accounts, computed_for)}
+    assert all(result[UUID(int=acc)].status == 0 for acc in range(1, 21))
+
+    target = result[UUID(int=99)]
+    assert target.status == 2
+    assert target.metrics["ratio"] < target.metrics["cohort"]["threshold"]
+    far = target.metrics["farTail"]
+    assert far["posts"] == 13 and far["lateReactions"] == 390 and far["lateViews"] == 1300
+    assert far["ratio"] >= far["cohort"]["threshold"]
+    assert far["farLateShare"] == round(390 / (13 * 62), 4)
+    assert far["cohort"]["accounts"] == 21 and far["cohort"]["rank"] == 1.0

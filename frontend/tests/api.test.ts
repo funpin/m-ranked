@@ -167,15 +167,22 @@ test("findings client sends every dimension and bounds the limit", async () => {
   assert.equal(url.searchParams.has("promotion"), false);
 
   await client.anomalousFindings({
-    view: "anomalous", clean: true, promotion: "only", mode: "all", institution: null, platform: "vk", period: "7d", types: [],
-    sort: "anomaly_share", direction: "desc", group: "none", q: "", anomalies: "exclude",
+    view: "anomalous", clean: true, promotion: "only", source: "account_pattern", mode: "all", institution: null, platform: "vk", period: "7d", types: [],
+    sort: "discounted_reactions_share", direction: "desc", group: "none", q: "", anomalies: "exclude",
   });
   const anomalous = new URL(seenUrl);
   assert.equal(anomalous.pathname, "/api/v1/findings/anomalous");
   assert.equal(anomalous.searchParams.get("clean"), "1");
   assert.equal(anomalous.searchParams.get("promotion"), "only");
-  assert.equal(anomalous.searchParams.get("sort"), "anomaly_share");
+  assert.equal(anomalous.searchParams.get("source"), "account_pattern");
+  assert.equal(anomalous.searchParams.get("sort"), "discounted_reactions_share");
   assert.equal(anomalous.searchParams.has("anomalies"), false);
+
+  await client.anomalousFindings({
+    view: "anomalous", clean: false, promotion: "all", source: "all", mode: "all", institution: null, platform: "vk", period: "7d", types: [],
+    sort: "anomaly", direction: "desc", group: "none", q: "", anomalies: "exclude",
+  });
+  assert.equal(new URL(seenUrl).searchParams.has("source"), false);
 });
 
 test("ETag cache enforces byte budget and LRU eviction", async () => {

@@ -1,5 +1,5 @@
 {
-  "sourceSha256": "ef71371156fc62bc94ee23f6d7bce1651693f160784455aedd41c5fa4e248c71",
+  "sourceSha256": "00d118068f7d00582221b637fba801c0c38984b6dd22aa25b8fe73ac77b8e420",
   "version": "1.0.0",
   "operations": [
     {
@@ -467,6 +467,10 @@
           "type": "object[]"
         },
         {
+          "name": "promotion",
+          "type": "object | null"
+        },
+        {
           "name": "methodologyVersion",
           "type": "string"
         },
@@ -895,6 +899,7 @@
           "required": false,
           "type": "string",
           "enum": [
+            "strong_lift",
             "interaction_index",
             "view_index",
             "comment_index",
@@ -904,7 +909,7 @@
             "erv24",
             "published_at"
           ],
-          "default": "interaction_index"
+          "default": "strong_lift"
         },
         {
           "name": "direction",
@@ -1087,7 +1092,7 @@
     {
       "operationId": "getAnomalousFindings",
       "path": "/api/v1/findings/anomalous",
-      "summary": "Rank publications with a pronounced anomaly by the size of their unusual growth",
+      "summary": "Rank publications with unusual activity by estimated episode volume or account patterns",
       "parameters": [
         {
           "name": "mode",
@@ -1146,6 +1151,9 @@
           "type": "string",
           "enum": [
             "anomaly",
+            "discounted_reactions",
+            "discounted_reactions_share",
+            "discounted_views",
             "anomaly_share",
             "anomaly_volume",
             "published_at"
@@ -1200,6 +1208,18 @@
             "all",
             "only",
             "hide"
+          ],
+          "default": "all"
+        },
+        {
+          "name": "source",
+          "in": "query",
+          "required": false,
+          "type": "string",
+          "enum": [
+            "all",
+            "post",
+            "account_pattern"
           ],
           "default": "all"
         },
@@ -1263,6 +1283,10 @@
         },
         {
           "name": "promotion",
+          "type": "string"
+        },
+        {
+          "name": "source",
           "type": "string"
         },
         {

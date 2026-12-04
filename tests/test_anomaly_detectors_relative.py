@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import re
 import time
+from uuid import UUID
 
 import numpy as np
 import pytest
@@ -12,8 +13,8 @@ import pytest
 from anomaly_analysis.v2.detectors import (
     NORM_RELATIVE_DETECTORS, DetectorContext, erv_outlier, gap_growth, late_spike, reactions_catch_up,
 )
-from anomaly_analysis.v2.levels import _context
-from anomaly_analysis.v2.domain import Metric
+from anomaly_analysis.v2.levels import _context, run_detectors
+from anomaly_analysis.v2.domain import Metric, PostSeries
 from anomaly_analysis.v2.series import (
     AGE_BAND_EDGES, CollectionCadence, counter_estimate_at, engagement_estimate_at, prepare,
 )
@@ -206,3 +207,97 @@ def test_erv_falls_back_to_the_last_measurable_age():
     norm = replace(context.norm, cells={**context.norm.cells, ("erv", 1): cell})
     (sign,) = erv_outlier.detect(longer_prepared, replace(context, norm=norm))
     assert sign.render["band"] == 0 and sign.render["z"] >= erv_outlier.MIN_Z
+
+
+def test_late_spike_ignores_first_24h_absolute_pack_in_early_fit():
+    published = datetime(2026, 10, 5, 9, 0, tzinfo=timezone.utc)
+    observed, views, reactions = [], [], []
+    v = r = 0.0
+    for minute in range(5, 48 * 60 + 1, 5):
+        age_h = (minute - 1) / 60
+        v_rate = 1000.0 * (1 + age_h / 2.0) ** -1.2
+        r_rate = 25.0 * (1 + age_h / 2.0) ** -1.2
+        if 8.0 <= age_h < 18.0:
+            # +200 reaction pack in first 24h; without exclusion this inflates early_fit and hides the 36h spike.
+            r_rate += 20.0
+        elif 36.0 <= age_h < 38.0:
+            # Second +150 reaction spike after 24h.
+            r_rate += 75.0
+        v += v_rate * 5 / 60
+        r += r_rate * 5 / 60
+        observed.append(published + timedelta(minutes=minute))
+        views.append(int(round(v)))
+        reactions.append(int(round(r)))
+    series = PostSeries(UUID(int=205), UUID(int=305), "telegram", published, False, tuple(observed),
+                        {Metric.VIEWS: tuple(views), Metric.REACTIONS: tuple(reactions)})
+    prepared = prepare(series, observed[-1], CollectionCadence())
+    assert not late_spike.detect(prepared, DetectorContext("telegram"))
+    context = DetectorContext("telegram")
+    signs, _ = run_detectors(prepared, context)
+    assert Metric.REACTIONS in context.excluded_early_spans
+    late_signs = [sign for sign in signs if sign.pattern == late_spike.PATTERN and sign.metric is Metric.REACTIONS]
+    assert late_signs and any((sign.interval.start - published).total_seconds() >= 35 * 3600 for sign in late_signs)
+
+    # Also verify short +200 burst at t=2h is excluded from early_fit and t=36h +150 spike still fires.
+    obs2, v2, r2 = [], [], []
+    v = r = 0.0
+    for minute in range(5, 48 * 60 + 1, 5):
+        age_h = (minute - 1) / 60
+        v_rate = 1000.0 * (1 + age_h / 2.0) ** -1.2
+        r_rate = 25.0 * (1 + age_h / 2.0) ** -1.2
+        if 2.0 <= age_h < 2.5:
+            r_rate += 400.0
+        elif 36.0 <= age_h < 38.0:
+            r_rate += 75.0
+        v += v_rate * 5 / 60
+        r += r_rate * 5 / 60
+        obs2.append(published + timedelta(minutes=minute))
+        v2.append(int(round(v)))
+        r2.append(int(round(r)))
+    series2 = PostSeries(UUID(int=206), UUID(int=306), "telegram", published, False, tuple(obs2),
+                         {Metric.VIEWS: tuple(v2), Metric.REACTIONS: tuple(r2)})
+    prep2 = prepare(series2, obs2[-1], CollectionCadence())
+    ctx2 = DetectorContext("telegram")
+    signs2, _ = run_detectors(prep2, ctx2)
+    assert Metric.REACTIONS in ctx2.excluded_early_spans
+    assert any(span[0] <= 2.5 * 3600 and span[1] >= 2.0 * 3600 for span in ctx2.excluded_early_spans[Metric.REACTIONS])
+    assert any(s.pattern == late_spike.PATTERN and s.metric is Metric.REACTIONS
+               and (s.interval.start - published).total_seconds() >= 35 * 3600 for s in signs2)
+
+    # When exclusions leave fewer than 6 clean hours, early_fit falls back cleanly instead of returning None.
+    too_wide = DetectorContext("telegram", excluded_early_spans={Metric.REACTIONS: ((0.0, 20 * 3600.0),)})
+    assert too_wide.early_fit(prep2, Metric.REACTIONS) is not None
+
+
+def test_early_fit_keeps_late_half_when_span_covers_second_12h():
+    published = datetime(2026, 10, 5, 9, 0, tzinfo=timezone.utc)
+    observed, views, reactions = [], [], []
+    v = r = 0.0
+    for minute in range(5, 48 * 60 + 1, 5):
+        age_h = (minute - 1) / 60
+        if age_h < 12.0:
+            v_rate = 1200.0 * (1 + age_h / 2.0) ** -1.35
+        elif age_h < 30.0:
+            # Moderate constant rate after 12h: clips [12h, 24h] into excluded_early_spans.
+            v_rate = 140.0
+        else:
+            v_rate = 25.0
+        r_rate = 0.015 * v_rate
+        v += v_rate * 5 / 60
+        r += r_rate * 5 / 60
+        observed.append(published + timedelta(minutes=minute))
+        views.append(int(round(v)))
+        reactions.append(int(round(r)))
+    series = PostSeries(UUID(int=207), UUID(int=307), "vk", published, False, tuple(observed),
+                        {Metric.VIEWS: tuple(views), Metric.REACTIONS: tuple(reactions)})
+    prepared = prepare(series, observed[-1], CollectionCadence())
+    full_fit = DetectorContext("vk").early_fit(prepared, Metric.VIEWS)
+    clipped_fit = DetectorContext(
+        "vk", excluded_early_spans={Metric.VIEWS: ((12 * 3600.0, 24 * 3600.0),)},
+    ).early_fit(prepared, Metric.VIEWS)
+    assert full_fit is not None and clipped_fit is not None
+    # Without 12-24h cells, excluding >=12h must fall back to full 24h instead of fitting on [0, 12h] alone.
+    assert clipped_fit.decay.a == pytest.approx(full_fit.decay.a)
+    assert clipped_fit.decay.b == pytest.approx(full_fit.decay.b)
+    assert clipped_fit.decay.c == pytest.approx(full_fit.decay.c)
+    assert clipped_fit.sigma_model == pytest.approx(full_fit.sigma_model)
