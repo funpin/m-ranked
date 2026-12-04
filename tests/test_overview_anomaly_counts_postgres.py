@@ -142,7 +142,7 @@ def test_counts_follow_platform_period_and_effective_publication_level(connectio
     # The account join may repeat a card row; it must not multiply its counts.
     for row in selected:
         assert (row["anomaly_level2_count"],row["anomaly_level3_count"]) == expected
-        assert overview_row(row,[],1)["anomalyCounts"] == {"level2":expected[0],"level3":expected[1]}
+        assert overview_row(row,[],1)["anomalyCounts"] == {"level2":expected[0],"level3":expected[1],"accountFindings":0}
 
 
 @pytest.mark.parametrize("platform", ["all", "telegram", "vk", "max", "rutube"])
