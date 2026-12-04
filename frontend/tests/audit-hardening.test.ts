@@ -4,7 +4,6 @@ import test from "node:test";
 import { SIGNAL_LEGEND } from "../lib/anomaly";
 import { KNOWN_PLATFORMS } from "../lib/landing";
 import { ARTICLES } from "../lib/methodology";
-import { formatRemovedShare } from "../lib/rating";
 import { safeExternalUrl } from "../lib/safe-url";
 
 test("safeExternalUrl allows only explicit HTTP(S) URLs and rejects active schemes", () => {
@@ -20,13 +19,16 @@ test("safeExternalUrl allows only explicit HTTP(S) URLs and rejects active schem
   }
 });
 
-test("formatRemovedShare shows <1 % for small non-zero removals instead of hiding them", () => {
-  assert.equal(formatRemovedShare(0, 1000), null);
-  assert.equal(formatRemovedShare(10, 0), null);
-  assert.equal(formatRemovedShare(2, 1000), "<1 %");
-  assert.equal(formatRemovedShare(4, 1000), "<1 %");
-  assert.equal(formatRemovedShare(5, 1000), "1 %");
-  assert.equal(formatRemovedShare(250, 1000), "25 %");
+test("methodology articles stay synchronized with rating and findings sections", () => {
+  const ratingDoc = readFileSync(new URL("../content/methodology/rating-forecast.mdx", import.meta.url), "utf8");
+  const comparisonDoc = readFileSync(new URL("../content/methodology/comparison.mdx", import.meta.url), "utf8");
+  const aboutDoc = readFileSync(new URL("../content/methodology/about.mdx", import.meta.url), "utf8");
+  const findingsDoc = readFileSync(new URL("../content/methodology/findings.mdx", import.meta.url), "utf8");
+  assert.doesNotMatch(ratingDoc, /М-Рейтинг без накрутки/);
+  assert.doesNotMatch(comparisonDoc, /без замеренной накрутки/);
+  assert.match(aboutDoc, /\[Рейтинг\]\(\/rating\)/);
+  assert.match(aboutDoc, /\[Наш рейтинг\]\(\/rating\/own\)/);
+  assert.match(findingsDoc, /view_index/);
 });
 
 test("landing platform metrics and methodology signal count stay aligned with backend capabilities", () => {
