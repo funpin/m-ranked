@@ -93,14 +93,17 @@ class World:
             if has_state:
                 effective = 0 if level is None else level
                 analyzed = published_at + timedelta(hours=30)
+                discounted_reactions = max(episode_reactions or 0, account_discounted_reactions or 0) or None
+                discounted_views_full = max(episode_views or 0, discounted_views or 0) or None
                 connection.execute("""
                     INSERT INTO analytics.post_anomaly_state(
                       publication_id,published_at,level,analyzed_at,next_due_at,signals,
                       episode_reactions,episode_views,account_discounted_reactions,discounted_views,
-                      promotion_kind,promotion_meta)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                      discounted_reactions,discounted_views_full,promotion_kind,promotion_meta)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (publication, published_at, effective, analyzed, analyzed, Jsonb(signals or []),
                      episode_reactions, episode_views, account_discounted_reactions, discounted_views,
+                     discounted_reactions, discounted_views_full,
                      promotion_kind, Jsonb(promotion_meta) if promotion_meta is not None else None))
                 if recheck_to is not None:
                     connection.execute("""

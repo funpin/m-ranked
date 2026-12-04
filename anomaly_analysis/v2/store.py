@@ -647,10 +647,12 @@ class PostgresAnomalyStore:
                            analyzed_points, last_point_observed_at, norm_version_id,
                            detector_versions, next_due_at, frozen, error_code, attempts,
                            lag_seconds, tail_ledger, tail_ledger_version,
-                           episode_reactions, episode_views, promotion_kind, promotion_meta,
+                           episode_reactions, episode_views,
+                           discounted_reactions, discounted_views_full,
+                           promotion_kind, promotion_meta,
                            updated_at)
                        VALUES (%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s::jsonb,%s,%s,NULL,0,%s,
-                               %s::jsonb,%s,%s,%s,%s,%s::jsonb,transaction_timestamp())
+                               %s::jsonb,%s,%s,%s,NULLIF(%s,0),NULLIF(%s,0),%s,%s::jsonb,transaction_timestamp())
                        ON CONFLICT (publication_id) DO UPDATE SET
                            published_at=excluded.published_at, level=excluded.level,
                            signals=excluded.signals, quality=excluded.quality,
@@ -664,6 +666,14 @@ class PostgresAnomalyStore:
                            tail_ledger_version=coalesce(excluded.tail_ledger_version, state.tail_ledger_version),
                            episode_reactions=excluded.episode_reactions,
                            episode_views=excluded.episode_views,
+                           discounted_reactions=NULLIF(GREATEST(
+                               COALESCE(excluded.episode_reactions, 0),
+                               COALESCE(state.account_discounted_reactions, 0)
+                           ), 0),
+                           discounted_views_full=NULLIF(GREATEST(
+                               COALESCE(excluded.episode_views, 0),
+                               COALESCE(state.discounted_views, 0)
+                           ), 0),
                            promotion_kind=excluded.promotion_kind,
                            promotion_meta=excluded.promotion_meta,
                            updated_at=excluded.updated_at""",
@@ -673,7 +683,8 @@ class PostgresAnomalyStore:
                      item.next_due_at, item.frozen, item.lag_seconds,
                      None if item.tail_ledger is None else _json(item.tail_ledger),
                      None if item.tail_ledger is None else TAIL_LEDGER_VERSION,
-                     episode_reactions, episode_views, promotion_kind, promotion_meta))
+                     episode_reactions, episode_views, episode_reactions, episode_views,
+                     promotion_kind, promotion_meta))
                 keys = frozenset((sign.pattern, sign.metric.value) for sign in verdict.signs)
                 kind = change_kind(before, int(verdict.level), keys)
                 if kind is None:
@@ -928,26 +939,47 @@ class PostgresAnomalyStore:
 
     def write_view_discounts(self, discounts: Mapping[UUID, int | None]) -> None:
         """Просмотры вне суммы «без волн и всплесков»; пишутся только изменившиеся значения."""
+        if not discounts:
+            return
+        views = [None if not value else int(value) for value in discounts.values()]
         with self._factory() as connection:
             connection.execute(
-                """UPDATE analytics.post_anomaly_state state SET discounted_views = wanted.views
+                """UPDATE analytics.post_anomaly_state state
+                      SET discounted_views = wanted.views,
+                          discounted_views_full = NULLIF(GREATEST(
+                              COALESCE(state.episode_views, 0),
+                              COALESCE(wanted.views, 0)
+                          ), 0)
                      FROM unnest(%s::uuid[], %s::integer[]) AS wanted(publication_id, views)
                     WHERE state.publication_id = wanted.publication_id
-                      AND state.discounted_views IS DISTINCT FROM wanted.views""",
-                (list(discounts), list(discounts.values())))
+                      AND (state.discounted_views IS DISTINCT FROM wanted.views
+                           OR state.discounted_views_full IS DISTINCT FROM NULLIF(GREATEST(
+                               COALESCE(state.episode_views, 0),
+                               COALESCE(wanted.views, 0)
+                           ), 0))""",
+                (list(discounts), views))
 
     def write_account_reaction_discounts(self, discounts: Mapping[UUID, int | None]) -> None:
         """Реакции по устойчивой схеме аккаунта; пишутся только изменившиеся значения."""
         if not discounts:
             return
+        reactions = [None if not value else int(value) for value in discounts.values()]
         with self._factory() as connection:
             connection.execute(
                 """UPDATE analytics.post_anomaly_state state
-                      SET account_discounted_reactions = wanted.reactions
+                      SET account_discounted_reactions = wanted.reactions,
+                          discounted_reactions = NULLIF(GREATEST(
+                              COALESCE(state.episode_reactions, 0),
+                              COALESCE(wanted.reactions, 0)
+                          ), 0)
                      FROM unnest(%s::uuid[], %s::integer[]) AS wanted(publication_id, reactions)
                     WHERE state.publication_id = wanted.publication_id
-                      AND state.account_discounted_reactions IS DISTINCT FROM wanted.reactions""",
-                (list(discounts), list(discounts.values())))
+                      AND (state.account_discounted_reactions IS DISTINCT FROM wanted.reactions
+                           OR state.discounted_reactions IS DISTINCT FROM NULLIF(GREATEST(
+                               COALESCE(state.episode_reactions, 0),
+                               COALESCE(wanted.reactions, 0)
+                           ), 0))""",
+                (list(discounts), reactions))
 
     def read_mechanical_finding_accounts(self) -> tuple[dict[UUID, frozenset[str]], frozenset[UUID]]:
         """Устойчивые находки аккаунтов (status = 2) и аккаунты с organized_response (status >= 1)."""

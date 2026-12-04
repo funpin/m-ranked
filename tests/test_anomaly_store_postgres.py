@@ -485,7 +485,7 @@ def test_worker_and_nightly_discounts_do_not_clobber_each_other(databases):
         "promotion_meta": None,
     }
 
-    store.write_account_reaction_discounts({target.publication_id: None})
+    store.write_account_reaction_discounts({target.publication_id: 0})
     store.write_view_discounts({target.publication_id: None})
     assert read_row() == {
         "episode_reactions": None,
@@ -497,6 +497,30 @@ def test_worker_and_nightly_discounts_do_not_clobber_each_other(databases):
         "promotion_kind": None,
         "promotion_meta": None,
     }
+
+    # Строка до бэкфилла: discounted_views = 1200 при пустом discounted_views_full.
+    # Повторный write_view_discounts с тем же 1200 обязан дозаполнить discounted_views_full.
+    with _admin(databases["admin"]) as connection:
+        connection.execute(
+            "UPDATE analytics.post_anomaly_state SET discounted_views = 1200, discounted_views_full = NULL "
+            "WHERE publication_id = %s",
+            (target.publication_id,),
+        )
+    store.write_view_discounts({target.publication_id: 1200})
+    assert read_row()["discounted_views_full"] == 1200
+
+    # Проверка, что CHECK-ограничения 0099 провалидированы и не остались NOT VALID.
+    with _admin(databases["admin"]) as connection:
+        unvalidated = connection.execute(
+            """SELECT conname FROM pg_constraint
+                WHERE conrelid = 'analytics.post_anomaly_state'::regclass
+                  AND contype = 'c' AND NOT convalidated
+                  AND conname LIKE 'post_anomaly_state_%'""",
+        ).fetchall()
+        names = {row["conname"] for row in unvalidated}
+    assert "post_anomaly_state_discounted_reactions_check" not in names
+    assert "post_anomaly_state_discounted_views_full_check" not in names
+    assert "post_anomaly_state_promotion_kind_check" not in names
 
 
 def test_read_mechanical_finding_accounts_includes_organized_response(databases):
