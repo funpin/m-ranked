@@ -235,14 +235,15 @@ def _gradual_grids(data) -> list[tuple[timedelta, np.ndarray, np.ndarray, np.nda
     return grids
 
 
-def _views_on_edges(prepared: PreparedSeries, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+def _views_on_edges(prepared: PreparedSeries, edges: np.ndarray) -> tuple[np.ndarray | None, np.ndarray] | None:
+    """View edge cumulative series (None when rounded — use growth_bounds) and cell validity."""
     if views_ratio_unreliable(prepared.series):
         return None
-    views = (prepared.bounded_views.data if prepared.bounded_views is not None
-             else prepared.metrics.get(Metric.VIEWS))
+    bounded = prepared.bounded_views
+    views = bounded.data if bounded is not None else prepared.metrics.get(Metric.VIEWS)
     if views is None or not views.ages.size:
         return None
-    v_cum = np.interp(edges, views.ages, views.values)
+    v_cum = None if bounded is not None else np.interp(edges, views.ages, views.values)
     cell_ok = (edges[:-1] >= views.ages[0]) & (edges[1:] <= views.ages[-1])
     for gap in views.gaps:
         cell_ok &= ~((edges[:-1] < gap.end_age) & (edges[1:] > gap.start_age))
@@ -252,11 +253,32 @@ def _views_on_edges(prepared: PreparedSeries, edges: np.ndarray) -> tuple[np.nda
     return v_cum, cell_ok
 
 
+def _view_growth(edges: np.ndarray, bounded, v_cum: np.ndarray | None,
+                 start: int, stop: int) -> tuple[float, float] | None:
+    """Conservative view growth interval [low, high] over [edges[start], edges[stop]]."""
+    if bounded is not None:
+        return growth_bounds(bounded, float(edges[start]), float(edges[stop]))
+    if v_cum is None:
+        return None
+    delta = max(0.0, float(v_cum[stop] - v_cum[start]))
+    return delta, delta
+
+
+def _cliff_explained_by_views(r_in: float, r_after: float, v_in: float, v_after: float) -> bool:
+    """True when proportional view decay can account for the daytime reaction cliff."""
+    erv_in = r_in / v_in
+    erv_after = max(r_after, 0.5) / v_after
+    p_cliff = float(binom.cdf(round(r_after), round(r_in + r_after), v_after / (v_in + v_after)))
+    return (erv_in < GRADUAL_CLIFF_ERV_DROP * erv_after
+            or -math.log10(max(p_cliff, 1e-300)) < GRADUAL_CLIFF_SURPRISE)
+
+
 def _gradual_reactions(prepared: PreparedSeries, context: DetectorContext) -> Sign | None:
     data = prepared.metrics.get(Metric.REACTIONS)
     if data is None or data.source_counter:
         return None
     offset = context.audience_offset
+    bounded = prepared.bounded_views
     published = prepared.series.published_at.timestamp()
     day_hours = np.fromiter(ACTIVE_HOURS_AUDIENCE, dtype=np.int64)
     quiet_hours = np.fromiter(QUIET_AUDIENCE_HOURS, dtype=np.int64)
@@ -326,31 +348,37 @@ def _gradual_reactions(prepared: PreparedSeries, context: DetectorContext) -> Si
                         a_end += 1
                     after_rate = float(rates[e:a_end].mean())
                     cliff_ratio = m / max(after_rate, 1.0)
-                    if (cliff_ratio >= GRADUAL_CLIFF_L2 and v_cum is not None and v_bad is not None
-                            and v_bad[a_end] == v_bad[b]):
-                        v_in = float(v_cum[e] - v_cum[b])
-                        v_after = float(v_cum[a_end] - v_cum[e])
+                    if cliff_ratio >= GRADUAL_CLIFF_L2 and v_bad is not None and v_bad[a_end] == v_bad[b]:
+                        in_bounds = _view_growth(edges, bounded, v_cum, b, e)
+                        after_bounds = _view_growth(edges, bounded, v_cum, e, a_end)
                         r_after = max(0.0, float(cum[a_end] - cum[e]))
-                        if v_in > 0 and v_after >= 10:
-                            erv_in = float(delta[k]) / v_in
-                            erv_after = max(r_after, 0.5) / v_after
-                            p_cliff = float(binom.cdf(round(r_after), round(float(delta[k]) + r_after),
-                                                      v_after / (v_in + v_after)))
-                            if (erv_in < GRADUAL_CLIFF_ERV_DROP * erv_after
-                                    or -math.log10(max(p_cliff, 1e-300)) < GRADUAL_CLIFF_SURPRISE):
+                        if in_bounds is None or after_bounds is None:
+                            if bounded is not None:
+                                cliff_ratio = 0.0
+                        else:
+                            v_in = in_bounds[1]
+                            v_after_low, v_after_high = after_bounds
+                            if v_in > 0 and v_after_low >= 10:
+                                if _cliff_explained_by_views(float(delta[k]), r_after, v_in, v_after_low):
+                                    cliff_ratio = 0.0
+                            elif bounded is not None and v_after_high >= 10:
+                                # Rounding corridor straddles v_after >= 10 (e.g. a "1.2K" plateau):
+                                # ERV drop across [b, e] vs [e, a_end] cannot be verified.
                                 cliff_ratio = 0.0
                 erv_rising = False
-                if v_cum is not None and v_bad is not None and v_bad[e] == v_bad[b]:
-                    v_first = float(v_cum[b + third] - v_cum[b])
-                    v_last = float(v_cum[e] - v_cum[e - third])
+                if v_bad is not None and v_bad[e] == v_bad[b]:
+                    first_bounds = _view_growth(edges, bounded, v_cum, b, b + third)
+                    last_bounds = _view_growth(edges, bounded, v_cum, e - third, e)
                     r_first = float(cum[b + third] - cum[b])
                     r_last = float(cum[e] - cum[e - third])
-                    if (v_first > 0 and v_last > 0 and v_last <= GRADUAL_MIN_VIEWS_DROP * v_first
-                            and r_first + r_last > 0
-                            and (r_last / v_last) >= GRADUAL_MIN_ERV_RISE * (r_first / v_first)):
-                        p_val = float(binom.sf(max(0, round(r_last) - 1), round(r_first + r_last),
-                                               v_last / (v_first + v_last)))
-                        erv_rising = -math.log10(max(p_val, 1e-300)) >= GRADUAL_MIN_ERV_SURPRISE
+                    if first_bounds is not None and last_bounds is not None:
+                        v_first, v_last = first_bounds[0], last_bounds[1]
+                        if (v_first > 0 and v_last > 0 and v_last <= GRADUAL_MIN_VIEWS_DROP * v_first
+                                and r_first + r_last > 0
+                                and (r_last / v_last) >= GRADUAL_MIN_ERV_RISE * (r_first / v_first)):
+                            p_val = float(binom.sf(max(0, round(r_last) - 1), round(r_first + r_last),
+                                                   v_last / (v_first + v_last)))
+                            erv_rising = -math.log10(max(p_val, 1e-300)) >= GRADUAL_MIN_ERV_SURPRISE
                 if cliff_ratio >= GRADUAL_CLIFF_L3 or (through_quiet and (cliff_ratio >= GRADUAL_CLIFF_L2 or erv_rising)):
                     strength, confirmed = GRADUAL_STRENGTH_L3, True
                 elif cliff_ratio >= GRADUAL_CLIFF_L2 or erv_rising:
@@ -840,16 +868,24 @@ def _view_feed_decoupled(prepared: PreparedSeries, start_age: float, end_age: fl
         return False
     r_in = max(0.0, float(np.interp(end_age, reactions.ages, reactions.values)
                           - np.interp(start_age, reactions.ages, reactions.values)))
-    v_in = max(0.0, float(np.interp(end_age, views.ages, views.values)
-                          - np.interp(start_age, views.ages, views.values)))
-    if v_in <= 0:
-        return False
+    if bounded is not None:
+        growth = growth_bounds(bounded, start_age, end_age)
+        if growth is None or growth[0] <= 0:
+            return False
+        v_in = growth[0]
+        v_out_low = max(0.0, float(bounded.low[-1]) - growth[1])
+        v_out_high = max(0.0, float(bounded.high[-1]) - v_in)
+    else:
+        v_in = max(0.0, float(np.interp(end_age, views.ages, views.values)
+                              - np.interp(start_age, views.ages, views.values)))
+        if v_in <= 0:
+            return False
+        v_out_low = v_out_high = max(0.0, float(views.values[-1]) - v_in)
     if r_in <= 0:
         return True
     r_out = max(0.0, float(reactions.values[-1]) - r_in)
-    v_out = max(0.0, float(views.values[-1]) - v_in)
-    if v_out >= 100 and r_out >= 5:
-        out_rate = (r_out + 0.5) / (v_out + 1.0)
+    if v_out_low >= 100 and r_out >= 5:
+        out_rate = (r_out + 0.5) / (v_out_high + 1.0)
         return (r_in / v_in) <= DECOUPLED * out_rate
     return (r_in / v_in) <= 0.002
 

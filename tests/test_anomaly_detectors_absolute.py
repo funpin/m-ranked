@@ -263,3 +263,123 @@ def test_joint_night_linear_feed_not_suppressed_by_coupled_reactions():
     view_signs = [sign for sign in linear_feed.detect(prepared, DetectorContext("vk", audience_offset=0))
                   if sign.metric is Metric.VIEWS]
     assert view_signs and max(sign.strength for sign in view_signs) >= 0.7
+
+
+def _tg_display(value: int) -> int:
+    """Telegram display precision: 100-steps from 1.0K to 9.9K, then 3 significant digits."""
+    if value < 1000:
+        return value
+    unit = 100 if value < 10000 else 10 ** (len(str(value)) - 3)
+    return value // unit * unit
+
+
+def test_gradual_reactions_bounded_views_erv_rising_plateau_abstains():
+    # Honest Telegram post whose views grow monotonically (~17/h across 1h..7h) inside a "1.2K" plateau:
+    # 1.1K -> 1.2K in [b, b+third] and "1.2K" -> "1.3K" across the edge e=7h creates an artificial
+    # interpolation sliver unless growth_bounds corridors are checked.
+    published = datetime(2026, 10, 5, 19, 0, tzinfo=timezone.utc)  # 22:00 MSK (crosses quiet night)
+    observed, raw_views, reactions = [], [], []
+    v, r = 1179.0, 0.0
+    for minute in range(14, 16 * 60 + 1, 15):
+        v += 17.0 * 0.25
+        r_rate = 12.0 if minute <= 8 * 60 else 10.0
+        r += r_rate * 0.25
+        observed.append(published + timedelta(minutes=minute))
+        raw_views.append(int(v))
+        reactions.append(int(round(r)))
+    shown_views = tuple(_tg_display(val) for val in raw_views)
+    v_qualities = tuple("rounded" if val >= 1000 else "exact" for val in raw_views)
+    series = PostSeries(
+        UUID(int=114), UUID(int=214), "telegram", published, False, tuple(observed),
+        {Metric.VIEWS: shown_views, Metric.REACTIONS: tuple(reactions)},
+        qualities={Metric.VIEWS: v_qualities, Metric.REACTIONS: ("exact",) * len(observed)},
+    )
+    prepared = prepare(series, observed[-1], CollectionCadence())
+    assert prepared.bounded_views is not None
+    assert linear_feed._gradual_reactions(prepared, DetectorContext("telegram", audience_offset=0)) is None
+    assert assess(series, audience_offset=0).level <= Level.WEAK_SIGNAL
+
+    # Legitimate severe decay across Telegram rounding boundaries (1.1K -> 3.0K in first third,
+    # 3.1K -> 3.2K in last third) with steady 18/h reactions still passes worst-case bounds.
+    decay_obs, decay_raw_v, decay_r = [], [], []
+    v, r = 1050.0, 0.0
+    for minute in range(15, 16 * 60 + 1, 15):
+        age_h = (minute - 1) / 60
+        v_rate = 950.0 if age_h < 3.0 else (150.0 if age_h < 5.0 else 40.0)
+        r_rate = 2.0 if age_h < 1.0 else (18.0 if age_h < 7.0 else 12.0)
+        v += v_rate * 0.25
+        r += r_rate * 0.25
+        decay_obs.append(published + timedelta(minutes=minute))
+        decay_raw_v.append(int(round(v)))
+        decay_r.append(int(round(r)))
+    decay_series = PostSeries(
+        UUID(int=115), UUID(int=215), "telegram", published, False, tuple(decay_obs),
+        {Metric.VIEWS: tuple(_tg_display(val) for val in decay_raw_v), Metric.REACTIONS: tuple(decay_r)},
+        qualities={Metric.VIEWS: tuple("rounded" if val >= 1000 else "exact" for val in decay_raw_v),
+                   Metric.REACTIONS: ("exact",) * len(decay_obs)},
+    )
+    decay_prep = prepare(decay_series, decay_obs[-1], CollectionCadence())
+    assert decay_prep.bounded_views is not None
+    decay_sign = linear_feed._gradual_reactions(decay_prep, DetectorContext("telegram", audience_offset=None))
+    assert decay_sign is not None and decay_sign.pattern == 1 and 0.7 <= decay_sign.strength < 0.9
+
+
+def test_gradual_reactions_bounded_views_cliff_plateau_abstains_and_real_cliff_passes():
+    # Honest Telegram post: reactions cliff 15/h -> 2/h in active daytime while views stay on "1.2K"
+    # across [e, a_end] (1220 -> 1290). Must NOT skip ERV-drop verification because midpoint delta < 10.
+    published = datetime(2026, 10, 5, 7, 0, tzinfo=timezone.utc)  # 10:00 MSK
+    honest_obs, honest_v, honest_r = [], [], []
+    v, r = 0.0, 0.0
+    for minute in range(15, 16 * 60 + 1, 15):
+        age_h = (minute - 1) / 60
+        if age_h < 1.0:
+            v_rate, r_rate = 600.0, 4.0
+        elif age_h < 5.0:
+            v_rate, r_rate = 155.0, 15.0
+        else:
+            v_rate, r_rate = 15.0, 2.0
+        v += v_rate * 0.25
+        r += r_rate * 0.25
+        honest_obs.append(published + timedelta(minutes=minute))
+        honest_v.append(int(round(v)))
+        honest_r.append(int(round(r)))
+    honest_series = PostSeries(
+        UUID(int=116), UUID(int=216), "telegram", published, False, tuple(honest_obs),
+        {Metric.VIEWS: tuple(_tg_display(val) for val in honest_v), Metric.REACTIONS: tuple(honest_r)},
+        qualities={Metric.VIEWS: tuple("rounded" if val >= 1000 else "exact" for val in honest_v),
+                   Metric.REACTIONS: ("exact",) * len(honest_obs)},
+    )
+    honest_prep = prepare(honest_series, honest_obs[-1], CollectionCadence())
+    assert honest_prep.bounded_views is not None
+    assert linear_feed._gradual_reactions(honest_prep, DetectorContext("telegram", audience_offset=0)) is None
+    assert assess(honest_series, audience_offset=0).level <= Level.WEAK_SIGNAL
+
+    # Real pumped reaction cliff on rounded Telegram views where post keeps advancing (1.1K -> 2.1K -> 2.5K)
+    # still reaches Level 3 under conservative growth_bounds.
+    pumped_obs, pumped_v, pumped_r = [], [], []
+    v, r = 0.0, 0.0
+    for minute in range(15, 16 * 60 + 1, 15):
+        age_h = (minute - 1) / 60
+        if age_h < 1.0:
+            v_rate, r_rate = 1150.0, 2.0
+        elif age_h < 7.0:
+            v_rate, r_rate = 165.0, 18.0
+        else:
+            v_rate, r_rate = 180.0, 1.0
+        v += v_rate * 0.25
+        r += r_rate * 0.25
+        pumped_obs.append(published + timedelta(minutes=minute))
+        pumped_v.append(int(round(v)))
+        pumped_r.append(int(round(r)))
+    pumped_series = PostSeries(
+        UUID(int=117), UUID(int=217), "telegram", published, False, tuple(pumped_obs),
+        {Metric.VIEWS: tuple(_tg_display(val) for val in pumped_v), Metric.REACTIONS: tuple(pumped_r)},
+        qualities={Metric.VIEWS: tuple("rounded" if val >= 1000 else "exact" for val in pumped_v),
+                   Metric.REACTIONS: ("exact",) * len(pumped_obs)},
+    )
+    pumped_prep = prepare(pumped_series, pumped_obs[-1], CollectionCadence())
+    assert pumped_prep.bounded_views is not None
+    pumped_sign = linear_feed._gradual_reactions(pumped_prep, DetectorContext("telegram", audience_offset=0))
+    assert pumped_sign is not None and pumped_sign.strength >= 0.9
+    assert pumped_sign.render.get("plateauEvidence") == linear_feed.CONFIRMED_HOURLY_MODE
+    assert assess(pumped_series, audience_offset=0).level is Level.ARTIFICIAL_ACTIVITY_SIGNS
