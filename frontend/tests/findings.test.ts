@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  DEFAULT_FINDINGS_QUERY, findingBadge, findingsHrefQuery, formatIndex, normalizeFindingsQuery,
+  ANOMALOUS_SORT_OPTIONS, DEFAULT_FINDINGS_QUERY, FINDINGS_SORT_OPTIONS, FINDINGS_SOURCE_OPTIONS,
+  anomalousEstimateSummary, findingBadge, findingsHrefQuery, formatIndex, normalizeFindingsQuery,
   recallInstitution, rememberInstitution,
   findingIndex, isNewSince, periodRange, previousVisit, sortOptionsFor, viewHrefQuery, anomalyGrowthText, findingsPath, hasPersistentFindings,
 } from "../lib/findings";
 import type { Finding } from "../lib/types";
 
-test("findings defaults to all institutions, 7 days and interaction index", () => {
+test("findings defaults to all institutions, 7 days, strong_lift, and promotion=all", () => {
   assert.deepEqual(normalizeFindingsQuery({}), {
-    view: "above_norm", clean: false, promotion: "all",
+    view: "above_norm", clean: false, promotion: "all", source: "all",
     mode: "all", institution: null, platform: "all", period: "7d", types: [],
-    sort: "interaction_index", direction: "desc", group: "none", q: "",
+    sort: "strong_lift", direction: "desc", group: "none", q: "",
   });
+  assert.equal(FINDINGS_SORT_OPTIONS[0][0], "strong_lift");
 });
 
 test("institution list reuses the warmed default listing", () => {
@@ -20,21 +22,26 @@ test("institution list reuses the warmed default listing", () => {
   assert.deepEqual(DEFAULT_FINDINGS_QUERY, normalizeFindingsQuery({ period: "7d" }));
   assert.equal(DEFAULT_FINDINGS_QUERY.mode, "all");
   assert.equal(DEFAULT_FINDINGS_QUERY.group, "none");
+  assert.equal(DEFAULT_FINDINGS_QUERY.promotion, "all");
+  assert.equal(DEFAULT_FINDINGS_QUERY.source, "all");
 });
 
-test("findings normalizes unknown values instead of failing", () => {
+test("findings normalizes unknown and legacy values instead of failing", () => {
   const query = normalizeFindingsQuery({
     mode: "institution", institution: "abc", period: "3h", types: ["gif", "video", "photo", "video"],
-    sort: "erv", direction: "up", group: "platform", q: "  мгу ",
+    sort: "erv", direction: "up", group: "platform", q: "  мгу ", source: "post",
   });
   assert.equal(query.mode, "all");
   assert.equal(query.institution, null);
   assert.equal(query.period, "7d");
   assert.deepEqual(query.types, ["photo", "video"]);
-  assert.equal(query.sort, "interaction_index");
+  assert.equal(query.sort, "strong_lift");
   assert.equal(query.direction, "desc");
   assert.equal(query.group, "none");
+  assert.equal(query.source, "all");
   assert.equal(query.q, "мгу");
+  assert.equal(normalizeFindingsQuery({ sort: "comment_index" }).sort, "strong_lift");
+  assert.equal(normalizeFindingsQuery({ sort: "erv24" }).sort, "strong_lift");
 });
 
 test("institution mode keeps the id and drops grouping", () => {
@@ -47,8 +54,8 @@ test("institution mode keeps the id and drops grouping", () => {
 test("href query omits defaults-free empties and repeats types", () => {
   const query = normalizeFindingsQuery({ types: ["photo", "video"], q: "" });
   assert.deepEqual(findingsHrefQuery(query), {
-    clean: undefined, promotion: undefined, mode: undefined, institution: undefined, platform: "all", period: "7d",
-    types: ["photo", "video"], sort: "interaction_index", direction: "desc", group: undefined, q: undefined,
+    clean: undefined, promotion: undefined, source: undefined, mode: undefined, institution: undefined, platform: "all", period: "7d",
+    types: ["photo", "video"], sort: "strong_lift", direction: "desc", group: undefined, q: undefined,
   });
 });
 
@@ -96,13 +103,20 @@ test("rememberInstitution survives throwing storage", () => {
   assert.equal(recallInstitution(storage), null);
 });
 
-test("comment and share sorts appear only where the platform has them", () => {
+test("above_norm removes comment_index and erv24 and restricts share_index to VK/all", () => {
   const values = (platform: Parameters<typeof sortOptionsFor>[0]) => sortOptionsFor(platform).map(([value]) => value);
-  assert.ok(values("all").includes("comment_index") && values("all").includes("share_index"));
+  assert.deepEqual(values("all"), [
+    "strong_lift", "interaction_index", "view_index", "interactions24", "views24", "share_index", "published_at",
+  ]);
   assert.ok(values("vk").includes("share_index"));
-  assert.ok(!values("telegram").includes("share_index") && values("telegram").includes("comment_index"));
-  assert.ok(!values("max").includes("comment_index") && !values("max").includes("share_index"));
-  assert.equal(normalizeFindingsQuery({ platform: "max", sort: "comment_index" }).sort, "interaction_index");
+  assert.ok(!values("telegram").includes("share_index"));
+  assert.ok(!values("max").includes("share_index"));
+  for (const platform of ["all", "telegram", "vk", "max", "rutube"] as const) {
+    assert.ok(!values(platform).includes("comment_index" as never));
+    assert.ok(!values(platform).includes("erv24" as never));
+  }
+  assert.equal(normalizeFindingsQuery({ platform: "max", sort: "comment_index" }).sort, "strong_lift");
+  assert.equal(normalizeFindingsQuery({ platform: "telegram", sort: "share_index" }).sort, "strong_lift");
   assert.equal(normalizeFindingsQuery({ platform: "vk", sort: "share_index" }).sort, "share_index");
 });
 
@@ -112,8 +126,8 @@ test("the index column follows the chosen sort", () => {
     interactionNorm: 20, viewNorm: 1000, commentNorm: 2, shareNorm: 3,
   } as Finding;
   assert.deepEqual(findingIndex(row, "view_index"), { value: 5.5, norm: 1000, noun: "просмотров" });
-  assert.deepEqual(findingIndex(row, "comment_index"), { value: 3, norm: 2, noun: "комментариев" });
   assert.deepEqual(findingIndex(row, "share_index"), { value: 4, norm: 3, noun: "репостов" });
+  assert.deepEqual(findingIndex(row, "strong_lift"), { value: 2, norm: 20, noun: "взаимодействий" });
   assert.deepEqual(findingIndex(row, "views24"), { value: 2, norm: 20, noun: "взаимодействий" });
 });
 
@@ -138,21 +152,42 @@ test("previousVisit pins the last visit for the session and records this one", (
   assert.equal(isNewSince({ publishedAt: "2026-09-27T10:00:00Z" } as Finding, null), false);
 });
 
-test("anomalous view has its own sorts and keeps the selection across tabs", () => {
-  const query = normalizeFindingsQuery({ sort: "interaction_index", platform: "vk", clean: "1", period: "30d" }, "anomalous");
+test("anomalous view exposes source filter, discounted sorts, legacy normalization, and ADR-006 labels", () => {
+  const query = normalizeFindingsQuery(
+    { sort: "interaction_index", platform: "vk", clean: "1", period: "30d", source: "account_pattern" },
+    "anomalous",
+  );
   assert.equal(query.view, "anomalous");
   assert.equal(query.sort, "anomaly");
   assert.equal(query.clean, true);
-  assert.equal(normalizeFindingsQuery({ sort: "anomaly_volume" }, "anomalous").sort, "anomaly_volume");
+  assert.equal(query.source, "account_pattern");
+  assert.equal(normalizeFindingsQuery({ source: "post" }, "anomalous").source, "post");
+  assert.equal(normalizeFindingsQuery({ source: "unknown" }, "anomalous").source, "all");
+  assert.equal(findingsHrefQuery(query).source, "account_pattern");
+  assert.equal(findingsHrefQuery(normalizeFindingsQuery({}, "anomalous")).source, undefined);
+  assert.equal(normalizeFindingsQuery({ sort: "anomaly_volume" }, "anomalous").sort, "discounted_reactions");
+  assert.equal(normalizeFindingsQuery({ sort: "anomaly_share" }, "anomalous").sort, "discounted_reactions_share");
+  assert.equal(normalizeFindingsQuery({ sort: "discounted_views" }, "anomalous").sort, "discounted_views");
   assert.equal(findingsPath("anomalous"), "/findings/anomalous");
   assert.equal(findingsPath("above_norm"), "/findings");
-  assert.equal(normalizeFindingsQuery({ sort: "anomaly_share" }).sort, "interaction_index");
+  assert.equal(normalizeFindingsQuery({ sort: "anomaly_share" }).sort, "strong_lift");
   const back = viewHrefQuery(query);
   assert.equal(back.sort, undefined);
+  assert.equal(back.direction, undefined);
+  assert.equal(back.source, undefined);
   assert.equal(back.platform, "vk");
   assert.equal(back.period, "30d");
   assert.equal(back.clean, "1");
-  assert.deepEqual(sortOptionsFor("vk", "anomalous").map(([value]) => value), ["anomaly", "anomaly_share", "anomaly_volume", "published_at"]);
+  assert.deepEqual(sortOptionsFor("vk", "anomalous").map(([value]) => value), [
+    "anomaly", "discounted_reactions", "discounted_reactions_share", "discounted_views", "published_at",
+  ]);
+  assert.deepEqual(FINDINGS_SOURCE_OPTIONS.map((option) => option.value), ["all", "post", "account_pattern"]);
+  for (const [, label] of [...FINDINGS_SORT_OPTIONS, ...ANOMALOUS_SORT_OPTIONS]) {
+    assert.doesNotMatch(label, /накрут/i);
+  }
+  for (const option of FINDINGS_SOURCE_OPTIONS) {
+    assert.doesNotMatch(option.label, /накрут/i);
+  }
 });
 
 test("anomaly growth text shows the share and the gained metric", () => {
@@ -162,4 +197,77 @@ test("anomaly growth text shows the share and the gained metric", () => {
   assert.deepEqual(anomalyGrowthText(null, null, null, String), { headline: "—", detail: null });
   assert.equal(hasPersistentFindings({ accountFindings: [{ status: 1 }, { status: 2 }] }), true);
   assert.equal(hasPersistentFindings({ accountFindings: [{ status: 1 }] }), false);
+});
+
+test("anomalousEstimateSummary prioritizes discounted reactions or views by sort and falls back cleanly", () => {
+  const row = {
+    discountedReactions: 180,
+    discountedReactionsShare: 0.6,
+    discountedViews: 3600,
+    discountedViewsShare: 0.3,
+    anomalyGrowth: 3600,
+    anomalyShare: 0.3,
+    anomalyMetric: "views" as const,
+  };
+  const byReactions = anomalousEstimateSummary(row, "discounted_reactions", String);
+  assert.equal(byReactions.headline.replace(/\s/g, " "), "60 %");
+  assert.equal(byReactions.detail, "+180 реакций");
+  assert.equal(byReactions.secondary?.replace(/\s/g, " "), "+3600 просмотров (30 %)");
+  assert.doesNotMatch(byReactions.tooltip, /накрут/i);
+
+  const byViews = anomalousEstimateSummary(row, "discounted_views", String);
+  assert.equal(byViews.headline.replace(/\s/g, " "), "30 %");
+  assert.equal(byViews.detail, "+3600 просмотров");
+  assert.equal(byViews.secondary?.replace(/\s/g, " "), "+180 реакций (60 %)");
+
+  const viewsOnly = anomalousEstimateSummary({
+    discountedReactions: null,
+    discountedReactionsShare: null,
+    discountedViews: 4900,
+    discountedViewsShare: 0.9249,
+    anomalyGrowth: 4900,
+    anomalyShare: 0.9249,
+    anomalyMetric: "views",
+  }, "anomaly", String);
+  assert.equal(viewsOnly.headline.replace(/\s/g, " "), "92 %");
+  assert.equal(viewsOnly.detail, "+4900 просмотров");
+  assert.equal(viewsOnly.secondary, null);
+
+  const reactionsNoShare = anomalousEstimateSummary({
+    discountedReactions: 75,
+    discountedReactionsShare: null,
+    discountedViews: null,
+    discountedViewsShare: null,
+    anomalyGrowth: null,
+    anomalyShare: null,
+    anomalyMetric: null,
+  }, "discounted_reactions", String);
+  assert.equal(reactionsNoShare.headline, "+75");
+  assert.equal(reactionsNoShare.detail, "реакций в эпизодах");
+  assert.equal(reactionsNoShare.secondary, null);
+
+  const legacyOnly = anomalousEstimateSummary({
+    discountedReactions: null,
+    discountedReactionsShare: null,
+    discountedViews: null,
+    discountedViewsShare: null,
+    anomalyGrowth: 4900,
+    anomalyShare: 0.9249,
+    anomalyMetric: "views",
+  }, "anomaly", String);
+  assert.equal(legacyOnly.headline.replace(/\s/g, " "), "92 %");
+  assert.equal(legacyOnly.detail, "+4900 просмотров");
+  assert.equal(legacyOnly.secondary, null);
+
+  const empty = anomalousEstimateSummary({
+    discountedReactions: null,
+    discountedReactionsShare: null,
+    discountedViews: null,
+    discountedViewsShare: null,
+    anomalyGrowth: null,
+    anomalyShare: null,
+    anomalyMetric: null,
+  }, "anomaly", String);
+  assert.equal(empty.headline, "—");
+  assert.equal(empty.detail, null);
 });

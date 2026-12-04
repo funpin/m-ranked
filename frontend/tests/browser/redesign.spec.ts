@@ -64,7 +64,7 @@ for (const theme of ["light", "dark"]) {
   test(`remaining screens fit the viewport and meet axe AA in ${theme} theme`, async ({ page }) => {
     await page.addInitScript((value) => localStorage.setItem("m-ranked-theme", value), theme);
     await page.setExtraHTTPHeaders({ authorization: `Basic ${Buffer.from("admin:fixture-password").toString("base64")}` });
-    for (const path of ["/findings?platform=telegram", "/findings?mode=institution", "/findings?group=institution", "/accounts/00000001-0000-4000-8000-000000000001", "/compare?platform=max", "/missing-page", "/manage"]) {
+    for (const path of ["/findings?platform=telegram", "/findings/anomalous?platform=vk", "/findings/anomalous?source=account_pattern", "/findings?mode=institution", "/findings?group=institution", "/accounts/00000001-0000-4000-8000-000000000001", "/compare?platform=max", "/missing-page", "/manage"]) {
       await test.step(path, async () => {
         await page.goto(path);
         await expect(page.getByRole("heading", { level: 1 })).toBeVisible();

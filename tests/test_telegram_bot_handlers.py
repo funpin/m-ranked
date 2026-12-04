@@ -121,6 +121,11 @@ class FakeSource:
         self._call("findings")
         return fixture("findings_all.json" if institution is None else "findings_institution.json")
 
+    async def findings_all_pages(self, *, institution, platform, period, suspicious,
+                                 max_pages: int = 4) -> dict:
+        return await self.findings(institution=institution, platform=platform,
+                                   period=period, suspicious=suspicious)
+
     async def dashboard(self) -> dict:
         self._call("dashboard")
         return fixture("dashboard.json")

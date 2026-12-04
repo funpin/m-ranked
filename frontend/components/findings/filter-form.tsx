@@ -38,6 +38,7 @@ export function FindingsFilterForm(props: ComponentProps<"form">) {
     data.forEach((value, key) => {
       if (key === "institution" && !institutionMode) return;
       if (key === "promotion" && (!promotionSupported || value === "all")) return;
+      if (key === "source" && value === "all") return;
       if (typeof value === "string" && value !== "") query.append(key, value);
     });
     const replace = replacing.delete(form);

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -40,8 +41,13 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-SPIKE_INDEX = 3.0
+SPIKE_MIN_AGE_HOURS = 6
 SPIKE_MAX_AGE_HOURS = 48
+SPIKE_INDEX = 3.5
+SPIKE_MIN_EXCESS = 25
+SPIKE_VIEW_INDEX = 3.0
+SPIKE_MIN_VIEW_EXCESS = 500
+SPIKE_MIN_NORM_SAMPLE = 10
 CHECK_EVERY_SECONDS = 900
 DIGEST_WEEKDAY = 0  # понедельник
 DIGEST_HOUR = 10
@@ -151,21 +157,76 @@ async def _mark_seeded(bot: Bot, kind: str, our: int) -> None:
 
 # --- «выстрелил» --------------------------------------------------------------
 
+def _num(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _is_interaction_spike(item: dict[str, Any]) -> bool:
+    interactions = _num(item.get("interactions"))
+    norm = _num(item.get("interactionNorm"))
+    p95 = _num(item.get("interactionP95"))
+    index = _num(item.get("interactionIndex"))
+    return (
+        interactions is not None
+        and norm is not None
+        and p95 is not None
+        and index is not None
+        and interactions >= p95
+        and index >= SPIKE_INDEX
+        and (interactions - norm) >= SPIKE_MIN_EXCESS
+    )
+
+
+def _is_view_spike(item: dict[str, Any]) -> bool:
+    views = _num(item.get("views"))
+    norm = _num(item.get("viewNorm"))
+    p95 = _num(item.get("viewP95"))
+    index = _num(item.get("viewIndex"))
+    return (
+        views is not None
+        and norm is not None
+        and p95 is not None
+        and index is not None
+        and views >= p95
+        and index >= SPIKE_VIEW_INDEX
+        and (views - norm) >= SPIKE_MIN_VIEW_EXCESS
+    )
+
+
 def _is_spike(item: dict[str, Any]) -> bool:
     level = item.get("anomalyLevel")
-    if isinstance(level, int) and level >= LEVEL_CONFIDENT:
+    if isinstance(level, int) and not isinstance(level, bool) and level >= LEVEL_CONFIDENT:
         return False  # накрученный пост — не успех, о нём скажет «накрутка»
-    index, age = item.get("interactionIndex"), item.get("ageHours")
-    if not isinstance(index, (int, float)) or not isinstance(age, (int, float)):
+    if item.get("promotion") or item.get("accountPatternKinds"):
         return False
-    return index >= SPIKE_INDEX and age < SPIKE_MAX_AGE_HOURS
+    age = _num(item.get("ageHours"))
+    sample = _num(item.get("normSampleSize"))
+    if age is None or age < SPIKE_MIN_AGE_HOURS or age >= SPIKE_MAX_AGE_HOURS:
+        return False
+    if sample is None or sample < SPIKE_MIN_NORM_SAMPLE:
+        return False
+    return _is_interaction_spike(item) or _is_view_spike(item)
 
 
 def spike_message(item: dict[str, Any], *, site_origin: str = SITE_ORIGIN) -> Message:
     """Заголовок; строка поста: площадка нашим значком, ссылка на типе поста, индекс,
     возраст; реакции, комментарии, репосты и просмотры; ссылка на разбор у нас."""
-    parts = [post_head(item), format_index(item["interactionIndex"]),
-             f"{round(item['ageHours'])} ч назад"]
+    interaction_index = _num(item.get("interactionIndex"))
+    view_index = _num(item.get("viewIndex"))
+    if _is_interaction_spike(item) or (not _is_view_spike(item) and interaction_index is not None):
+        index_part = format_index(interaction_index)
+    elif view_index is not None:
+        index_part = f"{format_index(view_index)} по просмотрам"
+    else:
+        index_part = None
+    age = _num(item.get("ageHours"))
+    parts = [post_head(item)]
+    if index_part is not None:
+        parts.append(index_part)
+    if age is not None:
+        parts.append(f"{round(age)} ч назад")
     if item.get("promotion"):
         parts.append(f"{icon('promo')} продвижение")
     lines = [f"{icon('spike')} <b>Наш пост выстрелил</b>", " · ".join(parts),
@@ -190,8 +251,9 @@ async def check_spikes(bot: Bot) -> int:
     if our is None:
         return 0
     try:
-        body = await bot.source.findings(institution=our, platform="all", period=PERIOD,
-                                         suspicious=True)
+        body = await bot.source.findings_all_pages(
+            institution=our, platform="all", period=PERIOD, suspicious=True,
+        )
     except SourceUnavailable as error:
         log.warning("spikes: %s", type(error).__name__)
         return 0

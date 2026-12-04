@@ -40,14 +40,18 @@ export const FULL_PUBLICATION_HISTORY_LIMIT = 3_000;
 
 export type SortDirection = "asc" | "desc";
 
-export type FindingsRequest = import("./findings").ParsedFindingsQuery & {
-  anomalies: "exclude" | "include"; limit?: number; cursor?: string;
+export type FindingsRequest = Omit<import("./findings").ParsedFindingsQuery, "source"> & {
+  source?: import("./findings").FindingsSource;
+  anomalies: "exclude" | "include";
+  limit?: number;
+  cursor?: string;
 };
 
 export type FindingsPage = components["schemas"]["Findings"];
 export type Finding = components["schemas"]["Finding"];
 export type AnomalousFindingsPage = components["schemas"]["AnomalousFindings"];
 export type AnomalousPost = components["schemas"]["AnomalousPost"];
+export type AnomalousSource = NonNullable<AnomalousFindingsPage["source"]>;
 export type PostAccountFindings = components["schemas"]["PostAccountFindings"];
 export type FindingGroup = components["schemas"]["FindingGroup"];
 export type FindingInstitution = components["schemas"]["FindingInstitution"];
