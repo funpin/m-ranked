@@ -77,7 +77,7 @@ function Method({ own }: { own: OwnRating }) {
             {v2 && formula.ervScaleBeta ? <td>{plain(formula.ervScaleBeta[key] ?? 0)}</td> : null}
           </tr>)}</tbody>
         </table>
-        <p className="text-muted-foreground mt-2 text-xs">Шкала `ln` (p10 → p90). Нет аккаунта или постов — 0; меньше {formula.minPosts.vk} постов ({formula.minPosts.rutube} видео) — вес пропорционально меньше.
+        <p className="text-muted-foreground mt-2 text-xs">Шкала ln (p10 → p90). Нет аккаунта или постов — 0; меньше {formula.minPosts.vk} постов ({formula.minPosts.rutube} видео) — вес пропорционально меньше.
           «*» — неполный месяц. Признаки статистические, а не доказательство нарушений.
           Версия {formula.version}, <Link href="/methodology/rating-forecast" className="underline">методика</Link>.</p>
       </details>
