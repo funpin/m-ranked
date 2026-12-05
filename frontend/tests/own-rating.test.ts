@@ -45,3 +45,14 @@ test("сдвиг без очистки: плюс — без очистки ву�
   assert.equal(rawShift({ rank: 38, rawRank: 4 }), 34);
   assert.equal(rawShift({ rank: 4, rawRank: 6 }), -2);
 });
+
+test("подсказка площадки v2 показывает индекс охвата V/√N и скорректированную вовлечённость", () => {
+  const v2 = platform({
+    metrics: { ...metrics, avgViews: 2400, reach: 26.83, erv: 0.019, ervAdjusted: 0.0258 },
+  });
+  const title = platformTitle(v2, 2);
+  assert.match(title, /охват 26,8/);
+  assert.match(title, /вовлечённость 1,9 %/);
+  assert.match(title, /с поправкой 2,58 %/);
+  assert.match(platformTitle(platform(), 1), /просмотров поста на студента/);
+});

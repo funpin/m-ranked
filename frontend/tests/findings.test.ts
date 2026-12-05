@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ACCOUNT_PATTERN_SHORT_LABELS, accountPatternShortLabel,
   ANOMALOUS_SORT_OPTIONS, DEFAULT_FINDINGS_QUERY, FINDINGS_SORT_OPTIONS, FINDINGS_SOURCE_OPTIONS,
   anomalousEstimateSummary, findingBadge, findingsHrefQuery, formatIndex, normalizeFindingsQuery,
   recallInstitution, rememberInstitution,
@@ -270,4 +271,15 @@ test("anomalousEstimateSummary prioritizes discounted reactions or views by sort
   }, "anomaly", String);
   assert.equal(empty.headline, "—");
   assert.equal(empty.detail, null);
+});
+
+test("accountPatternShortLabel returns concise single-line chip labels for account findings", () => {
+  assert.equal(accountPatternShortLabel("late_growth"), "Поздний рост");
+  assert.equal(accountPatternShortLabel("late_engagement"), "Поздний хвост");
+  assert.equal(accountPatternShortLabel("regular_reactions"), "Ровный отклик");
+  assert.equal(accountPatternShortLabel("early_pack"), "Стартовый пакет");
+  assert.equal(accountPatternShortLabel("unknown_kind"), "unknown_kind");
+  for (const label of Object.values(ACCOUNT_PATTERN_SHORT_LABELS)) {
+    assert.ok(label.length <= 22, `short chip label too long: ${label}`);
+  }
 });

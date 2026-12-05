@@ -63,7 +63,9 @@ export async function proxy(request: NextRequest) {
   requestHeaders.set("x-mranked-path", request.nextUrl.pathname);
   const queryPlatform = request.nextUrl.searchParams.get("platform");
   if (queryPlatform) requestHeaders.set("x-mranked-platform", queryPlatform);
-  const administrative = request.nextUrl.pathname === "/manage" || request.nextUrl.pathname.startsWith("/manage/");
+  const administrative = request.nextUrl.pathname === "/manage"
+    || request.nextUrl.pathname.startsWith("/manage/")
+    || request.nextUrl.pathname === "/rating/clean";
   // Nonce выдаётся только там, где страница рисуется на каждый запрос. Публичные
   // страницы отдаются из кэша: nonce в них устарел бы раньше, чем дошёл до
   // читателя, поэтому у них пока прежняя политика без строгого script-src.
@@ -83,7 +85,9 @@ export async function proxy(request: NextRequest) {
     : NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", strict);
   // Срок готовой страницы в кэше nginx; до клиента заголовок не доходит.
-  if (cacheSeconds && !administrative) response.headers.set("X-Accel-Expires", cacheSeconds);
+  // Для приватных страниц явно запрещаем кэш nginx (proxy_ignore_headers игнорирует Cache-Control).
+  if (administrative) response.headers.set("X-Accel-Expires", "0");
+  else if (cacheSeconds) response.headers.set("X-Accel-Expires", cacheSeconds);
   return response;
 }
 
