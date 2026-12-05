@@ -45,3 +45,39 @@ test("proxy marks /rating/clean as administrative with X-Accel-Expires=0 and Cac
     globalThis.fetch = originalFetch;
   }
 });
+
+test("proxy skips prepareManage on GET /manage/session (0 upstream calls) while keeping X-Accel-Expires=0", async () => {
+  let fetched = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    fetched++;
+    return new Response(null, { status: 401 });
+  }) as typeof fetch;
+  try {
+    const req = new NextRequest("https://m-ranked.test/manage/session");
+    const res = await proxy(req);
+    assert.equal(fetched, 0, "proxy must not call FastAPI session endpoint on /manage/session");
+    assert.equal(res.headers.get("x-accel-expires"), "0");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("proxy enforces prepareManage and no-store on HEAD /rating/clean and /rating/clean/", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 401 })) as typeof fetch;
+  try {
+    for (const url of ["https://m-ranked.test/rating/clean", "https://m-ranked.test/rating/clean/"]) {
+      const req = new NextRequest(url, {
+        method: "HEAD",
+        headers: { "x-mranked-signed-in": "true" },
+      });
+      const res = await proxy(req);
+      assert.equal(res.headers.get("x-accel-expires"), "0", url);
+      assert.equal(res.headers.get("cache-control"), "no-store", url);
+      assert.equal(res.headers.get("x-middleware-request-x-mranked-signed-in"), "false", url);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
