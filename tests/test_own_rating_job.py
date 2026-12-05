@@ -16,6 +16,8 @@ def row(platform, **values):
             "covered_days": 19.9, "posts": 60, "active_days": 18, "mature_posts": 50, "mature_views": 50_000,
             "mature_interactions": 1000, "mature_pack_views": 0, "mature_pack_reactions": 300,
             "viewed_posts": 60, "views": 60_000, "interactions": 1200, "pack_views": 0, "pack_reactions": 300,
+            "mature_trimmed_views": 950.0, "mature_raw_trimmed_views": 1000.0,
+            "trimmed_views": 960.0, "raw_trimmed_views": 1020.0, "has_organized_response": False,
             "median_reactions": 40.0, "residuals": 30, "evenness": 0.5, "profiles": 19, "confident": 12,
             "late_share": 0.4}
     return {**base, **values}
@@ -73,7 +75,7 @@ def test_run_records_the_running_month():
     as_of = datetime(2026, 11, 20, 22, 47, tzinfo=timezone.utc)
     asyncio.run(job.run(database, as_of))
     [body] = database.recorded
-    assert (body["formulaKey"], body["version"]) == (own.FORMULA_KEY, 1)
+    assert (body["formulaKey"], body["version"]) == (own.FORMULA_KEY, 2)
     assert body["parameters"]["status"] == "running" and body["parameters"]["ranked"] == 1
     assert body["windowStart"] == "2026-10-31T21:00:00+00:00" and body["windowEnd"] == "2026-11-20T22:47:00+00:00"
     [params] = database.params
@@ -103,3 +105,12 @@ def test_failure_is_logged_not_raised():
     database = FakeDatabase(fail=True)
     assert asyncio.run(job.run(database, datetime(2026, 11, 20, 22, tzinfo=timezone.utc))) == []
     assert database.recorded == []
+
+
+def test_account_month_maps_v2_trimmed_views_and_organized_flag():
+    mature = job.account_month(row("vk", has_organized_response=True))
+    assert mature.trimmed_views == 950.0 and mature.raw_trimmed_views == 1000.0
+    assert mature.has_organized_response is True
+    early = job.account_month(row("vk", mature_posts=0, has_organized_response=False))
+    assert early.trimmed_views == 960.0 and early.raw_trimmed_views == 1020.0
+    assert early.has_organized_response is False
