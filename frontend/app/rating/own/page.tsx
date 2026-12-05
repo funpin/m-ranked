@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { CalendarDays, Equal, Eye, FlaskConical, Heart, Hourglass, Zap } from "lucide-react";
 import Link from "@/components/native-link";
+import { NavigationBoundary } from "@/components/navigation-boundary";
+import { RatingSkeleton } from "@/components/skeletons";
 import { Glyphs, GroupLabel, PartsEquation, WeightStrip } from "@/components/rating/formula-visual";
 import { OwnTable } from "@/components/rating/own-table";
 import { RatingTabs } from "@/components/rating/rating-tabs";
@@ -106,6 +108,7 @@ export default async function OwnRatingPage({ searchParams }: { searchParams: Pr
   return <>
     <PageHeader title="Рейтинг" description="Собственный открытый рейтинг вузов по соцсетям по нашим данным отслеживания." />
     <RatingTabs active="/rating/own" />
+    <NavigationBoundary fallback={<RatingSkeleton chrome={false} variant="own" />}>
     {!own ? <>
       {months.months.length ? (
         <nav aria-label="Месяц" className={cn(SEGMENTS, "mb-4")}>
@@ -132,5 +135,6 @@ export default async function OwnRatingPage({ searchParams }: { searchParams: Pr
         <span className="text-muted-foreground">В рейтинге {own.ranked} из {own.institutions} вузов — у кого есть данные хотя бы по трём площадкам.</span></p>
       <OwnTable own={own} />
     </>}
+    </NavigationBoundary>
   </>;
 }

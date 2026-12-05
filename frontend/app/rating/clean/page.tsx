@@ -3,6 +3,8 @@ import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { Equal, Hourglass, Lock, Zap } from "lucide-react";
 import Link from "@/components/native-link";
+import { NavigationBoundary } from "@/components/navigation-boundary";
+import { RatingSkeleton } from "@/components/skeletons";
 import { CleanTable } from "@/components/rating/clean-table";
 import { Glyphs, GroupLabel, WeightStrip } from "@/components/rating/formula-visual";
 import { RatingTabs } from "@/components/rating/rating-tabs";
@@ -81,6 +83,7 @@ export default async function RatingCleanPage({ searchParams }: { searchParams: 
   return <>
     <PageHeader title="Рейтинг" description="Пересчёт соцсетей М-Рейтинга с вычетом статистически необычной активности VK и MAX." />
     <RatingTabs active="/rating/clean" initialShowClean />
+    <NavigationBoundary fallback={<RatingSkeleton chrome={false} variant="clean" />}>
     {!clean ? <>
       {months.months.length ? (
         <nav aria-label="Месяц" className={cn(SEGMENTS, "mb-4")}>
@@ -109,5 +112,6 @@ export default async function RatingCleanPage({ searchParams }: { searchParams: 
       </p>
       <CleanTable clean={clean} rows={clean.rows} />
     </>}
+    </NavigationBoundary>
   </>;
 }

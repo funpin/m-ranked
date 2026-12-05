@@ -150,7 +150,7 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
 
       {/* Заготовка стоит только вокруг списка: заголовок и фильтры остаются
           видимыми и рабочими, пока едет новая выборка. */}
-      <NavigationBoundary fallback={<CardGridSkeleton chrome={false} />}>
+      <NavigationBoundary fallback={<CardGridSkeleton chrome={false} mode={platform === "all" ? "all" : "channel"} />}>
         {platform === "all" ? <CoverageSummary items={items} trackedInstitutions={summary?.trackedInstitutions ?? null}
           ratedInstitutions={summary?.ratedInstitutions ?? null} referenceInstitutions={summary?.ratingInstitutions ?? 233} /> : null}
 

@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import Link from "@/components/native-link";
+import { NavigationBoundary } from "@/components/navigation-boundary";
+import { RatingSkeleton } from "@/components/skeletons";
 import { ForecastMethod } from "@/components/rating/method-block";
 import { ForecastScatter } from "@/components/rating/forecast-scatter-lazy";
 import { FORECAST_INK, ForecastTable } from "@/components/rating/forecast-table";
@@ -50,6 +52,7 @@ export default async function RatingPage({ searchParams }: { searchParams: Promi
   return <>
     <PageHeader title="Рейтинг" description="Оценка места вуза в официальном М-Рейтинге Минобрнауки по соцсетям — по нашим данным, до публикации официального списка." />
     <RatingTabs active="/rating" />
+    <NavigationBoundary fallback={<RatingSkeleton chrome={false} variant="forecast" />}>
     {!forecast ? <>
       {months.months.length ? (
         <nav aria-label="Месяц" className={cn(SEGMENTS, "mb-4")}>
@@ -101,5 +104,6 @@ export default async function RatingPage({ searchParams }: { searchParams: Promi
         : <ForecastTable forecast={forecast} category={category} view={view} total={total} />}
       {hasActual(forecast) ? <ForecastScatter points={scatterPoints(forecast.rows, category)} total={total} /> : null}
     </>}
+    </NavigationBoundary>
   </>;
 }
