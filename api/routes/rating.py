@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import re
 from datetime import date
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse, Response
 
 from .. import dto, own_rating as own, rating_clean as rc, rating_forecast as rf
 from ..cached import serve
 from ..db import Database
 from ..errors import BadRequest, NotFound
+from ..security import Principal, require_roles
 from ..sql import own_rating as own_sql, rating as sql
 
 router = APIRouter(tags=["Query"])
+READ_ADMIN = require_roles("VIEWER", "EDITOR", "ADMIN")
+NO_STORE = {"Cache-Control": "no-store"}
 
 # Снимок пишет ночное задание (событие outbox с этим тегом); каталог даёт
 # названия и legacy id; официальный импорт — факт опубликованного месяца.
@@ -129,50 +132,70 @@ def clean_body(run: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any
             "baseFormulaVersion": parameters["baseFormulaVersion"], "rows": items}
 
 
-@router.get("/api/v1/rating/clean/months")
-async def clean_months(request: Request) -> Response:
-    async def build(revision: int, committed_at: Any) -> dict[str, Any]:
-        db: Database = request.app.state.db
-        return months_body(await db.fetch_all(sql.CLEAN_MONTHS, {"formula_key": rc.CLEAN_KEY}))
+@router.get("/api/v1/admin/rating/clean/months", tags=["Admin"])
+async def clean_months(request: Request,
+                       _: Annotated[Principal, Depends(READ_ADMIN)] = None) -> Response:
+    db: Database = request.app.state.db
+    body = months_body(await db.fetch_all(sql.CLEAN_MONTHS, {"formula_key": rc.CLEAN_KEY}))
+    return JSONResponse(body, headers=NO_STORE)
 
-    return await serve(request, "rating-clean-months", {}, RATING_TAGS, build)
 
-
-@router.get("/api/v1/rating/clean")
-async def clean(request: Request, month: str | None = Query(None)) -> Response:
+@router.get("/api/v1/admin/rating/clean", tags=["Admin"])
+async def clean(request: Request, month: str | None = Query(None),
+                _: Annotated[Principal, Depends(READ_ADMIN)] = None) -> Response:
     selected = parse_month(month) if month is not None else None
-
-    async def build(revision: int, committed_at: Any) -> dict[str, Any]:
-        db: Database = request.app.state.db
-        target = selected
-        if target is None:
-            months = await db.fetch_all(sql.CLEAN_MONTHS, {"formula_key": rc.CLEAN_KEY})
-            if not months:
-                raise NotFound("снимков без накрутки ещё нет")
-            target = parse_month(months[0]["month"])
-        run = await db.fetch_one(sql.CLEAN_RUN, {"formula_key": rc.CLEAN_KEY,
-                                                 "window_start": rf.month_window(target)[0]})
-        if run is None:
-            raise NotFound("за этот месяц снимка без накрутки нет")
-        rows = await db.fetch_all(sql.CLEAN_ROWS, {"run_id": run["id"]})
-        return clean_body(run, rows)
-
-    return await serve(request, "rating-clean", {"month": month}, RATING_TAGS, build)
+    db: Database = request.app.state.db
+    target = selected
+    if target is None:
+        months = await db.fetch_all(sql.CLEAN_MONTHS, {"formula_key": rc.CLEAN_KEY})
+        if not months:
+            raise NotFound("снимков без накрутки ещё нет")
+        target = parse_month(months[0]["month"])
+    run = await db.fetch_one(sql.CLEAN_RUN, {"formula_key": rc.CLEAN_KEY,
+                                             "window_start": rf.month_window(target)[0]})
+    if run is None:
+        raise NotFound("за этот месяц снимка без накрутки нет")
+    rows = await db.fetch_all(sql.CLEAN_ROWS, {"run_id": run["id"]})
+    return JSONResponse(clean_body(run, rows), headers=NO_STORE)
 
 
 # ---- «Наш рейтинг» (api.own_rating) ----
 
-FORMULA_FIELDS = ("weights", "activeDays", "reachPerStudent", "erv", "minPosts")
+FORMULA_COMMON_FIELDS = ("weights", "activeDays", "erv", "minPosts")
+
+
+def _own_formula_payload(version: int, definition: dict[str, Any]) -> dict[str, Any]:
+    body: dict[str, Any] = {"version": version, **{key: definition[key] for key in FORMULA_COMMON_FIELDS}}
+    if "reach" in definition:
+        body["reach"] = definition["reach"]
+    if "reachPerStudent" in definition:
+        body["reachPerStudent"] = definition["reachPerStudent"]
+    if "beta" in definition:
+        body["beta"] = bool(definition["beta"])
+    if "reachExponent" in definition:
+        body["reachExponent"] = float(definition["reachExponent"])
+    if "viewsAgg" in definition and "trimFraction" in definition["viewsAgg"]:
+        body["trimFraction"] = float(definition["viewsAgg"]["trimFraction"])
+    if "ervScaleRefViews" in definition:
+        body["ervScaleRefViews"] = int(definition["ervScaleRefViews"])
+    if "ervScaleBeta" in definition:
+        body["ervScaleBeta"] = definition["ervScaleBeta"]
+    return body
 
 
 def _own_platform(item: dict[str, Any]) -> dict[str, Any]:
     metrics = item.get("metrics") or {}
     shown = item["source"] in ("formula", "partial", "no_posts") and "posts" in metrics
+    if not shown:
+        return {"source": item["source"], "score": item["score"], "rawScore": item["rawScore"],
+                "subscores": item["subscores"] or None, "metrics": None}
+    out_metrics = {key: metrics.get(key) for key in ("posts", "activeDays", "coveredDays", "avgViews", "students",
+                                                     "reach", "erv", "removedViews", "removedInteractions",
+                                                     "evenCapped")}
+    if "ervAdjusted" in metrics:
+        out_metrics["ervAdjusted"] = metrics.get("ervAdjusted")
     return {"source": item["source"], "score": item["score"], "rawScore": item["rawScore"],
-            "subscores": item["subscores"] or None,
-            "metrics": {key: metrics.get(key) for key in ("posts", "activeDays", "coveredDays", "avgViews", "students",
-                                                           "reach", "erv", "removedViews", "removedInteractions",
-                                                           "evenCapped")} if shown else None}
+            "subscores": item["subscores"] or None, "metrics": out_metrics}
 
 
 def own_body(run: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -190,7 +213,7 @@ def own_body(run: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {"month": f"{window.year:04d}-{window.month:02d}", "status": parameters["status"],
             "period": parameters["period"], "asOf": dto.iso(run["as_of"]),
             "institutions": parameters["institutions"], "ranked": parameters["ranked"],
-            "formula": {"version": run["version"], **{key: definition[key] for key in FORMULA_FIELDS}},
+            "formula": _own_formula_payload(run["version"], definition),
             "rows": items}
 
 
