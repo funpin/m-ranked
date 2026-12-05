@@ -1,6 +1,5 @@
 import { CompareDashboardSkeleton } from "@/components/compare/compare-skeleton";
 import { Skeleton } from "@/components/ui/skeleton";
-import { PageHeader } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import {
   FILTER_DIRECTION_CLASS,
@@ -22,6 +21,17 @@ function queryValue(href: string, key: string): string | null {
   return new URLSearchParams(href.slice(index + 1)).get(key);
 }
 
+/** Лёгкая шапка скелетона с той же геометрией, что у `PageHeader`, без импорта
+ *  тяжёлого `ui.tsx` в общий клиентский бандл макета. */
+function SkeletonHeader({ title, description }: { title: string; description: string }) {
+  return (
+    <header className="mb-7">
+      <h1 className="font-heading text-3xl leading-tight font-bold tracking-tight text-balance">{title}</h1>
+      <p className="text-muted-foreground mt-2 max-w-4xl text-base text-pretty">{description}</p>
+    </header>
+  );
+}
+
 /**
  * Шапка страницы и полоса фильтров при переходе.
  *
@@ -34,7 +44,7 @@ function Chrome({ title, description, controls = 3 }: {
 }) {
   return (
     <>
-      <PageHeader title={title} description={description} />
+      <SkeletonHeader title={title} description={description} />
       <div className={FILTER_TOOLBAR_CLASS} aria-hidden="true">
         <div className={FILTER_PLATFORM_CLASS}><Skeleton className="h-8 w-full" /></div>
         {controls > 0 ? <div className={FILTER_PERIOD_CLASS}><Skeleton className="h-8 w-full" /></div> : null}
@@ -52,7 +62,7 @@ function Chrome({ title, description, controls = 3 }: {
 function FindingsChrome({ anomalous = false }: { anomalous?: boolean }) {
   return (
     <>
-      <PageHeader
+      <SkeletonHeader
         title="Находки"
         description={anomalous
           ? "Посты с необычной динамикой счётчиков и участники устойчивых схем аккаунта."
@@ -195,28 +205,6 @@ export function CardGridSkeleton({ count = 8, chrome = true, mode = "all" }: {
   );
 }
 
-/** Универсальная таблица для экранов со списком строк. */
-export function TableSkeleton({ rows = 10, chrome = true }: { rows?: number; chrome?: boolean }) {
-  return (
-    <>
-      {chrome ? (
-        <Chrome
-          title="Статистика публикаций"
-          description="Накопленные результаты публикаций, вышедших в выбранный период."
-          controls={3}
-        />
-      ) : null}
-      <div className="bg-card min-w-0 rounded-xl border p-4 shadow-sm sm:p-5" role="status" aria-live="polite">
-        <span className="sr-only">Загрузка таблицы</span>
-        <Skeleton className="h-5 w-40 max-w-full" />
-        <div className="reveal mt-5 grid gap-3">
-          {Array.from({ length: rows }, (_, index) => <Skeleton key={index} className="h-8 w-full" />)}
-        </div>
-      </div>
-    </>
-  );
-}
-
 /** Находки меняют представление в том же breakpoint (`lg`), что и результат:
  *  таблица от 1024 px, 2 колонки карточек на планшете (`md`) и 1 на телефоне. */
 export function FindingsSkeleton({ rows = 6, chrome = true, anomalous = false }: {
@@ -303,7 +291,7 @@ export function RatingSkeleton({ chrome = true, variant = "forecast", rows = 10 
     <>
       {chrome ? (
         <>
-          <PageHeader title="Рейтинг" description={RATING_DESCRIPTIONS[variant]} />
+          <SkeletonHeader title="Рейтинг" description={RATING_DESCRIPTIONS[variant]} />
           <div
             className={cn(
               "bg-muted mb-5 inline-grid w-full max-w-full gap-1 rounded-lg p-[3px] sm:w-auto",

@@ -1,5 +1,4 @@
 import { Skeleton } from "@/components/ui/skeleton";
-import { PageHeader } from "@/components/ui";
 
 /** Каркас панели сравнения, пока данные в пути: повторяет раскладку
  *  панели фильтров, 6 KPI и первых графиков на всех ширинах экрана. */
@@ -7,10 +6,10 @@ export function CompareDashboardSkeleton({ chrome = false }: { chrome?: boolean 
   return (
     <>
       {chrome ? (
-        <PageHeader
-          title="Сравнение вузов"
-          description="Все вузы на одних графиках — без ограничения по числу. Охват поста за первые сутки, вовлечённость, активность и аудитория по каждой соцсети и по всем сразу."
-        />
+        <header className="mb-7">
+          <h1 className="font-heading text-3xl leading-tight font-bold tracking-tight text-balance">Сравнение вузов</h1>
+          <p className="text-muted-foreground mt-2 max-w-4xl text-base text-pretty">Все вузы на одних графиках — без ограничения по числу. Охват поста за первые сутки, вовлечённость, активность и аудитория по каждой соцсети и по всем сразу.</p>
+        </header>
       ) : null}
       <div className="grid min-w-0 grid-cols-1 gap-8" role="status" aria-busy="true" aria-label="Панель сравнения загружается" data-testid="compare-skeleton">
         {/* Панель фильтров и навигации по разделам */}
