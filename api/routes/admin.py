@@ -1,6 +1,7 @@
 """Приватный каталог и операционные административные маршруты."""
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
 import logging
@@ -13,7 +14,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from psycopg import errors as pg_errors
 
@@ -581,13 +582,15 @@ async def _legacy_execute(body: LegacyCommand, request: Request, user: Principal
             return "/manage?tab=system&backup_status=requested"
         return "/manage?tab=system&backup_status=unavailable"
     if path == "/manage/m-rating/update":
+        from ..cache import cache_call
         from ..official_rating import recount_forecast, refresh
         try:
-            recounted = await refresh(request, user.username, correlation, update_coverage=True)
+            await refresh(request, user.username, correlation, update_coverage=True)
             await recount_forecast(request.app.state.db)
-            # Покрытие пересчитывается не чаще раза в две недели: срезы
-            # загружены, а число вузов на главной осталось прежним.
-            return "/manage?m_rating_status=" + ("coverage-kept" if recounted is False else "updated")
+            cache = getattr(request.app.state, "cache", None)
+            if cache is not None:
+                await cache_call(cache.invalidate(frozenset({"site-summary", "rating", "catalog"})))
+            return "/manage?m_rating_status=updated"
         except ApiProblem:
             raise
         except Exception:
@@ -704,6 +707,78 @@ async def _legacy_execute(body: LegacyCommand, request: Request, user: Principal
     raise NotFound("Маршрут не найден")
 
 
+def _m_rating_stream(request: Request, user: Principal, correlation: uuid.UUID) -> StreamingResponse:
+    """Потоковое обновление М-Рейтинга (NDJSON): отдаёт реальные шаги по мере выполнения."""
+    from ..cache import cache_call
+    from ..official_rating import recount_forecast, refresh
+
+    async def stream():
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        last_stage = "fetch"
+        last_percent = 5
+        summary: dict[str, Any] = {}
+
+        async def emit(event: dict[str, Any]) -> None:
+            nonlocal last_stage, last_percent
+            if isinstance(event.get("stage"), str):
+                last_stage = event["stage"]
+            if isinstance(event.get("percent"), int):
+                last_percent = event["percent"]
+            await queue.put(event)
+
+        async def run_job() -> None:
+            try:
+                await refresh(request, user.username, correlation,
+                              update_coverage=True, progress=emit, summary=summary)
+                forecast_ok = await recount_forecast(request.app.state.db, progress=emit)
+                cache = getattr(request.app.state, "cache", None)
+                if cache is not None:
+                    await cache_call(cache.invalidate(frozenset({"site-summary", "rating", "catalog"})))
+                await queue.put({
+                    "type": "done",
+                    "percent": 100,
+                    "location": "/manage?m_rating_status=updated",
+                    "forecastWarning": not forecast_ok,
+                    "summary": summary,
+                })
+            except ApiProblem as problem:
+                message = ("Не удалось обновить М‑Рейтинг: операция уже выполнена."
+                           if problem.status == 409
+                           else "Не удалось обновить М‑Рейтинг: некорректный запрос.")
+                await queue.put({"type": "error", "stage": last_stage, "percent": last_percent,
+                                 "message": message})
+            except Exception:
+                await queue.put({"type": "error", "stage": last_stage, "percent": last_percent,
+                                 "message": "Не удалось обновить М‑Рейтинг: источник m-rating.ru временно недоступен."})
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(run_job())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    return StreamingResponse(
+        stream(),
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "X-Correlation-Id": str(correlation),
+        },
+    )
+
+
 @router.post("/api/v1/admin/catalog/legacy-command")
 async def legacy_command(body: LegacyCommand, request: Request,
                          correlation: Annotated[uuid.UUID, Header(alias="X-Correlation-Id")],
@@ -718,6 +793,9 @@ async def legacy_command(body: LegacyCommand, request: Request,
     if body.path == "/manage/backup/refresh" and "ADMIN" not in user.roles:
         raise ApiProblem(403, "Forbidden", "Резервную копию обновляет роль ADMIN",
                          "urn:m-ranked:problem:forbidden")
+    if (body.path == "/manage/m-rating/update"
+            and "application/x-ndjson" in (request.headers.get("accept") or "").lower()):
+        return _m_rating_stream(request, user, correlation)
     location = await _legacy_execute(body, request, user, correlation)
     return _no_store({"location": location})
 
