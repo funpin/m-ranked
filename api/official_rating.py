@@ -233,7 +233,11 @@ async def recount_forecast(database: Any, *, progress: ProgressCallback | None =
     from .tools import rating_forecast
 
     try:
-        await rating_forecast.run(database, datetime.now(timezone.utc), progress=progress)
+        now = datetime.now(timezone.utc)
+        if progress is None:
+            await rating_forecast.run(database, now)
+        else:
+            await rating_forecast.run(database, now, progress=progress)
         return True
     except Exception as error:
         logger.error("прогноз М-Рейтинга после загрузки не пересчитан: %s", type(error).__name__)
