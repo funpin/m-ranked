@@ -57,17 +57,25 @@ export async function proxy(request: NextRequest) {
     }
   }
   const requestHeaders = new Headers(request.headers);
-  // Заголовки политики, пути и nonce приходят только отсюда: присланные клиентом
-  // удаляются, иначе чужой заголовок задал бы странице предсказуемый nonce.
-  for (const key of ["x-nonce", "x-mranked-path", "x-mranked-platform", "content-security-policy", "content-security-policy-report-only"]) requestHeaders.delete(key);
+  // Заголовки политики, пути, сессии и nonce приходят только отсюда: присланные
+  // клиентом удаляются, иначе чужой заголовок задал бы предсказуемый nonce или подделал вход.
+  for (const key of [
+    "x-nonce", "x-mranked-path", "x-mranked-platform",
+    "x-mranked-csrf", "x-mranked-can-edit", "x-mranked-can-delete", "x-mranked-signed-in",
+    "content-security-policy", "content-security-policy-report-only",
+  ]) requestHeaders.delete(key);
   requestHeaders.set("x-mranked-path", request.nextUrl.pathname);
   const queryPlatform = request.nextUrl.searchParams.get("platform");
   if (queryPlatform) requestHeaders.set("x-mranked-platform", queryPlatform);
-  const administrative = request.nextUrl.pathname === "/manage" || request.nextUrl.pathname.startsWith("/manage/");
+  const sessionProbe = request.nextUrl.pathname === "/manage/session";
+  const administrative = request.nextUrl.pathname === "/manage"
+    || request.nextUrl.pathname.startsWith("/manage/")
+    || request.nextUrl.pathname === "/rating/clean"
+    || request.nextUrl.pathname.startsWith("/rating/clean/");
   // Nonce выдаётся только там, где страница рисуется на каждый запрос. Публичные
   // страницы отдаются из кэша: nonce в них устарел бы раньше, чем дошёл до
   // читателя, поэтому у них пока прежняя политика без строгого script-src.
-  const nonce = administrative ? nonceValue() : null;
+  const nonce = administrative && !sessionProbe ? nonceValue() : null;
   // Nginx terminates TLS in production and sets X-Forwarded-Proto itself.
   // Direct local HTTP has no TLS endpoint for upgraded CSS/JS requests.
   const servedOverHttps = request.nextUrl.protocol === "https:"
@@ -78,12 +86,14 @@ export async function proxy(request: NextRequest) {
     // Next читает политику из заголовка запроса и сам проставляет nonce своим скриптам.
     requestHeaders.set("content-security-policy", strict);
   }
-  const response = request.method === "GET" && administrative
+  const response = (request.method === "GET" || request.method === "HEAD") && administrative && !sessionProbe
     ? await prepareManage(request, requestHeaders)
     : NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", strict);
   // Срок готовой страницы в кэше nginx; до клиента заголовок не доходит.
-  if (cacheSeconds && !administrative) response.headers.set("X-Accel-Expires", cacheSeconds);
+  // Для приватных страниц явно запрещаем кэш nginx (proxy_ignore_headers игнорирует Cache-Control).
+  if (administrative) response.headers.set("X-Accel-Expires", "0");
+  else if (cacheSeconds) response.headers.set("X-Accel-Expires", cacheSeconds);
   return response;
 }
 

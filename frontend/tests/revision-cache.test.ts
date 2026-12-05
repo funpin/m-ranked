@@ -27,6 +27,7 @@ test("public cache keys include full canonical query, origin, domain and revisio
   }
   assert.notDeepEqual(publicCacheKey(url, 7), publicCacheKey(url, 8));
   for (const path of ["admin/jobs", "health/ready", "auth", "revision",
+    "rating/clean", "rating/clean/months", "admin/rating/clean", "admin/rating/clean/months",
     "publications/4af36df4-271d-5408-8f47-512880569523/anomaly-analysis",
     "accounts/4af36df4-271d-5408-8f47-512880569523/anomaly-levels"]) {
     assert.equal(publicCacheKey(new URL(`https://api.test/api/v1/${path}`), 7), null, path);
@@ -37,7 +38,6 @@ test("public cache keys include full canonical query, origin, domain and revisio
     `publications/${uuid}`, `publications/${uuid}/history?limit=3000`,
     "findings/anomalous?period=7d", "compare/dashboard?period=30d",
     "site/summary", "rating/forecast", "rating/forecast/months",
-    "rating/clean?month=2026-11", "rating/clean/months",
     "rating/own", "rating/own/months",
     "sitemap", "sitemap/publications/0",
   ]) {

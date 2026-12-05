@@ -143,7 +143,7 @@ export async function FindingsScreen({ raw, view, results }: {
     {anomaliesVisible && page && !choosing && (query.platform === "all" || query.platform === "vk")
       ? <PromotionFilter key={query.promotion} form="findings-filters" value={query.promotion} /> : null}
 
-    <NavigationBoundary fallback={<FindingsSkeleton chrome={false} />}>
+    <NavigationBoundary fallback={<FindingsSkeleton chrome={false} anomalous={anomalous} />}>
       {failed ? <ApiFailureState retryHref={queryHref(path, findingsHrefQuery(query))} />
         : choosing || unknownInstitution || !page ? <Empty key={selectionKey} role="status" className="bg-card border py-10">
             <EmptyHeader><EmptyTitle><h2 className="font-heading text-lg font-semibold">{unknownInstitution ? "Вуз не найден — выберите другой" : "Выберите вуз, чтобы увидеть его посты"}</h2></EmptyTitle></EmptyHeader>

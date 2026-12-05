@@ -10,7 +10,7 @@ export interface PublicResponseCache {
 
 const ENTITY_ID = "(?:\\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
 const PUBLIC_DOMAINS = new RegExp(
-  `^/api/v1/(overview|statistics|findings(?:/anomalous)?|compare(?:/(?:candidates|dashboard))?|site/summary|rating/(?:forecast|clean|own)(?:/months)?|sitemap(?:/publications/\\d+)?|institutions/\\d+(?:/accounts)?|accounts/${ENTITY_ID}(?:/publications)?|publications/${ENTITY_ID}(?:/history)?)$`,
+  `^/api/v1/(overview|statistics|findings(?:/anomalous)?|compare(?:/(?:candidates|dashboard))?|site/summary|rating/(?:forecast|own)(?:/months)?|sitemap(?:/publications/\\d+)?|institutions/\\d+(?:/accounts)?|accounts/${ENTITY_ID}(?:/publications)?|publications/${ENTITY_ID}(?:/history)?)$`,
   "i",
 );
 

@@ -309,6 +309,28 @@ export function anomalousEstimateSummary(
   return { headline: legacy.headline, detail: legacy.detail, secondary: null, tooltip };
 }
 
+/** Короткие однострочные подписи для компактных чипов схем аккаунта в таблице «Антинаходок». */
+export const ACCOUNT_PATTERN_SHORT_LABELS: Record<string, string> = {
+  early_pack: "Стартовый пакет",
+  regular_reactions: "Ровный отклик",
+  late_growth: "Поздний рост",
+  late_engagement: "Поздний хвост",
+  synchronous_waves: "Синхронные волны",
+  engagement_shift: "Скачок ERV",
+  night_reactions: "Ночные реакции",
+  view_packs: "Пакеты просмотров",
+  view_waves: "Волны просмотров",
+  level3_share: "Высокая доля L3",
+  promotion: "Продвижение ВК",
+  early_response: "Ранний отклик",
+  organized_response: "Организованный отклик",
+  reaction_view_link: "Расцепленный рост",
+};
+
+export function accountPatternShortLabel(kind: string): string {
+  return ACCOUNT_PATTERN_SHORT_LABELS[kind] ?? kind;
+}
+
 /** Устойчивые (статус 2) находки аккаунта поста — первыми. */
 export function hasPersistentFindings(row: { accountFindings: readonly { status: number }[] }): boolean {
   return row.accountFindings.some((item) => item.status === 2);

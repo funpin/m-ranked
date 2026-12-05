@@ -89,11 +89,12 @@ test("«Наш рейтинг» — открытая формула перед �
   await expect(method.getByTestId("weight-strip").locator("figcaption"))
     .toContainText("Telegram 25 %, VK 25 %, MAX 25 %, Rutube 25 %");
   await expect(method).not.toContainText("накрутк");
+  await expect(method.getByTestId("own-beta-badge")).toContainText("Тестируем варианты · v2");
   const methodBox = await method.boundingBox();
   const tableBox = await page.getByTestId("own-table").boundingBox();
   expect(methodBox!.y).toBeLessThan(tableBox!.y);
   await method.getByText("Пороги и правила").click();
-  await expect(page.getByTestId("own-thresholds")).toContainText("0,108 → 1,33");
+  await expect(page.getByTestId("own-thresholds")).toContainText("9,3 → 62,5");
   await expect(page.getByTestId("own-status")).toContainText("Месяц не закончен, данные на 21.11");
   const rows = page.getByTestId("own-row");
   await expect(rows).toHaveCount(3);

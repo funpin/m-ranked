@@ -82,7 +82,8 @@ def test_smart_inflation_needs_an_even_response_and_a_long_tail():
 
 def test_removed_reactions_never_exceed_the_month():
     item = rc.Inflation(reactions=900, smart=rc.Smart(0.0, 300.0, 1.5, 0.75, reactions=500))
-    assert rc.cleaned(month(interactions=1000), item).interactions == 0
+    assert rc.cleaned(month(interactions=1000), item, clean_formula=rc.FORMULA_CLEAN_V1).interactions == 0
+    assert rc.cleaned(month(interactions=1000), rc.Inflation(reactions=1500)).interactions == 0
 
 
 @pytest.mark.parametrize(("videos", "batch", "marked"), [(5, 4, True), (25, 25, True), (8, 3, False),
@@ -155,3 +156,58 @@ def test_clean_social_score_is_clipped_to_zero_hundred_and_matches_clipped_platf
     )
     social_high = rows_high[0]["explanation"]["categories"]["social"]["score"]
     assert 0.0 <= social_high <= 100.0
+
+
+def test_smart_account_v2_triggers_on_far_tail_only_when_min_reactions_met():
+    assert rc.FORMULA_CLEAN_CURRENT is rc.FORMULA_CLEAN_V2
+    assert rc.FORMULA_CLEAN_V2["version"] == 2
+    # Near tail below p90, far tail above p90 with >= 20 reactions -> triggers using far tail ratio/p90.
+    far_row = smart_row(
+        tail_ratio=0.3, tail_p90=0.75, late_reactions=100.0, late_views=5000.0,
+        far_tail_ratio=2.4, far_tail_p90=0.9, far_tail_median=0.2,
+        far_late_reactions=250.0, far_late_views=1000.0, early_reactions=1000.0, early_rate=0.2,
+    )
+    found = rc.smart_account(far_row, "max", interactions=2000)
+    assert found is not None
+    assert found.tail_ratio == pytest.approx(2.4) and found.tail_p90 == pytest.approx(0.9)
+    # Expected far excess = 250 - 1000 * 0.2 * 0.2 = 210; denom = 1000 + 100 + 250 = 1350.
+    assert found.reactions == round((210.0 / 1350.0) * 2000)
+    # Same with far_late_reactions < 20 -> abstains.
+    assert rc.smart_account({**far_row, "far_late_reactions": 15.0}, "max", interactions=2000) is None
+
+
+def test_smart_account_v2_sums_near_and_far_tail_excess():
+    both = smart_row(
+        tail_ratio=1.4, tail_p90=0.75, tail_median=0.24,
+        late_reactions=4000.0, early_reactions=21000.0, late_views=12000.0, early_rate=0.25,
+        far_tail_ratio=2.0, far_tail_p90=0.8, far_tail_median=0.2,
+        far_late_reactions=2000.0, far_late_views=4000.0,
+    )
+    found = rc.smart_account(both, "max", interactions=50_000)
+    # near excess = 4000 - 12000*0.25*0.24 = 3280; far excess = 2000 - 4000*0.25*0.2 = 1800; denom = 27000
+    assert found is not None
+    assert found.tail_ratio == pytest.approx(1.4) and found.tail_p90 == pytest.approx(0.75)
+    assert found.reactions == round(((3280.0 + 1800.0) / 27000.0) * 50_000)
+
+
+def test_cleaned_v2_uses_max_of_discounts_and_smart_without_double_count():
+    m = month(interactions=1000)
+    more_smart = rc.Inflation(reactions=120, smart=rc.Smart(0.02, 100.0, 1.5, 0.75, reactions=150))
+    more_pack = rc.Inflation(reactions=120, smart=rc.Smart(0.02, 100.0, 1.5, 0.75, reactions=80))
+    assert rc.cleaned(m, more_smart, clean_formula=rc.FORMULA_CLEAN_V2).interactions == 850
+    assert rc.cleaned(m, more_pack, clean_formula=rc.FORMULA_CLEAN_V2).interactions == 880
+    rows = rc.clean_month(
+        [institution("1", {"vk": m, "max": m})],
+        {("1", "vk"): more_smart, ("1", "max"): more_pack},
+        basis(**{"1": 70.0}), NAMES, basis_kind="fact", formula=rf.FORMULA_V2,
+        clean_formula=rc.FORMULA_CLEAN_V2,
+    )
+    platforms = rows[0]["explanation"]["platforms"]
+    assert platforms["vk"]["removedReactions"] == 120 and platforms["vk"]["smartReactions"] == 30
+    assert platforms["max"]["removedReactions"] == 120 and platforms["max"]["smartReactions"] == 0
+
+
+def test_clean_v1_remains_additive_when_explicitly_passed():
+    m = month(interactions=1000)
+    both = rc.Inflation(reactions=120, smart=rc.Smart(0.02, 100.0, 1.5, 0.75, reactions=150))
+    assert rc.cleaned(m, both, clean_formula=rc.FORMULA_CLEAN_V1).interactions == 730

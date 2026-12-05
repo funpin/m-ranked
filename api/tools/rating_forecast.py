@@ -21,6 +21,7 @@ import json
 import logging
 import sys
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -198,7 +199,8 @@ async def _record_clean(database: Any, month: date, status: str, as_of: datetime
         batches = {row["code"]: row for row in await database.fetch_all(
             sql.RUTUBE_BATCH, {"window_start": window_start, "window_end": min(window_end, as_of)})}
         results = rc.clean_month(institutions, inflation, basis, names, basis_kind=basis_kind, scale=scale,
-                                 formula=rf.FORMULA_CURRENT, rutube_batches=batches)
+                                 formula=rf.FORMULA_CURRENT, clean_formula=rc.FORMULA_CLEAN_CURRENT,
+                                 rutube_batches=batches)
         start, end = rf.month_window(month)
         formula = rc.FORMULA_CLEAN_CURRENT
         parameters = {"status": status, "period": rf.period_label(month), "basis": basis_kind,
@@ -232,29 +234,48 @@ async def _clean_published(database: Any, month: date, as_of: datetime, publishe
                                "fact", fact.period)
 
 
-async def run(database: Any, as_of: datetime, *, retrospective: list[date] | None = None) -> list[dict]:
+async def _emit(progress: Callable[[dict[str, Any]], Awaitable[None]] | None,
+                stage: str, state: str, percent: int, detail: str) -> None:
+    if progress is not None:
+        await progress({"type": "step", "stage": stage, "state": state,
+                        "percent": percent, "detail": detail})
+
+
+async def run(database: Any, as_of: datetime, *, retrospective: list[date] | None = None,
+              progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None) -> list[dict]:
     published = await _published(database)
     targets = ([(month, "retrospective") for month in retrospective] if retrospective
                else rf.months_to_forecast(as_of, published))
+    await _emit(progress, "forecast", "running", 56, "Пересчитываем текущие и итоговые месяцы")
     recorded = []
     for month, status in targets:
         result = await _forecast_month(database, month, status, as_of, published)
         if result is not None:
             recorded.append(result)
-    # «Без накрутки» опубликованных месяцев считается от факта: последние два
-    # каждую ночь (накопленные просмотры и состояния постов ещё меняются), месяцы
-    # ретроспективы — по запросу.
-    clean_months = ([month for month in retrospective if month in published] if retrospective
-                    else sorted(published)[-2:])
-    for month in clean_months:
-        await _clean_published(database, month, as_of, published)
     if not retrospective:
         for month in sorted(published)[-2:]:
             await database.admin_fetch_one(
                 "SELECT ops_and_admin.finalize_rating_forecast(%(formula_key)s, %(window_start)s) AS result",
                 {"formula_key": rf.FORMULA_KEY, "window_start": rf.month_window(month)[0]})
+    forecast_note = (f"Снимков: {len(recorded)}" if recorded else "Снимки актуальны")
+    await _emit(progress, "forecast", "done", 70, forecast_note)
+    # «Без накрутки» опубликованных месяцев считается от факта: последние два
+    # каждую ночь (накопленные просмотры и состояния постов ещё меняются), месяцы
+    # ретроспективы — по запросу.
+    clean_months = ([month for month in retrospective if month in published] if retrospective
+                    else sorted(published)[-2:])
+    await _emit(progress, "clean", "running", 76, "Очищаем аномалии VK и MAX")
+    cleaned = 0
+    for month in clean_months:
+        if await _clean_published(database, month, as_of, published) is not None:
+            cleaned += 1
+    clean_note = f"Пересчитано периодов: {cleaned}" if cleaned else "Данные актуальны"
+    await _emit(progress, "clean", "done", 86, clean_note)
     # «Наш рейтинг» — тем же прогоном, без своего таймера; сбой не мешает прогнозу.
-    await own_rating.run(database, as_of, retrospective=retrospective)
+    await _emit(progress, "own", "running", 92, "Пересчитываем V₈₀%/√N и ERV")
+    own_recorded = await own_rating.run(database, as_of, retrospective=retrospective)
+    own_note = f"Снимков: {len(own_recorded)}" if own_recorded else "Снимок обновлён"
+    await _emit(progress, "own", "done", 100, own_note)
     return recorded
 
 

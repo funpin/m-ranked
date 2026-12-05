@@ -68,15 +68,17 @@ def own_run():
                            "institutions": 133, "ranked": 2}}
 
 
-def own_rows():
+def own_rows(formula=None):
     from api import own_rating as own
+    f = own.FORMULA_V1 if formula is None else formula
     accounts = [own.AccountMonth(platform=platform, covered_days=20.9, posts=60, active_days=18, viewed_posts=55,
-                                 views=55_000, interactions=1100, pack_reactions=200 if platform == "vk" else 0)
+                                 views=55_000, interactions=1100, pack_reactions=200 if platform == "vk" else 0,
+                                 trimmed_views=980.0, raw_trimmed_views=1000.0)
                 for platform in ("telegram", "vk", "max")]
     institutions = [own.InstitutionMonth("aac11cf4-9cf6-5b88-b474-9691b38b8235", "Вуз А", 8000, tuple(accounts)),
                     own.InstitutionMonth("bac11cf4-9cf6-5b88-b474-9691b38b8235", "Вуз Б", 3000,
                                          (*accounts, own.AccountMonth("rutube", 9.0, 2, 2, 2, 100, 1)))]
-    rows = own.compute(institutions, elapsed_days=20.9, days_in_month=30)
+    rows = own.compute(institutions, elapsed_days=20.9, days_in_month=30, formula=f)
     return [{"institution_id": row["institutionId"], "legacy_id": None, "name": row["institutionId"][:4],
              "short_name": None, "score": row["score"], "rank": row["rank"], "explanation": row["explanation"]}
             for row in rows]
@@ -93,6 +95,44 @@ def test_own_rating_body_matches_the_contract():
     sources = {row["institutionId"][:4]: row["platforms"]["rutube"]["source"] for row in body["rows"]}
     assert sources == {"aac1": "no_account", "bac1": "no_data"}
     assert all(row["platforms"]["rutube"]["metrics"] is None for row in body["rows"])
+
+
+def test_own_rating_v2_body_matches_the_contract():
+    from api import own_rating as own
+    run_v2 = {**own_run(), "version": 2, "definition": own.FORMULA_V2,
+              "parameters": {**own_run()["parameters"], "formulaVersion": 2}}
+    body = rating.own_body(run_v2, own_rows(own.FORMULA_V2))
+    validate(body, "OwnRating")
+    assert body["formula"]["version"] == 2 and body["formula"]["beta"] is True
+    assert body["formula"]["reachExponent"] == 0.5 and body["formula"]["trimFraction"] == 0.1
+    assert body["formula"]["reach"]["telegram"] == {"low": 6.5, "high": 35.5}
+    assert body["formula"]["ervScaleBeta"]["max"] == 0.35
+    first = body["rows"][0]
+    assert first["platforms"]["vk"]["metrics"]["ervAdjusted"] is not None
+
+
+def test_admin_clean_rating_is_private_and_sets_no_store():
+    from fastapi.testclient import TestClient
+    from api.app import create_app
+    from api.config import Settings
+
+    app = create_app(Settings())
+    paths = {route.path for route in rating.router.routes if hasattr(route, "path")}
+    assert "/api/v1/rating/clean" not in paths and "/api/v1/rating/clean/months" not in paths
+    assert "/api/v1/admin/rating/clean" in paths and "/api/v1/admin/rating/clean/months" in paths
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.get("/api/v1/rating/clean").status_code == 404
+    assert client.get("/api/v1/rating/clean/months").status_code == 404
+    # Без сессии админ-маршрут не отдаёт данные (401 или 503 при неконфигурированном auth).
+    assert client.get("/api/v1/admin/rating/clean").status_code in (401, 503)
+    assert client.get("/api/v1/admin/rating/clean/months").status_code in (401, 503)
+    # Verify no-store header on admin clean response
+    class Read:
+        async def fetch_all(self, query, params=None):
+            return [{"month": "2026-10", "status": "retrospective", "as_of": RUN["as_of"]}]
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db=Read())))
+    resp = asyncio.run(rating.clean_months(request))
+    assert resp.headers.get("cache-control") == "no-store"
 
 
 def test_own_months_body_matches_the_contract():

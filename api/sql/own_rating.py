@@ -1,17 +1,18 @@
 """SQL «Нашего рейтинга»: аккаунты всех видимых вузов за окно месяца.
 
 Одна строка на аккаунт: покрытие окна сбором, посты и дни с публикациями,
-просмотры и взаимодействия зрелых постов, пакеты на постах, ровность отклика
-и хвостовой профиль. Площадку и баллы складывает api.own_rating.
+просмотры, 10%-усечённое среднее просмотров и взаимодействия зрелых постов,
+вычеты из 0099 с фоллбеком context_recheck, ровность отклика, хвостовой профиль
+(включая дальний хвост 14–30 сут.) и флаг organized_response (Вариант А).
+Площадку и баллы складывает api.own_rating.
 """
-from .rating import _SIGNAL_SIZE
 
 # Rutube — по дате загрузки видео (как в М-Рейтинге и формуле), прочие — по дате
 # публикации. Загрузка не позже публикации, поэтому published_at >= window_start
 # ограничивает и видео: так обе ветки идут по publication_account_published_idx.
 # Покрытие: аккаунт собирается с начала окна, если добавлен раньше или его
 # история догружена до начала окна; иначе — с даты добавления.
-OWN_ACCOUNTS = f"""
+OWN_ACCOUNTS = """
 WITH account AS (
     SELECT account.id, account.institution_id, account.platform::text AS platform,
            CASE WHEN account.created_at <= %(window_start)s OR EXISTS (
@@ -32,7 +33,7 @@ WITH account AS (
        AND publication.published_at >= %(window_start)s
        AND (account.platform = 'rutube' OR publication.published_at < %(window_end)s)
 ), post AS (
-    SELECT publication.account_id, publication.counted_at,
+    SELECT publication.account_id, publication.id AS publication_id, publication.counted_at,
            publication.published_at <= %(mature_before)s AS mature,
            CASE WHEN latest.views_quality IN ('invalid', 'suspected_reset') THEN NULL
                 ELSE latest.views_count END AS views,
@@ -44,11 +45,16 @@ WITH account AS (
                                ELSE latest.comments_count END, 0)
                + coalesce(CASE WHEN latest.shares_quality IN ('invalid', 'suspected_reset') THEN NULL
                                ELSE latest.shares_count END, 0) AS interactions,
+           -- Вычеты 0099: при review_status объяснено/отклонено/ошибка — 0;
+           -- при понижении context_recheck ниже уровня 2 постовые episode_* не списываются,
+           -- остаются только аккаунтные discounted_views и account_discounted_reactions.
            CASE WHEN coalesce(state.review_status, 'unreviewed') IN ('explained', 'dismissed', 'data_error') THEN 0
-                ELSE coalesce(state.discounted_views, 0) END AS wave_views,
-           CASE WHEN coalesce(state.review_status, 'unreviewed') NOT IN ('explained', 'dismissed', 'data_error')
-                 AND coalesce(recheck.effective_level, state.level) = 3
-                THEN state.signals END AS signals
+                WHEN coalesce(recheck.effective_level, state.level, 0) < 2 THEN coalesce(state.discounted_views, 0)
+                ELSE coalesce(state.discounted_views_full, 0) END AS raw_disc_views,
+           CASE WHEN coalesce(state.review_status, 'unreviewed') IN ('explained', 'dismissed', 'data_error') THEN 0
+                WHEN coalesce(recheck.effective_level, state.level, 0) < 2
+                THEN coalesce(state.account_discounted_reactions, 0)
+                ELSE coalesce(state.discounted_reactions, 0) END AS raw_disc_reactions
       FROM publication
       LEFT JOIN analytics.publication_latest latest
         ON latest.publication_id = publication.id AND NOT latest.synthetic AND latest.quality <> 'invalid'
@@ -60,22 +66,15 @@ WITH account AS (
        AND state.review_status = 'unreviewed'
      WHERE publication.counted_at >= %(window_start)s AND publication.counted_at < %(window_end)s
 ), sized AS (
-    -- Пакет поста: крупнейший эпизод каждой метрики (сигналы силы ≥ 0.7 у постов
-    -- уровня 3, без пробелов в замерах и списаний площадкой), по просмотрам — и
-    -- волны/всплески без отклика. NULL-размер — это 0, а не весь пост.
-    SELECT post.*,
+    SELECT post.account_id, post.publication_id, post.counted_at, post.mature,
+           post.views, post.reactions, post.interactions,
            CASE WHEN post.views IS NULL THEN 0
-                ELSE least(greatest(post.wave_views, coalesce(pack.views, 0)), post.views) END AS pack_views,
+                ELSE least(post.raw_disc_views, post.views) END AS pack_views,
            CASE WHEN post.views IS NULL THEN 0
-                ELSE least(coalesce(pack.reactions, 0), post.interactions) END AS pack_reactions
+                ELSE least(post.raw_disc_reactions, post.interactions) END AS pack_reactions,
+           CASE WHEN post.views IS NULL THEN NULL
+                ELSE greatest(0, post.views - least(post.raw_disc_views, post.views)) END AS clean_views
       FROM post
-      LEFT JOIN LATERAL (
-          SELECT max({_SIGNAL_SIZE}) FILTER (WHERE s->>'metric' = 'views') AS views,
-                 max({_SIGNAL_SIZE}) FILTER (WHERE s->>'metric' = 'reactions') AS reactions
-            FROM jsonb_array_elements(post.signals) s
-           WHERE (s->>'strength')::numeric >= 0.7
-             AND coalesce(s->'render'->>'kind', '') NOT IN ('gap', 'write_off')
-      ) pack ON post.signals IS NOT NULL
 ), totals AS (
     SELECT account_id, count(*) AS posts,
            count(DISTINCT (counted_at AT TIME ZONE 'Europe/Moscow')::date) AS active_days,
@@ -91,6 +90,32 @@ WITH account AS (
            coalesce(sum(pack_reactions), 0)::bigint AS pack_reactions,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY reactions) AS median_reactions
       FROM sized GROUP BY account_id
+), ranked_mature AS (
+    SELECT account_id, clean_views, views,
+           count(*) OVER (PARTITION BY account_id) AS cnt,
+           row_number() OVER (PARTITION BY account_id ORDER BY clean_views, publication_id) AS rn_clean,
+           row_number() OVER (PARTITION BY account_id ORDER BY views, publication_id) AS rn_raw
+      FROM sized WHERE mature AND views IS NOT NULL
+), trimmed_mature AS (
+    SELECT account_id,
+           coalesce(avg(clean_views) FILTER (WHERE rn_clean > floor(0.10 * cnt) AND rn_clean <= cnt - floor(0.10 * cnt)),
+                    avg(clean_views))::float8 AS mature_trimmed_views,
+           coalesce(avg(views) FILTER (WHERE rn_raw > floor(0.10 * cnt) AND rn_raw <= cnt - floor(0.10 * cnt)),
+                    avg(views))::float8 AS mature_raw_trimmed_views
+      FROM ranked_mature GROUP BY account_id
+), ranked_all AS (
+    SELECT account_id, clean_views, views,
+           count(*) OVER (PARTITION BY account_id) AS cnt,
+           row_number() OVER (PARTITION BY account_id ORDER BY clean_views, publication_id) AS rn_clean,
+           row_number() OVER (PARTITION BY account_id ORDER BY views, publication_id) AS rn_raw
+      FROM sized WHERE views IS NOT NULL
+), trimmed_all AS (
+    SELECT account_id,
+           coalesce(avg(clean_views) FILTER (WHERE rn_clean > floor(0.10 * cnt) AND rn_clean <= cnt - floor(0.10 * cnt)),
+                    avg(clean_views))::float8 AS trimmed_views,
+           coalesce(avg(views) FILTER (WHERE rn_raw > floor(0.10 * cnt) AND rn_raw <= cnt - floor(0.10 * cnt)),
+                    avg(views))::float8 AS raw_trimmed_views
+      FROM ranked_all GROUP BY account_id
 ), grouped AS (
     -- Ровность отклика: разброс log реакций внутри дня публикации сверх
     -- пуассоновского, по постам с ≥ 3 реакциями (как в «М-Рейтинге без накрутки»).
@@ -104,13 +129,22 @@ WITH account AS (
                             - avg(1.0 / reactions) FILTER (WHERE n >= 2))) AS evenness
       FROM grouped GROUP BY account_id
 ), tail AS (
-    -- Хвостовые профили своих дат: сколько их, сколько со статусом 2 и средняя
-    -- доля поздних реакций сверх медианного хвоста площадки.
+    -- Хвостовые профили своих дат: статус 2 и средняя доля избыточных поздних
+    -- реакций (4–14 сут. + дальний хвост 14–30 сут. farTail при наличии).
     SELECT profile.account_id, count(*) AS profiles, count(*) FILTER (WHERE profile.status = 2) AS confident,
-           avg(greatest(0, (profile.metrics->>'lateReactions')::float8
-                           - (profile.metrics->>'lateViews')::float8 * (profile.metrics->>'earlyRate')::float8
-                             * (profile.metrics->'cohort'->>'median')::float8)
-               / nullif((profile.metrics->>'lateReactions')::float8 + (profile.metrics->>'earlyReactions')::float8, 0))
+           avg(least(1.0, (
+               greatest(0.0, coalesce((profile.metrics->>'lateReactions')::float8, 0.0)
+                             - coalesce((profile.metrics->>'lateViews')::float8, 0.0)
+                               * coalesce((profile.metrics->>'earlyRate')::float8, 0.0)
+                               * coalesce((profile.metrics->'cohort'->>'median')::float8, 0.0))
+               + greatest(0.0, coalesce((profile.metrics->'farTail'->>'lateReactions')::float8, 0.0)
+                               - coalesce((profile.metrics->'farTail'->>'lateViews')::float8, 0.0)
+                                 * coalesce((profile.metrics->>'earlyRate')::float8, 0.0)
+                                 * coalesce((profile.metrics->'farTail'->'cohort'->>'median')::float8,
+                                            (profile.metrics->'cohort'->>'median')::float8, 0.0))
+           ) / nullif(coalesce((profile.metrics->>'earlyReactions')::float8, 0.0)
+                      + coalesce((profile.metrics->>'lateReactions')::float8, 0.0)
+                      + coalesce((profile.metrics->'farTail'->>'lateReactions')::float8, 0.0), 0.0)))
                AS late_share
       FROM analytics.account_tail_profile profile
       JOIN account ON account.id = profile.account_id
@@ -127,14 +161,24 @@ SELECT account.institution_id::text AS institution_id, account.id::text AS accou
        coalesce(totals.mature_interactions, 0) AS mature_interactions,
        coalesce(totals.mature_pack_views, 0) AS mature_pack_views,
        coalesce(totals.mature_pack_reactions, 0) AS mature_pack_reactions,
+       trimmed_mature.mature_trimmed_views, trimmed_mature.mature_raw_trimmed_views,
        coalesce(totals.viewed_posts, 0) AS viewed_posts, coalesce(totals.views, 0) AS views,
        coalesce(totals.interactions, 0) AS interactions, coalesce(totals.pack_views, 0) AS pack_views,
        coalesce(totals.pack_reactions, 0) AS pack_reactions,
+       trimmed_all.trimmed_views, trimmed_all.raw_trimmed_views,
        totals.median_reactions::float8 AS median_reactions,
        coalesce(evenness.residuals, 0) AS residuals, evenness.evenness::float8 AS evenness,
-       coalesce(tail.profiles, 0) AS profiles, coalesce(tail.confident, 0) AS confident, tail.late_share
+       coalesce(tail.profiles, 0) AS profiles, coalesce(tail.confident, 0) AS confident, tail.late_share,
+       EXISTS (
+           SELECT 1 FROM analytics.account_anomaly_finding finding
+            WHERE finding.account_id = account.id
+              AND finding.kind = 'organized_response'
+              AND finding.status >= 1
+       ) AS has_organized_response
   FROM account
   LEFT JOIN totals ON totals.account_id = account.id
+  LEFT JOIN trimmed_mature ON trimmed_mature.account_id = account.id
+  LEFT JOIN trimmed_all ON trimmed_all.account_id = account.id
   LEFT JOIN evenness ON evenness.account_id = account.id
   LEFT JOIN tail ON tail.account_id = account.id
  ORDER BY account.institution_id, account.platform, account.id

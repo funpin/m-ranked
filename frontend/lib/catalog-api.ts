@@ -77,5 +77,7 @@ export function catalogReader(incoming:Headers,fetcher:Fetcher=fetch,base=proces
     storage:()=>request(client.GET("/api/v1/admin/storage")),
     servers:(range:"1h"|"3h"|"day"|"week",server?:string)=>request(client.GET("/api/v1/admin/servers",{params:{query:{range,server}}})),
     collectors:(range:"1h"|"3h"|"day"|"week",server?:string)=>request(client.GET("/api/v1/admin/collectors",{params:{query:{range,server}}})),
+    ratingCleanMonths:()=>request(client.GET("/api/v1/admin/rating/clean/months")),
+    ratingClean:(month?:string)=>request(client.GET("/api/v1/admin/rating/clean",{params:{query:month ? {month} : {}}})),
   };
 }

@@ -108,7 +108,7 @@ export function PublicationDetail({history,historyLimit=100,analysis=null,sample
     {/* Заголовок и кнопки «назад/вперёд» остаются на месте, а данные прошлого
         поста прячутся сразу: иначе на экране несколько секунд висели чужие
         графики и числа, неотличимые от новых. */}
-    <NavigationBoundary fallback={<PublicationSkeleton />}>
+    <NavigationBoundary fallback={<PublicationSkeleton chrome={false} />}>
     {p.deletedAt && history.archivedText ? (
       <Card className="mb-4">
         <CardHeader>
