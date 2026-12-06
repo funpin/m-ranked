@@ -62,7 +62,41 @@ FORMULA_V1: dict[str, Any] = {
                      "minResiduals": 10, "needsLateExcess": True, "cap": "platform_median_erv"},
 }
 
-FORMULA_CURRENT = FORMULA_V1
+FORMULA_V2: dict[str, Any] = {
+    "formulaKey": FORMULA_KEY,
+    "version": 2,
+    "beta": True,
+    "timezone": "Europe/Moscow",
+    "firstMonth": "2026-11",
+    "weights": {"telegram": 0.25, "vk": 0.25, "max": 0.25, "rutube": 0.25},
+    "activeDays": {"perDays": 30, "full": {"telegram": 24, "vk": 24, "max": 24, "rutube": 8}},
+    "scale": {"kind": "log", "anchors": "p10-p90"},
+    "viewsAgg": {"kind": "trimmed_mean", "trimFraction": 0.1},
+    "reachExponent": 0.5,
+    "reach": {"telegram": {"low": 6.5, "high": 35.5}, "vk": {"low": 9.3, "high": 62.5},
+              "max": {"low": 4.8, "high": 17.9}, "rutube": {"low": 0.11, "high": 5.2}},
+    "ervScaleRefViews": 1000,
+    "ervScaleBeta": {"telegram": 0.2, "vk": 0.1, "max": 0.35, "rutube": 0.0},
+    "erv": {"telegram": {"low": 0.0093, "high": 0.0354}, "vk": {"low": 0.0099, "high": 0.0295},
+            "max": {"low": 0.0109, "high": 0.038}, "rutube": {"low": 0.0015, "high": 0.0391}},
+    "minPosts": {"telegram": 8, "vk": 8, "max": 8, "rutube": 4},
+    "minCoverageDays": 14,
+    "partialBelow": 0.9,
+    "minPlatforms": 3,
+    "matureAfterDays": 3,
+    "closeAfterDay": 7,
+    "rutubeBy": "uploaded",
+    "discounts": {"views": "discounted_views_full", "reactions": "discounted_reactions",
+                  "recheckBelowLevel": 2, "recheckFallbackViews": "discounted_views",
+                  "recheckFallbackReactions": "account_discounted_reactions"},
+    "lateExcess": {"tailStatus": 2, "minProfiles": 10, "majority": 0.5, "expectedTail": "cohort_median",
+                   "includeFarTail": True, "combine": "max(discounts, late)"},
+    "evenResponse": {"maxEvenness": {"telegram": 0.1, "vk": 0.25, "max": 0.1}, "minMedianReactions": 30,
+                     "minResiduals": 10, "needsLateExcess": False, "exemptFindings": ["organized_response"],
+                     "cap": "platform_median_erv_adjusted"},
+}
+
+FORMULA_CURRENT = FORMULA_V2
 
 
 @dataclass(frozen=True)
@@ -88,6 +122,10 @@ class AccountMonth:
     evenness: float | None = None
     median_reactions: float | None = None
     residuals: int = 0
+    # V2: 10 %-усечённые средние просмотры поста (чистые и без очистки) и флаг organized_response (Вариант А).
+    trimmed_views: float | None = None
+    raw_trimmed_views: float | None = None
+    has_organized_response: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,15 +149,33 @@ class PlatformMonth:
     pack_reactions: int
     late_reactions: int
     even: bool
+    trimmed_views: float | None = None
+    raw_trimmed_views: float | None = None
 
 
 def even_account(account: AccountMonth, formula: Mapping[str, Any] = FORMULA_CURRENT) -> bool:
     rule = formula["evenResponse"]
+    if account.has_organized_response and "organized_response" in rule.get("exemptFindings", ()):
+        return False
     limit = rule["maxEvenness"].get(account.platform)
     return (limit is not None and account.evenness is not None and account.evenness <= limit
             and (account.median_reactions or 0) >= rule["minMedianReactions"]
             and account.residuals >= rule["minResiduals"]
             and (account.late_share is not None or not rule["needsLateExcess"]))
+
+
+def _weighted_trimmed(items: list[AccountMonth], *, raw: bool) -> float | None:
+    weighted = []
+    for item in items:
+        if item.viewed_posts <= 0:
+            continue
+        val = item.raw_trimmed_views if raw else item.trimmed_views
+        if val is not None:
+            weighted.append((val, item.viewed_posts))
+    if not weighted:
+        return None
+    total_posts = sum(weight for _, weight in weighted)
+    return sum(val * weight for val, weight in weighted) / total_posts
 
 
 def combine(accounts: Iterable[AccountMonth], formula: Mapping[str, Any] = FORMULA_CURRENT) -> PlatformMonth:
@@ -136,7 +192,9 @@ def combine(accounts: Iterable[AccountMonth], formula: Mapping[str, Any] = FORMU
         pack_views=sum(min(item.pack_views, item.views) for item in items),
         pack_reactions=sum(min(item.pack_reactions, item.interactions) for item in items),
         late_reactions=sum(int(round((item.late_share or 0.0) * item.interactions)) for item in items),
-        even=any(even_account(item, formula) for item in items))
+        even=any(even_account(item, formula) for item in items),
+        trimmed_views=_weighted_trimmed(items, raw=False),
+        raw_trimmed_views=_weighted_trimmed(items, raw=True))
 
 
 def log_subscore(value: float | None, low: float, high: float) -> float:
@@ -150,9 +208,37 @@ def removed_interactions(month: PlatformMonth) -> int:
     return min(month.interactions, max(month.pack_reactions, month.late_reactions))
 
 
-def clean_erv(month: PlatformMonth) -> float | None:
+def _views_level(month: PlatformMonth, *, clean: bool, formula: Mapping[str, Any]) -> float | None:
+    if formula.get("version", 1) >= 2:
+        trimmed = month.trimmed_views if clean else month.raw_trimmed_views
+        if trimmed is not None:
+            return max(0.0, trimmed)
+    views = month.views - (month.pack_views if clean else 0)
+    return views / month.viewed_posts if month.viewed_posts else None
+
+
+def adjusted_erv(erv: float | None, views_level: float | None, platform: str,
+                 formula: Mapping[str, Any] = FORMULA_CURRENT) -> float | None:
+    if erv is None:
+        return None
+    if formula.get("version", 1) < 2:
+        return erv
+    beta = float(formula["ervScaleBeta"].get(platform, 0.0))
+    if beta == 0.0:
+        return erv
+    if views_level is None or views_level <= 0:
+        return None
+    ref = float(formula["ervScaleRefViews"])
+    return erv * ((views_level / ref) ** beta)
+
+
+def clean_erv(month: PlatformMonth, platform: str | None = None,
+              formula: Mapping[str, Any] = FORMULA_V1) -> float | None:
     views = month.views - month.pack_views
-    return (month.interactions - removed_interactions(month)) / views if views > 0 else None
+    erv = (month.interactions - removed_interactions(month)) / views if views > 0 else None
+    if platform is not None and formula.get("version", 1) >= 2:
+        return adjusted_erv(erv, _views_level(month, clean=True, formula=formula), platform, formula)
+    return erv
 
 
 @dataclass(frozen=True)
@@ -173,20 +259,29 @@ def platform_score(platform: str, month: PlatformMonth | None, students: int | N
     if month.covered_days < needed:
         return PlatformScore(None, "no_data", {}, {"coveredDays": round(month.covered_days, 1)})
     partial = month.covered_days < formula["partialBelow"] * elapsed_days or students is None
+    v2 = formula.get("version", 1) >= 2
     views = month.views - (month.pack_views if clean else 0)
     interactions = month.interactions - (removed_interactions(month) if clean else 0)
-    average = views / month.viewed_posts if month.viewed_posts else None
-    reach = average / students if average is not None and students else None
+    average = _views_level(month, clean=clean, formula=formula)
+    exponent = float(formula.get("reachExponent", 1.0)) if v2 else 1.0
+    reach = average / (students ** exponent) if average is not None and students else None
     erv = interactions / views if views > 0 else None
+    erv_metric = adjusted_erv(erv, average, platform, formula) if v2 else erv
     capped = False
-    if clean and month.even and erv_cap is not None and erv is not None and erv > erv_cap:
-        erv, capped = erv_cap, True
-    metrics = {"posts": month.posts, "activeDays": month.active_days, "coveredDays": round(month.covered_days, 1),
-               "avgViews": round(average, 1) if average is not None else None, "students": students,
-               "reach": round(reach, 5) if reach is not None else None, "erv": round(erv, 5) if erv is not None else None,
-               "removedViews": month.pack_views if clean else 0,
-               "removedInteractions": removed_interactions(month) if clean else 0,
-               "evenCapped": capped}
+    if clean and month.even and erv_cap is not None and erv_metric is not None and erv_metric > erv_cap:
+        erv_metric, capped = erv_cap, True
+        if not v2:
+            erv = erv_metric
+    metrics: dict[str, Any] = {
+        "posts": month.posts, "activeDays": month.active_days, "coveredDays": round(month.covered_days, 1),
+        "avgViews": round(average, 1) if average is not None else None, "students": students,
+        "reach": round(reach, 5) if reach is not None else None, "erv": round(erv, 5) if erv is not None else None,
+        "removedViews": month.pack_views if clean else 0,
+        "removedInteractions": removed_interactions(month) if clean else 0,
+        "evenCapped": capped,
+    }
+    if v2:
+        metrics["ervAdjusted"] = round(erv_metric, 5) if erv_metric is not None else None
     source = "partial" if partial else "formula"
     if month.posts == 0:
         return PlatformScore(0.0, "no_posts" if not partial else "partial",
@@ -194,8 +289,9 @@ def platform_score(platform: str, month: PlatformMonth | None, students: int | N
     full_days = formula["activeDays"]["full"][platform] / formula["activeDays"]["perDays"]
     share = min(1.0, month.active_days / month.covered_days) if month.covered_days > 0 else 0.0
     activity = 100.0 * min(1.0, share / full_days)
-    reach_score = log_subscore(reach, **formula["reachPerStudent"][platform])
-    engagement = log_subscore(erv, **formula["erv"][platform])
+    reach_bounds = formula["reach"][platform] if v2 else formula["reachPerStudent"][platform]
+    reach_score = log_subscore(reach, **reach_bounds)
+    engagement = log_subscore(erv_metric, **formula["erv"][platform])
     # Малая выборка: охват и вовлечённость пропорционально числу постов, порог —
     # на долю месяца, которую площадку собирали.
     needed_posts = formula["minPosts"][platform] * min(1.0, month.covered_days / days_in_month)
@@ -204,11 +300,12 @@ def platform_score(platform: str, month: PlatformMonth | None, students: int | N
     return PlatformScore(sum(subscores.values()) / 3, source, subscores, metrics)
 
 
-def median_clean_erv(months: Iterable[tuple[PlatformMonth, float]], formula: Mapping[str, Any] = FORMULA_CURRENT) -> float | None:
-    """Медиана очищенного ERV площадки среди площадок с полным покрытием и постами."""
+def median_clean_erv(months: Iterable[tuple[PlatformMonth, float]], formula: Mapping[str, Any] = FORMULA_CURRENT,
+                     *, platform: str | None = None) -> float | None:
+    """Медиана очищенного (в v2 — скорректированного) ERV площадки среди площадок с полным покрытием и постами."""
     values = [erv for month, elapsed in months
               if month.posts > 0 and month.covered_days >= formula["partialBelow"] * elapsed
-              and (erv := clean_erv(month)) is not None]
+              and (erv := clean_erv(month, platform=platform, formula=formula)) is not None]
     return statistics.median(values) if values else None
 
 
@@ -229,7 +326,7 @@ def compute(institutions: Iterable[InstitutionMonth], *, elapsed_days: float, da
         months[institution.institution_id] = {platform: combine(accounts, formula)
                                               for platform, accounts in grouped.items() if platform in PLATFORMS}
     caps = {platform: median_clean_erv(((value[platform], elapsed_days) for value in months.values()
-                                        if platform in value), formula) for platform in PLATFORMS}
+                                        if platform in value), formula, platform=platform) for platform in PLATFORMS}
     weights = formula["weights"]
     computed: dict[str, dict[str, Any]] = {}
     for institution in items:

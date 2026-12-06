@@ -147,25 +147,11 @@ SELECT result.institution_id::text AS institution_id, category.key AS category,
 
 # ---- М-Рейтинг без накрутки (api.rating_clean) ----
 
-# Размер эпизода сигнала: поля render у разных признаков разные. Крупнейшее из
-# них — оценка снизу числа реакций или просмотров, пришедших пакетом.
-_SIGNAL_SIZE = """greatest(
-    coalesce((s->'render'->>'episodeGrowth')::numeric, 0),
-    CASE WHEN s->>'metric' = 'reactions' THEN coalesce((s->'render'->>'episodeReactions')::numeric, 0)
-         ELSE coalesce((s->'render'->>'episodeViews')::numeric, 0) END,
-    coalesce((s->'render'->>'burstLower')::numeric, 0),
-    coalesce((s->'render'->>'burst')::numeric, 0),
-    CASE WHEN s->'render'->>'kind' = 'lead'
-         THEN coalesce((s->'render'->>'reactionsDelta')::numeric - (s->'render'->>'expected')::numeric, 0)
-         ELSE coalesce((s->'render'->>'actual')::numeric - (s->'render'->>'expected')::numeric, 0) END,
-    coalesce((s->'render'->>'slope')::numeric
-             * ((s->'render'->>'endAge')::numeric - (s->'render'->>'startAge')::numeric) / 3600, 0))"""
-
-# Накрутка по постам VK и MAX наших вузов за месяц: у поста уровня 3 —
-# крупнейший эпизод каждой метрики (сила не ниже 0.7; пробел в замерах и
-# списание площадкой не считаются), по просмотрам — и волны/всплески без отклика.
+# Вычеты по постам VK и MAX наших вузов за месяц из колонок 0099
+# (discounted_views_full и discounted_reactions) с фоллбеком context_recheck
+# на аккаунтные вычеты при понижении уровня ниже 2.
 # Зрелые посты — как в PLATFORM_MONTH, чтобы вычитать из того же подмножества.
-PLATFORM_INFLATION = f"""
+PLATFORM_INFLATION = """
 WITH coded AS (
     SELECT code.institution_id, code.external_id AS code
       FROM catalog.institution_external_id code
@@ -174,8 +160,7 @@ WITH coded AS (
 ), post AS (
     SELECT coded.code, account.platform::text AS platform,
            publication.published_at <= %(mature_before)s AS mature,
-           CASE WHEN latest.views_quality IN ('invalid', 'suspected_reset') THEN NULL
-                ELSE latest.views_count END AS views,
+           latest.views_count AS views,
            coalesce(CASE WHEN latest.reactions_quality IN ('invalid', 'suspected_reset') THEN NULL
                          ELSE latest.reactions_count END, 0)
                + coalesce(CASE WHEN latest.comments_quality IN ('invalid', 'suspected_reset') THEN NULL
@@ -183,10 +168,12 @@ WITH coded AS (
                + coalesce(CASE WHEN latest.shares_quality IN ('invalid', 'suspected_reset') THEN NULL
                                ELSE latest.shares_count END, 0) AS interactions,
            CASE WHEN coalesce(state.review_status, 'unreviewed') IN ('explained', 'dismissed', 'data_error') THEN 0
-                ELSE coalesce(state.discounted_views, 0) END AS wave_views,
-           CASE WHEN coalesce(state.review_status, 'unreviewed') NOT IN ('explained', 'dismissed', 'data_error')
-                 AND coalesce(recheck.effective_level, state.level) = 3
-                THEN state.signals END AS signals
+                WHEN coalesce(recheck.effective_level, state.level, 0) < 2 THEN coalesce(state.discounted_views, 0)
+                ELSE coalesce(state.discounted_views_full, 0) END AS raw_disc_views,
+           CASE WHEN coalesce(state.review_status, 'unreviewed') IN ('explained', 'dismissed', 'data_error') THEN 0
+                WHEN coalesce(recheck.effective_level, state.level, 0) < 2
+                THEN coalesce(state.account_discounted_reactions, 0)
+                ELSE coalesce(state.discounted_reactions, 0) END AS raw_disc_reactions
       FROM catalog.visible_platform_account account
       JOIN coded ON coded.institution_id = account.institution_id
       JOIN ingest.publication publication
@@ -206,16 +193,9 @@ WITH coded AS (
      WHERE account.platform IN ('vk', 'max')
 ), sized AS (
     SELECT post.code, post.platform, post.mature,
-           least(greatest(post.wave_views, coalesce(pack.views, 0)), post.views) AS removed_views,
-           least(coalesce(pack.reactions, 0), post.interactions) AS removed_reactions
+           least(post.raw_disc_views, post.views) AS removed_views,
+           least(post.raw_disc_reactions, post.interactions) AS removed_reactions
       FROM post
-      LEFT JOIN LATERAL (
-          SELECT max({_SIGNAL_SIZE}) FILTER (WHERE s->>'metric' = 'views') AS views,
-                 max({_SIGNAL_SIZE}) FILTER (WHERE s->>'metric' = 'reactions') AS reactions
-            FROM jsonb_array_elements(post.signals) s
-           WHERE (s->>'strength')::numeric >= 0.7
-             AND coalesce(s->'render'->>'kind', '') NOT IN ('gap', 'write_off')
-      ) pack ON post.signals IS NOT NULL
 )
 SELECT code, platform,
        count(*) FILTER (WHERE mature) AS mature_posts,
@@ -293,7 +273,12 @@ SELECT account.code, account.platform, evenness.residuals, evenness.evenness::fl
        (tail.metrics->>'lateReactions')::float8 AS late_reactions,
        (tail.metrics->>'earlyReactions')::float8 AS early_reactions,
        (tail.metrics->>'lateViews')::float8 AS late_views,
-       (tail.metrics->>'earlyRate')::float8 AS early_rate
+       (tail.metrics->>'earlyRate')::float8 AS early_rate,
+       (tail.metrics->'farTail'->>'ratio')::float8 AS far_tail_ratio,
+       (tail.metrics->'farTail'->'cohort'->>'p90')::float8 AS far_tail_p90,
+       (tail.metrics->'farTail'->'cohort'->>'median')::float8 AS far_tail_median,
+       (tail.metrics->'farTail'->>'lateReactions')::float8 AS far_late_reactions,
+       (tail.metrics->'farTail'->>'lateViews')::float8 AS far_late_views
   FROM account
   JOIN totals ON totals.account_id = account.id
   LEFT JOIN evenness ON evenness.account_id = account.id

@@ -193,7 +193,8 @@ test("findings switches to the anomalous ranking with its own sorts and keeps th
   await expect(rows.first()).toContainText("признаки искусственной активности");
   await expect(rows.first()).toContainText(/92\s%/);
   await expect(rows.first()).toContainText(/\+4\s900 просмотров/);
-  await expect(rows.nth(1)).toContainText("Повторяющийся стартовый пакет реакций");
+  await expect(rows.nth(1).getByTestId("anomalous-account-pattern-pill")).toHaveText("Стартовый пакет");
+  await expect(rows.nth(1).getByTestId("anomalous-account-pattern-pill")).toHaveAttribute("title", "Схема аккаунта: Повторяющийся стартовый пакет реакций");
   await expect(rows.nth(1)).toContainText(/\+180 реакций/);
   // Доля ещё не посчитана — прочерк, а не ноль.
   await expect(rows.nth(3).getByRole("button", { name: /Доля ещё не посчитана/ })).toHaveText("—");
@@ -206,7 +207,9 @@ test("findings switches to the anomalous ranking with its own sorts and keeps th
   await expect(page).toHaveURL(/source=account_pattern/);
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(1)).toContainText("нет признаков");
-  await expect(rows.nth(1)).toContainText("Волны просмотров по стене");
+  const accountPills = rows.nth(1).getByTestId("anomalous-account-pattern-pill");
+  await expect(accountPills).toHaveText(["Стартовый пакет", "Волны просмотров"]);
+  await expect(accountPills.nth(1)).toHaveAttribute("title", "Схема аккаунта: Волны просмотров по стене");
   await sourceFilter.getByRole("radio", { name: "Все" }).check({ force: true });
   await expect(page).not.toHaveURL(/source=/);
   await page.getByTestId("findings-view-tabs").getByRole("link", { name: "Выше нормы" }).click();

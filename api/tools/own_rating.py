@@ -55,6 +55,8 @@ def account_month(row: dict[str, Any], formula: dict[str, Any] = own.FORMULA_CUR
     late = (row["late_share"] if row["late_share"] is not None and profiles >= rule["minProfiles"]
             and row["confident"] >= rule["majority"] * profiles else None)
     prefix = "mature_" if mature else ""
+    trimmed = row.get(f"{prefix}trimmed_views")
+    raw_trimmed = row.get(f"{prefix}raw_trimmed_views")
     return own.AccountMonth(
         platform=row["platform"], covered_days=float(row["covered_days"]), posts=int(row["posts"]),
         active_days=int(row["active_days"]),
@@ -62,7 +64,10 @@ def account_month(row: dict[str, Any], formula: dict[str, Any] = own.FORMULA_CUR
         views=int(row[f"{prefix}views"]), interactions=int(row[f"{prefix}interactions"]),
         pack_views=int(row[f"{prefix}pack_views"]), pack_reactions=int(row[f"{prefix}pack_reactions"]),
         late_share=float(late) if late is not None else None,
-        evenness=row["evenness"], median_reactions=row["median_reactions"], residuals=int(row["residuals"] or 0))
+        evenness=row["evenness"], median_reactions=row["median_reactions"], residuals=int(row["residuals"] or 0),
+        trimmed_views=float(trimmed) if trimmed is not None else None,
+        raw_trimmed_views=float(raw_trimmed) if raw_trimmed is not None else None,
+        has_organized_response=bool(row.get("has_organized_response")))
 
 
 def institutions(names: list[dict[str, Any]], rows: list[dict[str, Any]],

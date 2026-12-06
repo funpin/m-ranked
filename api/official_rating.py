@@ -8,6 +8,7 @@ import math
 import os
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -18,15 +19,24 @@ from .errors import ApiProblem
 
 logger = logging.getLogger(__name__)
 
+ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
 BASE = "https://www.m-rating.ru/"
 CATEGORIES = {"social": "social", "telegram": "tg", "vk": "vk", "max": "ok",
               "rutube": "rt"}
 # Сводный балл в места категорий не входит; хранится в evidence справкой для
 # прогноза (сводное место прошлого месяца на вкладке «Рейтинг»).
 EVIDENCE_EXTRA = ("consolidated",)
-# Решение владельца: покрытие на главной пересчитывается не чаще раза в две
-# недели, и только кнопкой панели.
-COVERAGE_INTERVAL_DAYS = 14
+
+
+async def _emit(progress: ProgressCallback | None, stage: str, state: str,
+                percent: int, detail: str, **extra: Any) -> None:
+    if progress is None:
+        return
+    event: dict[str, Any] = {"type": "step", "stage": stage, "state": state,
+                             "percent": percent, "detail": detail}
+    event.update(extra)
+    await progress(event)
 
 
 def _allow(url: str) -> bool:
@@ -123,7 +133,9 @@ def _parse_month(config: str, selected: dict[str, Any], source: bytes,
 
 
 async def refresh(request, actor: str, correlation: uuid.UUID, *,
-                  update_coverage: bool = False) -> bool | None:
+                  update_coverage: bool = False,
+                  progress: ProgressCallback | None = None,
+                  summary: dict[str, Any] | None = None) -> bool | None:
     """Забирает официальный рейтинг и записывает все новые для базы периоды.
 
     Запускается только кнопкой панели: всё, что связано с М-Рейтингом,
@@ -142,6 +154,7 @@ async def refresh(request, actor: str, correlation: uuid.UUID, *,
             raise ApiProblem(409, "Conflict", "Корреляционный идентификатор уже использован")
         return None
     try:
+        await _emit(progress, "fetch", "running", 6, "Забираем config.js и файл m-rating.ru")
         async with httpx.AsyncClient(timeout=30, trust_env=False, headers={"User-Agent": "m-ranked-api/1"}) as client:
             config_bytes, _ = await _fetch(client, urljoin(BASE, "js/config.js"), 1_000_000)
             config = config_bytes.decode("utf-8")
@@ -151,7 +164,18 @@ async def refresh(request, actor: str, correlation: uuid.UUID, *,
             source, source_url = await _fetch(client, urljoin(BASE, path_match.group(1)), 8*1024*1024)
         parsed = [_parse_month(config, month, source, source_url)
                   for month in _filled_months(source)]
+        reference_total = len(parsed[-1]["rankings"]["social"])
+        latest_period = parsed[-1]["period"]
+        await _emit(progress, "fetch", "done", 16, f"{len(parsed)} мес. · {reference_total} вузов")
+
+        await _emit(progress, "match", "running", 22, "Сопоставляем названия вузов с каталогом")
+        before_codes = await _existing_code_count(database)
         codes = await _institution_codes(database, parsed[-1]["evidence"]["items"])
+        added_codes = max(0, len(codes) - before_codes) if before_codes is not None else 0
+        match_note = f"{len(codes)} привязано" + (f" (+{added_codes})" if added_codes else "")
+        await _emit(progress, "match", "done", 32, match_note)
+
+        await _emit(progress, "import", "running", 38, "Дописываем периоды и обновляем покрытие")
         # Записанные периоды не переписываются, но дополняются вузами, у
         # которых за этот период ещё ничего нет: так новый или впервые
         # привязанный вуз получает всю опубликованную историю, а не только
@@ -161,18 +185,35 @@ async def refresh(request, actor: str, correlation: uuid.UUID, *,
                 "SELECT DISTINCT period,institution_id::text AS institution_id"
                 " FROM rating.official_institution_rating_observation"):
             recorded.setdefault(row["period"], set()).add(row["institution_id"])
-        for month in parsed:
-            missing = {institution: code for institution, code in codes.items()
-                       if institution not in recorded.get(month["period"], set())}
-            if not missing:
-                continue
+        imported_periods = 0
+        to_import = [
+            (month, {institution: code for institution, code in codes.items()
+                     if institution not in recorded.get(month["period"], set())})
+            for month in parsed
+        ]
+        to_import = [(month, missing) for month, missing in to_import if missing]
+        for index, (month, missing) in enumerate(to_import, 1):
             # Каждому периоду свой корреляционный идентификатор: импорт
             # отвергает повторное использование одного и того же.
             await _import_month(database, missing, month, actor,
                                 uuid.uuid5(correlation, month["period"]))
+            imported_periods += 1
+            step_pct = 38 + int(8 * index / len(to_import))
+            await _emit(progress, "import", "running", step_pct,
+                        f"Записан период {month['period']} ({index}/{len(to_import)})")
+        coverage_stats: dict[str, int] = {}
+        recounted: bool | None = None
         if update_coverage:
-            return await _update_coverage(database, parsed[-1], actor, correlation)
-        return None
+            recounted = await _update_coverage(database, parsed[-1], actor, correlation, stats=coverage_stats)
+        rated_now = coverage_stats.get("ratedInstitutions", len(codes))
+        import_note = (f"+{imported_periods} пер. · покрытие {rated_now} / {reference_total}"
+                       if imported_periods else f"Покрытие {rated_now} / {reference_total}")
+        if summary is not None:
+            summary.update(period=latest_period, months=len(parsed), importedPeriods=imported_periods,
+                           linkedInstitutions=len(codes), addedLinks=added_codes,
+                           ratedInstitutions=rated_now, referenceInstitutions=reference_total)
+        await _emit(progress, "import", "done", 50, import_note)
+        return recounted
     except ApiProblem:
         raise
     except Exception:
@@ -180,7 +221,7 @@ async def refresh(request, actor: str, correlation: uuid.UUID, *,
         raise
 
 
-async def recount_forecast(database: Any) -> bool:
+async def recount_forecast(database: Any, *, progress: ProgressCallback | None = None) -> bool:
     """Пересчитывает снимки прогноза сразу после загрузки кнопкой.
 
     Ночное задание (api.tools.rating_forecast, 01:47) ставилось после ночной
@@ -192,7 +233,11 @@ async def recount_forecast(database: Any) -> bool:
     from .tools import rating_forecast
 
     try:
-        await rating_forecast.run(database, datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        if progress is None:
+            await rating_forecast.run(database, now)
+        else:
+            await rating_forecast.run(database, now, progress=progress)
         return True
     except Exception as error:
         logger.error("прогноз М-Рейтинга после загрузки не пересчитан: %s", type(error).__name__)
@@ -200,13 +245,12 @@ async def recount_forecast(database: Any) -> bool:
 
 
 async def _update_coverage(database: Any, parsed: dict[str, Any], actor: str,
-                           correlation: uuid.UUID) -> bool:
-    """Снимает покрытие: вузы раздела «Социальные сети» и наши вузы с кодом.
+                           correlation: uuid.UUID, *, stats: dict[str, int] | None = None) -> bool:
+    """Обновляет снимок покрытия: вузы раздела «Социальные сети» и наши вузы с кодом.
 
-    Only the admin button updates coverage, including an already imported
-    month, and not more often than every COVERAGE_INTERVAL_DAYS: a newer
-    snapshot is kept and False is returned. The first snapshot with our count
-    (0086) is taken regardless of the age of the older reference-only one.
+    При ручном запуске кнопкой панели чекпоинт обновляется всегда: знаменатель
+    (число вузов раздела «Социальные сети» в М-Рейтинге) и аудит фиксируют
+    актуальное состояние без 14-дневной блокировки.
     """
     from .sql.site import RATED_INSTITUTIONS
 
@@ -216,15 +260,10 @@ async def _update_coverage(database: Any, parsed: dict[str, Any], actor: str,
     async with database.admin() as connection:
         async with connection.transaction():
             await connection.execute("SELECT pg_advisory_xact_lock(782194601)")
-            recent = await (await connection.execute("""
-                SELECT 1 FROM ops_and_admin.operational_checkpoint
-                 WHERE checkpoint_key='admin.m_rating.coverage' AND scope_type='system'
-                   AND scope_id IS NULL AND platform IS NULL AND value ? 'ratedInstitutions'
-                   AND updated_at > transaction_timestamp() - make_interval(days => %(days)s)
-                """, {"days": COVERAGE_INTERVAL_DAYS})).fetchone()
-            if recent:
-                return False
             rated = (await (await connection.execute(RATED_INSTITUTIONS)).fetchone())["rated_institutions"]
+            if stats is not None:
+                stats["institutions"] = count
+                stats["ratedInstitutions"] = rated
             value = json.dumps({"institutions": count, "ratedInstitutions": rated,
                                 "period": parsed["period"], "sourceUrl": parsed["sourceUrl"],
                                 "updatedAt": parsed["fetchedAt"].isoformat()})
@@ -242,6 +281,19 @@ async def _update_coverage(database: Any, parsed: dict[str, Any], actor: str,
                   'official_rating_coverage',%(id)s,%(value)s::jsonb,'success')
                 """, {"actor": actor, "id": correlation, "value": value})
     return True
+
+
+async def _existing_code_count(database: Any) -> int | None:
+    """Сколько видимых вузов уже имели код m-rating до автопривязки."""
+    try:
+        row = await database.admin_fetch_one(
+            "SELECT count(*)::integer AS total"
+            " FROM catalog.institution_external_id link"
+            " JOIN catalog.visible_institution institution ON institution.id = link.institution_id"
+            " WHERE link.namespace = 'm-rating' AND link.valid_to IS NULL")
+        return int(row["total"]) if row and row.get("total") is not None else None
+    except Exception:
+        return None
 
 
 async def _institution_codes(database: Any, items: list[dict[str, Any]]) -> dict[str, str]:

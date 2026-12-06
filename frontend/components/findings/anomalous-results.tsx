@@ -15,7 +15,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { FINDING_TITLES } from "@/lib/compare-dashboard";
 import { publicationHref } from "@/lib/entity-routes";
-import { ANOMALOUS_SORT_OPTIONS, anomalousEstimateSummary, findingsHrefQuery, isNewSince, type ParsedFindingsQuery } from "@/lib/findings";
+import { ANOMALOUS_SORT_OPTIONS, accountPatternShortLabel, anomalousEstimateSummary, findingsHrefQuery, isNewSince, type ParsedFindingsQuery } from "@/lib/findings";
 import { formatMetric } from "@/lib/format";
 import { queryHref } from "@/lib/params";
 import type { AnomalousFindingsPage, AnomalousPost } from "@/lib/types";
@@ -147,10 +147,11 @@ function Signals({ row }: { row: AnomalousPost }) {
       </span>
     ) : null}
     {patternKinds.map((kind) => {
-      const label = accountPatternLabel(kind);
-      return <Badge key={kind} variant="outline" data-testid="anomalous-account-pattern-pill" title={`Схема аккаунта: ${label}`}
-        className="h-auto max-w-full whitespace-normal py-0.5 text-left text-[11px] font-normal leading-snug">
-        {label}
+      const fullLabel = accountPatternLabel(kind);
+      const shortLabel = accountPatternShortLabel(kind);
+      return <Badge key={kind} variant="outline" data-testid="anomalous-account-pattern-pill" title={`Схема аккаунта: ${fullLabel}`}
+        className="h-auto rounded-md px-1.5 py-0.5 text-[11px] font-normal leading-none whitespace-nowrap">
+        {shortLabel}
       </Badge>;
     })}
   </div>;

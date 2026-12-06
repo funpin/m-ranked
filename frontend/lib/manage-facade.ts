@@ -249,10 +249,13 @@ export async function submitManage(request: NextRequest, fetcher: typeof fetch =
   const headers = forwardingHeaders(request);
   headers.set("X-XSRF-TOKEN", csrf);
   headers.set("Content-Type", "application/json");
-  const json = request.headers.get("x-mranked-response") === "json";
+  const responseMode = request.headers.get("x-mranked-response");
+  const json = responseMode === "json";
+  const stream = responseMode === "stream" && path === "/manage/m-rating/update";
   const correlation = fields.correlation_id ?? crypto.randomUUID();
   if (!UUID.test(correlation)) return failure(400, "Некорректный идентификатор команды");
   headers.set("X-Correlation-Id", correlation);
+  if (stream) headers.set("Accept", "application/x-ndjson");
   const allowed = new Set([...required, "short_name", "title", "url", "telegram", "vk", "max_account", "rutube", "expected_row_version", "expected_account_versions"]);
   const storageField = (key: string) => STORAGE.test(path) && STORAGE_FIELD.test(key);
   for (const key of Object.keys(fields)) if ((!allowed.has(key) && !storageField(key)) || key === "csrf_token") delete fields[key];
@@ -262,8 +265,33 @@ export async function submitManage(request: NextRequest, fetcher: typeof fetch =
       method: "POST", headers, body: JSON.stringify({ path, fields }), cache: "no-store", redirect: "error",
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(900_000)]),
     });
-  } catch { return commandFailure("unavailable", correlation, json); }
+  } catch {
+    if (stream) {
+      return new NextResponse(
+        `${JSON.stringify({ type: "error", stage: "fetch", percent: 5, message: "Не удалось обновить М‑Рейтинг: сервис управления временно недоступен." })}\n`,
+        { status: 200, headers: { ...NO_STORE, "Content-Type": "application/x-ndjson; charset=utf-8", "X-Accel-Buffering": "no" } },
+      );
+    }
+    return commandFailure("unavailable", correlation, json);
+  }
+  if (stream && upstream.ok && upstream.body) {
+    return new NextResponse(upstream.body, {
+      status: 200,
+      headers: { ...NO_STORE, "Content-Type": "application/x-ndjson; charset=utf-8", "X-Accel-Buffering": "no" },
+    });
+  }
   const payload = await boundedJson(upstream);
+  if (stream && !upstream.ok) {
+    if (upstream.status === 401) return failure(401, "Требуется вход администратора");
+    if (upstream.status === 403) return failure(403, "Доступ к управлению недоступен");
+    const message = upstream.status === 409
+      ? "Не удалось обновить М‑Рейтинг: операция уже выполнена."
+      : "Не удалось обновить М‑Рейтинг: сервер вернул ошибку.";
+    return new NextResponse(
+      `${JSON.stringify({ type: "error", stage: "fetch", percent: 5, message })}\n`,
+      { status: 200, headers: { ...NO_STORE, "Content-Type": "application/x-ndjson; charset=utf-8", "X-Accel-Buffering": "no" } },
+    );
+  }
   if (!upstream.ok) {
     if (upstream.status === 401) return commandResult("/manage?sign_in=failed", json);
     if (upstream.status === 404) return commandFailure("not-found", correlation, json);

@@ -251,3 +251,25 @@ test("bulk table actions get the command result as JSON instead of a redirect", 
   const form = await submitManage(request("/manage/platform-accounts/7/disable", body), server().fetcher);
   assert.equal(form.status, 303);
 });
+
+test("m-rating update streams NDJSON progress when requested and falls back to 303 for plain forms", async () => {
+  const body = `csrf_token=${csrf}&expected_row_version=0&correlation_id=${correlation}`;
+  const ndjson = '{"type":"step","stage":"fetch","state":"done","percent":16,"detail":"ok"}\n{"type":"done","percent":100}\n';
+  const upstream = server((init) => {
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("accept"), "application/x-ndjson");
+    assert.equal(headers.get("X-XSRF-TOKEN"), csrf);
+    return new Response(ndjson, { status: 200, headers: { "Content-Type": "application/x-ndjson; charset=utf-8" } });
+  });
+  const streamed = await submitManage(request("/manage/m-rating/update", body, { "x-mranked-response": "stream" }), upstream.fetcher);
+  assert.equal(streamed.status, 200);
+  assert.equal(streamed.headers.get("content-type"), "application/x-ndjson; charset=utf-8");
+  assert.equal(streamed.headers.get("cache-control"), "no-store");
+  assert.equal(streamed.headers.get("x-accel-buffering"), "no");
+  assert.equal(await streamed.text(), ndjson);
+
+  // Для обычной HTML-формы без заголовка — прежний 303-редирект.
+  const plain = await submitManage(request("/manage/m-rating/update", body), server(() => Response.json({ location: "/manage?m_rating_status=updated" })).fetcher);
+  assert.equal(plain.status, 303);
+  assert.equal(plain.headers.get("location"), "/manage?m_rating_status=updated");
+});

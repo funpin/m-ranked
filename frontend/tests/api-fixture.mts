@@ -223,7 +223,7 @@ function ratingClean(month: string): Schema["RatingClean"] {
 
 function ownRating(): Schema["OwnRating"] {
   const metrics = (posts: number, activeDays: number, removedInteractions = 0, evenCapped = false): Schema["OwnRatingPlatformMetrics"] =>
-    ({ posts, activeDays, coveredDays: 20.9, avgViews: 1200, students: 8000, reach: 0.15, erv: 0.021, removedViews: 0,
+    ({ posts, activeDays, coveredDays: 20.9, avgViews: 1200, students: 8000, reach: 13.42, erv: 0.021, ervAdjusted: 0.022, removedViews: 0,
       removedInteractions, evenCapped });
   const platform = (score: number, rawScore = score, removed = 0, even = false): Schema["OwnRatingPlatform"] =>
     ({ source: "formula", score, rawScore, subscores: { activity: 100, reach: score, engagement: score - 10 }, metrics: metrics(60, 18, removed, even) });
@@ -232,10 +232,12 @@ function ownRating(): Schema["OwnRating"] {
   const row = (id: number, name: string, rank: number, score: number, rawRank: number, rawScore: number, partial: boolean,
     platforms: Schema["OwnRatingRow"]["platforms"]): Schema["OwnRatingRow"] =>
     ({ institutionId: uuid(8, id), legacyId: id, name, shortName: null, rank, score, rawRank, rawScore, partial, platforms });
-  const formula = { version: 1, weights: { telegram: 0.25, vk: 0.25, max: 0.25, rutube: 0.25 },
+  const formula = { version: 2, beta: true, weights: { telegram: 0.25, vk: 0.25, max: 0.25, rutube: 0.25 },
     activeDays: { perDays: 30, full: { telegram: 24, vk: 24, max: 24, rutube: 8 } },
-    reachPerStudent: { telegram: { low: 0.065, high: 0.42 }, vk: { low: 0.108, high: 1.33 }, max: { low: 0.038, high: 0.27 }, rutube: { low: 0.0014, high: 0.14 } },
-    erv: { telegram: { low: 0.0085, high: 0.036 }, vk: { low: 0.009, high: 0.03 }, max: { low: 0.012, high: 0.05 }, rutube: { low: 0.0015, high: 0.038 } },
+    reachExponent: 0.5, trimFraction: 0.1,
+    reach: { telegram: { low: 6.5, high: 35.5 }, vk: { low: 9.3, high: 62.5 }, max: { low: 4.8, high: 17.9 }, rutube: { low: 0.11, high: 5.2 } },
+    ervScaleRefViews: 1000, ervScaleBeta: { telegram: 0.2, vk: 0.1, max: 0.35, rutube: 0.0 },
+    erv: { telegram: { low: 0.0093, high: 0.0354 }, vk: { low: 0.0099, high: 0.0295 }, max: { low: 0.0109, high: 0.038 }, rutube: { low: 0.0015, high: 0.0391 } },
     minPosts: { telegram: 8, vk: 8, max: 8, rutube: 4 } };
   return { month: "2026-11", status: "running", period: "Ноябрь 2026", asOf: "2026-11-20T22:47:00Z", institutions: 4, ranked: 3, formula, rows: [
     row(1, "Университет на четырёх площадках", 1, 78.4, 1, 78.4, false, { telegram: platform(80), vk: platform(78), max: platform(76), rutube: platform(80) }),
@@ -628,11 +630,11 @@ const server = createServer(async (request, response) => {
     { month: "2026-09", status: "retrospective", asOf: "2026-10-16T22:10:00Z" },
   ] } satisfies Schema["RatingForecastMonths"]);
   if (url.pathname === "/api/v1/rating/forecast") return json(ratingForecast(url.searchParams.get("month") ?? "2026-10"));
-  if (url.pathname === "/api/v1/rating/clean/months") return json({ months: [
+  if (url.pathname === "/api/v1/admin/rating/clean/months") return json({ months: [
     { month: "2026-10", status: "retrospective", asOf: "2026-11-17T20:00:00Z" },
     { month: "2026-09", status: "retrospective", asOf: "2026-11-17T20:00:00Z" },
   ] } satisfies Schema["RatingForecastMonths"]);
-  if (url.pathname === "/api/v1/rating/clean") return json(ratingClean(url.searchParams.get("month") ?? "2026-10"));
+  if (url.pathname === "/api/v1/admin/rating/clean") return json(ratingClean(url.searchParams.get("month") ?? "2026-10"));
   if (url.pathname === "/api/v1/rating/own/months") return json({ months: [
     { month: "2026-11", status: "running", asOf: "2026-11-20T22:47:00Z" }] } satisfies Schema["RatingForecastMonths"]);
   if (url.pathname === "/api/v1/rating/own") return json(ownRating());

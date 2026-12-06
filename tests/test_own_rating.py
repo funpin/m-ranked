@@ -56,8 +56,8 @@ def test_activity_is_a_share_of_collected_days():
 
 
 def test_reach_divides_by_actual_students_without_floor():
-    # 0.42 просмотра поста на студента — верх шкалы Telegram; у вуза на 263 студента это 111 просмотров.
-    small = score("telegram", account("telegram", views=100 * 111), students=263)
+    # V1: 0.42 просмотра поста на студента — верх шкалы Telegram; у вуза на 263 студента это 111 просмотров.
+    small = score("telegram", account("telegram", views=100 * 111), students=263, formula=own.FORMULA_V1)
     assert small.subscores["reach"] == pytest.approx(100)
     assert small.metrics["reach"] == pytest.approx(111 / 263, abs=1e-5)
 
@@ -106,14 +106,14 @@ def test_late_excess_and_packs_take_the_larger_not_the_sum():
 def test_even_response_with_long_tail_caps_engagement_at_platform_median():
     even = dict(evenness=0.03, median_reactions=120, residuals=40)
     smart = account("max", interactions=27_000, late_share=0.13, **even)
-    assert own.even_account(smart)
-    # Ровный отклик без уверенного хвоста не ограничивается (мобилизованная аудитория).
-    assert not own.even_account(account("max", interactions=27_000, **even))
+    assert own.even_account(smart, formula=own.FORMULA_V1)
+    # В V1 ровный отклик без уверенного хвоста не ограничивается.
+    assert not own.even_account(account("max", interactions=27_000, **even), formula=own.FORMULA_V1)
     # Rutube правила ровности нет.
-    assert not own.even_account(account("rutube", late_share=0.5, **even))
-    capped = score("max", smart, erv_cap=0.02)
+    assert not own.even_account(account("rutube", late_share=0.5, **even), formula=own.FORMULA_V1)
+    capped = score("max", smart, erv_cap=0.02, formula=own.FORMULA_V1)
     assert capped.metrics["erv"] == 0.02 and capped.metrics["evenCapped"]
-    assert score("max", smart, erv_cap=0.02, clean=False).metrics["evenCapped"] is False
+    assert score("max", smart, erv_cap=0.02, clean=False, formula=own.FORMULA_V1).metrics["evenCapped"] is False
 
 
 def test_null_pack_sizes_do_not_write_off_whole_posts():
@@ -166,3 +166,61 @@ def test_missing_student_count_marks_platform_and_institution_as_partial():
     rows = own.compute([no_students], elapsed_days=30, days_in_month=30)
     assert rows[0]["explanation"]["partial"] is True
     assert rows[0]["explanation"]["platforms"]["vk"]["source"] == "partial"
+
+
+def test_v2_reach_uses_trimmed_views_and_sqrt_students():
+    assert own.FORMULA_CURRENT is own.FORMULA_V2
+    assert own.FORMULA_V2["version"] == 2 and own.FORMULA_V2["beta"] is True
+    # V80% = 3550 при N = 10 000 -> 3550 / 100 = 35.5 (верхняя граница Telegram = 100 баллов).
+    item = account("telegram", views=100 * 9000, trimmed_views=3550.0, raw_trimmed_views=4000.0)
+    res = score("telegram", item, students=10_000, formula=own.FORMULA_V2)
+    assert res.metrics["avgViews"] == pytest.approx(3550.0)
+    assert res.metrics["reach"] == pytest.approx(35.5)
+    assert res.subscores["reach"] == pytest.approx(100.0)
+    raw = score("telegram", item, students=10_000, clean=False, formula=own.FORMULA_V2)
+    assert raw.metrics["avgViews"] == pytest.approx(4000.0)
+
+
+def test_v2_erv_is_scaled_by_views_beta():
+    # MAX beta=0.35, ref=1000: trimmed_views=8000 -> scale = 8**0.35.
+    item = account("max", views=100 * 8000, interactions=100 * 160, trimmed_views=8000.0, raw_trimmed_views=8000.0)
+    res = score("max", item, students=10_000, formula=own.FORMULA_V2)
+    expected_adj = 0.02 * (8.0 ** 0.35)
+    assert res.metrics["erv"] == pytest.approx(0.02)
+    assert res.metrics["ervAdjusted"] == pytest.approx(expected_adj, rel=1e-4)
+    assert res.subscores["engagement"] == pytest.approx(
+        own.log_subscore(expected_adj, **own.FORMULA_V2["erv"]["max"]), rel=1e-4
+    )
+    # Rutube beta=0.0 -> adjusted equals raw ERV.
+    ru = score("rutube", account("rutube", views=5000, interactions=100, trimmed_views=5000.0),
+               students=10_000, formula=own.FORMULA_V2)
+    assert ru.metrics["ervAdjusted"] == pytest.approx(ru.metrics["erv"])
+
+
+def test_v2_even_response_triggers_without_tail_unless_organized_response():
+    even = dict(evenness=0.04, median_reactions=120, residuals=40)
+    no_tail = account("max", interactions=12_000, **even)
+    organized = account("vk", interactions=12_000, has_organized_response=True, **even)
+    assert own.even_account(no_tail, formula=own.FORMULA_V2) is True
+    assert own.even_account(organized, formula=own.FORMULA_V2) is False
+    # Cap applies to adjusted ERV in v2.
+    capped = score("max", account("max", views=100 * 2000, interactions=100 * 100, trimmed_views=2000.0, **even),
+                   students=10_000, erv_cap=0.02, formula=own.FORMULA_V2)
+    assert capped.metrics["evenCapped"] is True
+    assert capped.metrics["ervAdjusted"] == pytest.approx(0.02)
+
+
+def test_v2_zero_clean_views_does_not_crash():
+    wiped = account("vk", views=5000, interactions=200, pack_views=5000, pack_reactions=200,
+                    trimmed_views=0.0, raw_trimmed_views=500.0)
+    res = score("vk", wiped, students=10_000, formula=own.FORMULA_V2)
+    assert res.subscores["reach"] == 0.0
+    assert res.subscores["engagement"] == 0.0
+    assert res.metrics["erv"] is None and res.metrics["ervAdjusted"] is None
+
+
+def test_v1_formula_remains_unchanged_and_compatible():
+    assert own.FORMULA_V1["version"] == 1
+    assert "reachPerStudent" in own.FORMULA_V1 and "beta" not in own.FORMULA_V1
+    rows = own.compute([institution("a", *four())], elapsed_days=30, days_in_month=30, formula=own.FORMULA_V1)
+    assert rows[0]["rank"] == 1 and "ervAdjusted" not in rows[0]["explanation"]["platforms"]["vk"]["metrics"]

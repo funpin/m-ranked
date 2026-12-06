@@ -29,7 +29,10 @@ def test_only_admin_button_refreshes_coverage_even_when_the_month_is_known(monke
     recounted = asyncio.run(official_rating.refresh(request, "operator", correlation, update_coverage=button))
     importer.assert_not_awaited()
     if button:
-        update.assert_awaited_once_with(database, parsed, "operator", correlation)
+        assert update.await_count == 1
+        args, kwargs = update.await_args
+        assert args == (database, parsed, "operator", correlation)
+        assert isinstance(kwargs.get("stats"), dict)
         assert recounted is True
     else:
         update.assert_not_awaited()
@@ -81,26 +84,67 @@ class _Context:
         return False
 
 
-@pytest.mark.parametrize("recent", [False, True])
-def test_coverage_snapshot_is_taken_at_most_every_two_weeks(recent):
+def test_coverage_snapshot_always_updates_on_manual_refresh():
     import json
     from datetime import datetime, timezone
-    connection = _Connection(recent, rated=100)
+    connection = _Connection(recent=True, rated=126)
     database = SimpleNamespace(admin=lambda: _Context(connection))
     parsed = {"period": "Сентябрь 2026", "sourceUrl": "https://www.m-rating.ru/data/r.json",
               "fetchedAt": datetime(2026, 10, 16, tzinfo=timezone.utc),
               "rankings": {"social": {str(i): (i, 1.0) for i in range(233)}}}
-    recounted = asyncio.run(official_rating._update_coverage(database, parsed, "operator", uuid.uuid4()))
+    stats: dict[str, int] = {}
+    recounted = asyncio.run(official_rating._update_coverage(
+        database, parsed, "operator", uuid.uuid4(), stats=stats))
     writes = [params for statement, params in connection.statements if "INSERT" in statement]
-    if recent:
-        assert recounted is False and writes == []
-    else:
-        assert recounted is True
-        assert json.loads(writes[0]["value"]) | {} == {
-            "institutions": 233, "ratedInstitutions": 100, "period": "Сентябрь 2026",
-            "sourceUrl": "https://www.m-rating.ru/data/r.json", "updatedAt": "2026-10-16T00:00:00+00:00"}
-        guard = connection.statements[1]
-        assert guard[1] == {"days": 14} and "ratedInstitutions" in guard[0]
+    assert recounted is True
+    assert stats == {"institutions": 233, "ratedInstitutions": 126}
+    assert json.loads(writes[0]["value"]) == {
+        "institutions": 233, "ratedInstitutions": 126, "period": "Сентябрь 2026",
+        "sourceUrl": "https://www.m-rating.ru/data/r.json", "updatedAt": "2026-10-16T00:00:00+00:00"}
+
+
+def test_site_coverage_sql_counts_rated_institutions_live_from_catalog():
+    from api.sql import site as site_sql
+    assert "official_rated_institution_count" not in site_sql.COVERAGE
+    assert "code.namespace='m-rating'" in site_sql.COVERAGE
+    assert "official_social_rating_count()" in site_sql.COVERAGE
+
+
+def test_refresh_emits_structured_progress_events(monkeypatch):
+    parsed = {"period": "Ноябрь 2026", "evidence": {"items": []},
+              "rankings": {"social": {str(i): (i, 1.0) for i in range(233)}}}
+    database = SimpleNamespace(
+        admin_fetch_one=AsyncMock(side_effect=[None, {"total": 115}]),
+        admin_fetch_all=AsyncMock(return_value=[]),
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db=database)))
+    monkeypatch.setattr(official_rating, "_fetch", AsyncMock(side_effect=[
+        (b'year: 2026, ratingsJson: "ratings.json"', "https://m-rating.ru/js/config.js"),
+        (b'{}', "https://m-rating.ru/ratings.json")]))
+    monkeypatch.setattr(official_rating, "_filled_months", lambda _: [{}])
+    monkeypatch.setattr(official_rating, "_parse_month", lambda *_: parsed)
+    monkeypatch.setattr(official_rating, "_institution_codes", AsyncMock(return_value={"a": "1", "b": "2"}))
+    monkeypatch.setattr(official_rating, "_import_month", AsyncMock())
+
+    async def fake_update(_db, _parsed, _actor, _corr, *, stats=None):
+        if stats is not None:
+            stats.update(institutions=233, ratedInstitutions=126)
+        return True
+
+    monkeypatch.setattr(official_rating, "_update_coverage", fake_update)
+    events: list[dict] = []
+    summary: dict = {}
+
+    async def collect(event: dict) -> None:
+        events.append(event)
+
+    asyncio.run(official_rating.refresh(
+        request, "operator", uuid.uuid4(), update_coverage=True, progress=collect, summary=summary))
+    done_stages = [e["stage"] for e in events if e.get("state") == "done"]
+    assert done_stages == ["fetch", "match", "import"]
+    assert summary["ratedInstitutions"] == 126
+    assert summary["referenceInstitutions"] == 233
+    assert summary["importedPeriods"] == 1
 
 
 def test_failed_source_does_not_replace_the_reference_count(monkeypatch):

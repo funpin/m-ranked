@@ -49,7 +49,7 @@ export function partialNote(row: Pick<OwnRatingRow, "platforms">): string | null
 }
 
 /** Подсказка к баллу площадки: части балла и исходные числа. */
-export function platformTitle(item: OwnRatingPlatform): string {
+export function platformTitle(item: OwnRatingPlatform, version = 1): string {
   switch (item.source) {
     case "no_account": return "Аккаунта нет — 0 баллов";
     case "no_posts": return "За месяц ни одной публикации — 0 баллов";
@@ -62,8 +62,15 @@ export function platformTitle(item: OwnRatingPlatform): string {
   const metrics = item.metrics;
   if (metrics) {
     parts.push(`публикаций ${metrics.posts}, дней с публикациями ${metrics.activeDays} из ${Math.round(metrics.coveredDays)}`);
-    if (metrics.reach !== null) parts.push(`просмотров поста на студента ${plain(metrics.reach)}`);
-    if (metrics.erv !== null) parts.push(`вовлечённость ${percent(metrics.erv)}`);
+    if (metrics.reach !== null) {
+      parts.push(version >= 2 ? `охват ${plain(metrics.reach)} (V₈₀%/√N)` : `просмотров поста на студента ${plain(metrics.reach)}`);
+    }
+    if (metrics.erv !== null) {
+      const adj = version >= 2 && metrics.ervAdjusted != null && metrics.ervAdjusted !== metrics.erv
+        ? ` (с поправкой ${percent(metrics.ervAdjusted)})`
+        : "";
+      parts.push(`вовлечённость ${percent(metrics.erv)}${adj}`);
+    }
   }
   if (item.source === "partial") parts.push("собрана часть месяца");
   return parts.join("; ");

@@ -13,9 +13,9 @@ const HIDE_RAW = "hidden sm:table-cell";
 const RAW_TITLE = "Место по той же формуле, если засчитать всё, включая статистически необычную активность";
 
 /** Балл площадки полоской её цвета; бледный хвост — сколько было бы без очистки. */
-function PlatformCell({ item, platform }: { item: OwnRatingPlatform; platform: OwnPlatformKey }) {
+function PlatformCell({ item, platform, version }: { item: OwnRatingPlatform; platform: OwnPlatformKey; version: number }) {
   const removed = removedNote(item);
-  const title = [platformTitle(item), removed].filter(Boolean).join(". ");
+  const title = [platformTitle(item, version), removed].filter(Boolean).join(". ");
   return <>
     <ScoreBar value={item.score} platform={platform} ghost={item.rawScore} title={title} />
     {removed ? <span className="sr-only">{removed}</span> : null}
@@ -63,7 +63,7 @@ export function OwnTable({ own }: { own: OwnRating }) {
           </TableCell>
           <TableCell className="w-36 font-semibold"><ScoreBar value={row.score} title={`Без очистки ${row.rawScore.toFixed(1)}`} ghost={row.rawScore} /></TableCell>
           {OWN_PLATFORMS.map(({ key }) => <TableCell key={key} className={cn(HIDE_PLATFORMS, "w-32")}>
-            <PlatformCell item={row.platforms[key]} platform={key} />
+            <PlatformCell item={row.platforms[key]} platform={key} version={own.formula.version} />
           </TableCell>)}
           <TableCell className={HIDE_RAW}><RawPlace row={row} /></TableCell>
         </TableRow>;

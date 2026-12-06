@@ -45,7 +45,34 @@ FORMULA_CLEAN_V1: dict[str, Any] = {
     "rutubeBatch": {"mark": True, "minVideos": 5, "minBatch": 3},
 }
 
-FORMULA_CLEAN_CURRENT = FORMULA_CLEAN_V1
+FORMULA_CLEAN_V2: dict[str, Any] = {
+    "formulaKey": CLEAN_KEY,
+    "version": 2,
+    "timezone": "Europe/Moscow",
+    "base": {"formulaKey": rf.FORMULA_KEY, "version": 2},
+    "platforms": ["max", "vk"],
+    "discounts": {
+        "views": "discounted_views_full",
+        "reactions": "discounted_reactions",
+        "recheckBelowLevel": 2,
+        "recheckFallbackViews": "discounted_views",
+        "recheckFallbackReactions": "account_discounted_reactions",
+    },
+    "smart": {
+        "minMedianReactions": 30,
+        "minResiduals": 10,
+        "maxEvenness": {"max": 0.1, "vk": 0.25},
+        "tailAbove": "cohort_p90",
+        "expectedTail": "cohort_median",
+        "includeFarTail": True,
+        "farTailMinReactions": 20,
+        "combine": "max(discounts, smart)",
+    },
+    # Только отметка (решение владельца 20.11.2026): балл Rutube не меняется.
+    "rutubeBatch": {"mark": True, "minVideos": 5, "minBatch": 3},
+}
+
+FORMULA_CLEAN_CURRENT = FORMULA_CLEAN_V2
 
 
 @dataclass(frozen=True)
@@ -71,19 +98,39 @@ class Inflation:
 
 def smart_account(row: Mapping[str, Any], platform: str, interactions: int,
                   formula: Mapping[str, Any] = FORMULA_CLEAN_CURRENT) -> Smart | None:
-    """Аккаунт с ровным откликом и длинным хвостом; None — признаков нет."""
+    """Аккаунт с ровным откликом и длинным хвостом (ближним 4–14 или дальним 14–30 сут.); None — признаков нет."""
     rule = formula["smart"]
     evenness, median = row.get("evenness"), row.get("median_reactions")
-    ratio, p90 = row.get("tail_ratio"), row.get("tail_p90")
-    if (evenness is None or median is None or ratio is None or p90 is None
+    if (evenness is None or median is None
             or (row.get("residuals") or 0) < rule["minResiduals"] or median < rule["minMedianReactions"]
-            or evenness > rule["maxEvenness"][platform] or ratio < p90):
+            or evenness > rule["maxEvenness"][platform]):
         return None
-    late, early = row.get("late_reactions") or 0, row.get("early_reactions") or 0
-    expected = (row.get("late_views") or 0) * (row.get("early_rate") or 0) * (row.get("tail_median") or 0)
-    share = max(0.0, late - expected) / (late + early) if late + early > 0 else 0.0
-    return Smart(evenness=float(evenness), median_reactions=float(median), tail_ratio=float(ratio),
-                 tail_p90=float(p90), reactions=int(round(share * interactions)))
+    ratio, p90 = row.get("tail_ratio"), row.get("tail_p90")
+    near_hit = ratio is not None and p90 is not None and ratio >= p90
+    far_ratio, far_p90 = row.get("far_tail_ratio"), row.get("far_tail_p90")
+    far_late = float(row.get("far_late_reactions") or 0)
+    far_min = float(rule.get("farTailMinReactions", 20))
+    far_hit = (bool(rule.get("includeFarTail"))
+               and far_ratio is not None and far_p90 is not None
+               and far_ratio >= far_p90 and far_late >= far_min)
+    if not near_hit and not far_hit:
+        return None
+    late, early = float(row.get("late_reactions") or 0), float(row.get("early_reactions") or 0)
+    early_rate = float(row.get("early_rate") or 0)
+    near_median = float(row.get("tail_median") or 0)
+    near_excess = max(0.0, late - float(row.get("late_views") or 0) * early_rate * near_median)
+    if rule.get("includeFarTail") and (far_late > 0 or row.get("far_late_views")):
+        far_median = row.get("far_tail_median")
+        far_med = float(far_median) if far_median is not None else near_median
+        far_excess = max(0.0, far_late - float(row.get("far_late_views") or 0) * early_rate * far_med)
+        denom = early + late + far_late
+    else:
+        far_excess = 0.0
+        denom = early + late
+    share = min(1.0, (near_excess + far_excess) / denom) if denom > 0 else 0.0
+    rep_ratio, rep_p90 = (ratio, p90) if near_hit else (far_ratio, far_p90)
+    return Smart(evenness=float(evenness), median_reactions=float(median), tail_ratio=float(rep_ratio),
+                 tail_p90=float(rep_p90), reactions=int(round(share * interactions)))
 
 
 def rutube_batch(row: Mapping[str, Any] | None,
@@ -100,8 +147,16 @@ def rutube_batch(row: Mapping[str, Any] | None,
             "medianViews": None if median is None else round(float(median), 1)}
 
 
-def cleaned(month: rf.PlatformMonth, inflation: Inflation) -> rf.PlatformMonth:
-    removed = min(month.interactions, inflation.reactions + inflation.smart_reactions)
+def _removed_reactions(interactions: int, inflation: Inflation,
+                       clean_formula: Mapping[str, Any] = FORMULA_CLEAN_CURRENT) -> int:
+    if clean_formula.get("version", 1) >= 2:
+        return min(interactions, max(inflation.reactions, inflation.smart_reactions))
+    return min(interactions, inflation.reactions + inflation.smart_reactions)
+
+
+def cleaned(month: rf.PlatformMonth, inflation: Inflation, *,
+            clean_formula: Mapping[str, Any] = FORMULA_CLEAN_CURRENT) -> rf.PlatformMonth:
+    removed = _removed_reactions(month.interactions, inflation, clean_formula)
     return replace(month, views=max(0, month.views - inflation.views), interactions=month.interactions - removed)
 
 
@@ -112,6 +167,7 @@ def _clip(value: float) -> float:
 def clean_month(institutions: Iterable[rf.InstitutionMonth], inflation: Mapping[tuple[str, str], Inflation],
                 basis: Mapping[str, Mapping[str, float | None]], names: Mapping[str, str], *, basis_kind: str,
                 scale: float = 1.0, formula: Mapping[str, Any] = rf.FORMULA_V2,
+                clean_formula: Mapping[str, Any] = FORMULA_CLEAN_CURRENT,
                 rutube_batches: Mapping[str, Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Баллы и места без накрутки.
 
@@ -121,6 +177,7 @@ def clean_month(institutions: Iterable[rf.InstitutionMonth], inflation: Mapping[
     weights = formula["weights"]
     shifted: dict[str, dict[str, float]] = {}
     details: dict[str, dict[str, Any]] = {}
+    v2 = clean_formula.get("version", 1) >= 2
     for institution in institutions:
         base = basis.get(institution.code)
         if not base or base.get("social") is None:
@@ -133,14 +190,19 @@ def clean_month(institutions: Iterable[rf.InstitutionMonth], inflation: Mapping[
             if month is None or not month.covered or base.get(platform) is None:
                 continue
             raw = rf.platform_score(platform, month, institution.students, None, scale=scale, formula=formula)
-            clean = rf.platform_score(platform, cleaned(month, item), institution.students, None,
-                                      scale=scale, formula=formula)
+            clean = rf.platform_score(platform, cleaned(month, item, clean_formula=clean_formula),
+                                      institution.students, None, scale=scale, formula=formula)
             deltas[platform] = raw.score - clean.score
+            removed_pack = min(month.interactions, item.reactions)
+            if v2:
+                extra_smart = max(0, min(month.interactions, item.smart_reactions) - removed_pack)
+            else:
+                extra_smart = min(month.interactions - removed_pack, item.smart_reactions)
             platforms[platform] = {
                 "views": month.views, "interactions": month.interactions,
                 "removedViews": min(month.views, item.views),
-                "removedReactions": min(month.interactions, item.reactions),
-                "smartReactions": min(month.interactions - min(month.interactions, item.reactions), item.smart_reactions),
+                "removedReactions": removed_pack,
+                "smartReactions": extra_smart,
                 "rawScore": round(raw.score, 2), "cleanScore": round(clean.score, 2),
                 "smart": None if item.smart is None else {
                     "evenness": round(item.smart.evenness, 3), "medianReactions": item.smart.median_reactions,

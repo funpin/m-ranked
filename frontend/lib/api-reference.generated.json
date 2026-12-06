@@ -1,5 +1,5 @@
 {
-  "sourceSha256": "00d118068f7d00582221b637fba801c0c38984b6dd22aa25b8fe73ac77b8e420",
+  "sourceSha256": "793bfa9ad4b28b2bdf95e475222c3e9612cca37baf9ae23d1112e8bf0a2ed24d",
   "version": "1.0.0",
   "operations": [
     {
@@ -1608,71 +1608,6 @@
         {
           "name": "errors",
           "type": "object"
-        },
-        {
-          "name": "rows",
-          "type": "object[]"
-        }
-      ]
-    },
-    {
-      "operationId": "getRatingCleanMonths",
-      "path": "/api/v1/rating/clean/months",
-      "summary": "List months of the M-Rating without inflation",
-      "parameters": [],
-      "response": "RatingForecastMonths",
-      "fields": [
-        {
-          "name": "months",
-          "type": "object[]"
-        }
-      ]
-    },
-    {
-      "operationId": "getRatingClean",
-      "path": "/api/v1/rating/clean",
-      "summary": "Read the M-Rating social ranking without inflation",
-      "parameters": [
-        {
-          "name": "month",
-          "in": "query",
-          "required": false,
-          "type": "string"
-        }
-      ],
-      "response": "RatingClean",
-      "fields": [
-        {
-          "name": "month",
-          "type": "string"
-        },
-        {
-          "name": "status",
-          "type": "string"
-        },
-        {
-          "name": "period",
-          "type": "string"
-        },
-        {
-          "name": "basis",
-          "type": "string"
-        },
-        {
-          "name": "basisPeriod",
-          "type": "string"
-        },
-        {
-          "name": "asOf",
-          "type": "date-time"
-        },
-        {
-          "name": "formulaVersion",
-          "type": "integer"
-        },
-        {
-          "name": "baseFormulaVersion",
-          "type": "integer"
         },
         {
           "name": "rows",
