@@ -388,6 +388,85 @@ def max_display_unit(count: int) -> int:
     return unit
 
 
+def ordinary_reaction_total(total: int | None, breakdown: Mapping[str, int] | None) -> int | None:
+    """Число обычных (неплатных) реакций: платные звёзды `paid:*` исключаются."""
+    if total is None or breakdown is None:
+        return total
+    if any(k.startswith("unknown:") or type(v) is not int or v <= 0 for k, v in breakdown.items()):
+        return total
+    if sum(breakdown.values()) != total:
+        return total
+    paid = sum(v for k, v in breakdown.items() if k.startswith("paid:"))
+    return total - paid if paid else total
+
+
+def telegram_reaction_bounds(
+    total: int | None,
+    quality: str,
+    breakdown: Mapping[str, int] | None,
+    *,
+    allow_paid_unknown: bool = False,
+) -> tuple[int, int] | None:
+    """Коридор обычных реакций Telegram по разбивке счётчиков.
+
+    Платные звёзды (`paid:*`) — количество переданных Stars, а не число
+    отреагировавших читателей: они исключаются из суммы, если рядом есть
+    обычные реакции и все компоненты подтверждены. В современном сборщике
+    `public_reaction_quality` ставит `unknown` всей сумме из-за присутствия
+    `paid:*`; при подтверждённой точности просмотров того же замера
+    (`allow_paid_unknown=True`) обычные компоненты оцениваются консервативным
+    коридором `max_display_unit`. Посты, где есть только `paid:*` или
+    `unknown:*`, по-прежнему воздерживаются (`None`).
+    """
+    if total is None:
+        return None
+    if breakdown and any(key.startswith("unknown:") for key in breakdown):
+        return None
+    has_paid = bool(breakdown and any(key.startswith("paid:") for key in breakdown))
+    if has_paid:
+        if quality not in {"exact", "rounded"} and not (quality == "unknown" and allow_paid_unknown):
+            return None
+        if breakdown is None or sum(breakdown.values()) != total:
+            return None
+        ordinary: list[int] = []
+        for key, count in breakdown.items():
+            if type(count) is not int or count <= 0:
+                return None
+            if not key.startswith("paid:"):
+                ordinary.append(count)
+        if not ordinary:
+            return None
+        if quality == "exact":
+            exact_total = sum(ordinary)
+            return exact_total, exact_total
+        lower, upper = 0, 0
+        for count in ordinary:
+            # В Telegram компактная запись (K/M/B) начинается с 1 000;
+            # отдельные счётчики до 1 000 на публичной странице всегда точны.
+            unit = 0 if count < 1000 else max_display_unit(count)
+            lower += max(0, count - unit)
+            upper += count + unit
+        return lower, upper
+    if quality not in {"exact", "rounded"}:
+        return None
+    if quality == "exact":
+        return total, total
+    # An explicitly retained empty reaction list is the parser's zero-count
+    # representation. An absent breakdown (None) is not that observation.
+    if total == 0 and breakdown is not None and len(breakdown) == 0:
+        return 0, 0
+    if not breakdown or sum(breakdown.values()) != total:
+        return None
+    lower, upper = 0, 0
+    for count in breakdown.values():
+        if type(count) is not int or count <= 0:
+            return None
+        unit = max_display_unit(count)
+        lower += max(0, count - unit)
+        upper += count + unit
+    return lower, upper
+
+
 def counter_bounds(value: int | None, quality: str, uncertain: bool, *,
                    compact_allowed: bool = True) -> tuple[int, int] | None:
     """Где может лежать счётчик, показанный значением `value`."""
@@ -431,17 +510,39 @@ def counter_estimate_at(prepared: PreparedSeries, metric: Metric, age: float) ->
     column = series.values.get(metric)
     if column is None:
         return None
-    published = series.published_at.timestamp()
+    published = series.published_at
     compact = series.platform in COMPACT_PLATFORMS
-    rows = [((at.timestamp() - published), bounds) for at, value, quality, uncertain in zip(
-                series.observed_at, column, series.qualities[metric], series.interval_uncertain)
-            if at <= prepared.analyzed_at
-            and (bounds := counter_bounds(value, quality, uncertain, compact_allowed=compact)) is not None]
+    use_tg_reactions = metric is Metric.REACTIONS and series.platform == "telegram"
+    breakdowns = (
+        series.reaction_breakdowns or (None,) * len(series.observed_at)
+        if use_tg_reactions else (None,) * len(series.observed_at)
+    )
+    view_qualities = (
+        series.qualities.get(Metric.VIEWS) or ("unknown",) * len(series.observed_at)
+        if use_tg_reactions else ("unknown",) * len(series.observed_at)
+    )
+    rows = []
+    for at, value, quality, uncertain, breakdown, vq in zip(
+        series.observed_at, column, series.qualities[metric],
+        series.interval_uncertain, breakdowns, view_qualities,
+    ):
+        if at > prepared.analyzed_at or uncertain:
+            continue
+        bounds = (
+            telegram_reaction_bounds(value, quality, breakdown, allow_paid_unknown=vq in {"exact", "rounded"})
+            if use_tg_reactions
+            else counter_bounds(value, quality, uncertain, compact_allowed=compact)
+        )
+        if bounds is not None:
+            rows.append(((at - published).total_seconds(), bounds))
     ages = [item[0] for item in rows]
     right = bisect_left(ages, age)
-    if right < len(rows) and ages[right] == age:
+    if right < len(rows) and abs(ages[right] - age) <= 1e-4:
         before = after = rows[right]
         left, right = right + 1, right
+    elif right > 0 and abs(ages[right - 1] - age) <= 1e-4:
+        before = after = rows[right - 1]
+        left, right = right, right - 1
     elif 0 < right < len(rows):
         before, after = rows[right - 1], rows[right]
         left = right

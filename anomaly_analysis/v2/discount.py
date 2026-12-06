@@ -825,23 +825,27 @@ def _series_bounds(prepared: PreparedSeries, metric: Metric) -> _TightBounds | N
     column = series.values.get(metric)
     if column is None:
         return None
-    published = series.published_at.timestamp()
+    published = series.published_at
     breakdowns = (
         series.reaction_breakdowns or (None,) * len(series.observed_at)
         if metric is Metric.REACTIONS else (None,) * len(series.observed_at)
     )
+    view_qualities = (
+        series.qualities.get(Metric.VIEWS) or ("unknown",) * len(series.observed_at)
+        if metric is Metric.REACTIONS else ("unknown",) * len(series.observed_at)
+    )
     ages_list: list[float] = []
     lows: list[float] = []
     highs: list[float] = []
-    for at, value, quality, uncertain, breakdown in zip(
+    for at, value, quality, uncertain, breakdown, vq in zip(
         series.observed_at, column, series.qualities[metric],
-        series.interval_uncertain, breakdowns,
+        series.interval_uncertain, breakdowns, view_qualities,
     ):
         if at > prepared.analyzed_at or uncertain:
             continue
-        bound = _point_bounds(series, metric, value, quality, uncertain, breakdown)
+        bound = _point_bounds(series, metric, value, quality, uncertain, breakdown, view_quality=vq)
         if bound is not None:
-            ages_list.append(at.timestamp() - published)
+            ages_list.append((at - published).total_seconds())
             lows.append(float(bound[0]))
             highs.append(float(bound[1]))
     if not ages_list:
@@ -872,13 +876,17 @@ def _first_metric_age(prepared: PreparedSeries, metric: Metric) -> float | None:
             prepared.series.reaction_breakdowns or (None,) * len(prepared.series.observed_at)
             if metric is Metric.REACTIONS else (None,) * len(prepared.series.observed_at)
         )
-        for at, value, quality, uncertain, breakdown in zip(
+        view_qualities = (
+            prepared.series.qualities.get(Metric.VIEWS) or ("unknown",) * len(prepared.series.observed_at)
+            if metric is Metric.REACTIONS else ("unknown",) * len(prepared.series.observed_at)
+        )
+        for at, value, quality, uncertain, breakdown, vq in zip(
             prepared.series.observed_at, column, prepared.series.qualities[metric],
-            prepared.series.interval_uncertain, breakdowns,
+            prepared.series.interval_uncertain, breakdowns, view_qualities,
         ):
             if at > prepared.analyzed_at:
                 break
-            if _point_bounds(prepared.series, metric, value, quality, uncertain, breakdown) is not None:
+            if _point_bounds(prepared.series, metric, value, quality, uncertain, breakdown, view_quality=vq) is not None:
                 ages.append(max(0.0, (at - published).total_seconds()))
                 break
     return min(ages) if ages else None
@@ -945,9 +953,11 @@ def _point_bounds(
     quality: str,
     uncertain: bool,
     breakdown: Any,
+    *,
+    view_quality: str = "unknown",
 ) -> tuple[int, int] | None:
     if metric is Metric.REACTIONS and series.platform == "telegram":
-        return reaction_bounds(value, quality, breakdown)
+        return reaction_bounds(value, quality, breakdown, allow_paid_unknown=view_quality in {"exact", "rounded"})
     return counter_bounds(value, quality, uncertain, compact_allowed=series.platform in COMPACT_PLATFORMS)
 
 
