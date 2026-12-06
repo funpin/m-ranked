@@ -26,11 +26,13 @@ from typing import Mapping
 import numpy as np
 
 from ..domain import Family, Metric, Sign
-from ..series import HOUR, PreparedSeries, counter_bounds, max_display_unit, views_ratio_unreliable
+from ..series import (
+    HOUR, PreparedSeries, counter_bounds, ordinary_reaction_total, telegram_reaction_bounds, views_ratio_unreliable,
+)
 from .base import DetectorContext, age_text, make_sign, number, strongest
 
 ID = "bounded_reaction_burst"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 PATTERN = 9
 FAMILY = Family.SHAPE
 NEEDS_NORM = False
@@ -63,27 +65,9 @@ SATURATED_CAUGHT_SHARE = .35
 
 
 def reaction_bounds(total: int | None, quality: str,
-                    breakdown: Mapping[str, int] | None) -> tuple[int, int] | None:
-    if total is None or quality not in {"exact", "rounded"}:
-        return None
-    if breakdown and any(key.startswith("paid:") or key.startswith("unknown:") for key in breakdown):
-        return None
-    if quality == "exact":
-        return total, total
-    # An explicitly retained empty reaction list is the parser's zero-count
-    # representation. An absent breakdown (None) is not that observation.
-    if total == 0 and breakdown is not None and len(breakdown) == 0:
-        return 0, 0
-    if not breakdown or sum(breakdown.values()) != total:
-        return None
-    lower, upper = 0, 0
-    for count in breakdown.values():
-        if type(count) is not int or count <= 0:
-            return None
-        unit = max_display_unit(count)
-        lower += max(0, count - unit)
-        upper += count + unit
-    return lower, upper
+                    breakdown: Mapping[str, int] | None, *,
+                    allow_paid_unknown: bool = False) -> tuple[int, int] | None:
+    return telegram_reaction_bounds(total, quality, breakdown, allow_paid_unknown=allow_paid_unknown)
 
 
 def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ...]:
@@ -91,23 +75,31 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
     if Metric.REACTIONS not in series.values:
         return ()
     count = bisect_right(series.observed_at, prepared.analyzed_at)
+    view_qualities = series.qualities.get(Metric.VIEWS, ("unknown",) * count)
     rows = list(zip(
                 series.observed_at[:count], series.values[Metric.REACTIONS][:count],
                 series.qualities[Metric.REACTIONS][:count], series.interval_uncertain[:count],
-                series.reaction_breakdowns[:count] or (None,) * count))
+                series.reaction_breakdowns[:count] or (None,) * count,
+                view_qualities[:count]))
     if len(rows) < 3 or max((row[1] or 0 for row in rows), default=0) < MIN_EARLY_DELTA:
         return ()
     ages = np.array([(row[0] - series.published_at).total_seconds() / HOUR for row in rows])
     bounds = [None if row[3] or (row[2] != "exact" and series.platform != "telegram")
-              else reaction_bounds(row[1], row[2], row[4]) for row in rows]
+              else reaction_bounds(
+                  row[1], row[2], row[4],
+                  allow_paid_unknown=series.platform == "telegram" and row[5] in {"exact", "rounded"},
+              ) for row in rows]
+    ordinary_totals = [ordinary_reaction_total(row[1], row[4]) if series.platform == "telegram" else row[1]
+                       for row in rows]
+    paid_present = [bool(row[4] and any(k.startswith("paid:") for k in row[4])) for row in rows]
     # No known correction/reset or unusable read may be hidden inside a window.
     bad = np.array([b is None for b in bounds], dtype=int)
     validity_prefix = np.r_[0, np.cumsum(bad)]
     withdrawals = np.zeros(len(rows))
     for i in range(1, len(rows)):
-        if rows[i][1] is not None and rows[i-1][1] is not None and rows[i][1] < rows[i-1][1]:
+        if ordinary_totals[i] is not None and ordinary_totals[i-1] is not None and ordinary_totals[i] < ordinary_totals[i-1]:
             bad[i] = 1
-            withdrawals[i] = rows[i-1][1] - rows[i][1]
+            withdrawals[i] = ordinary_totals[i-1] - ordinary_totals[i]
     prefix = np.r_[0, np.cumsum(bad)]
     view_bounds = None
     signs = []
@@ -149,25 +141,33 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
                 if burst <= compatible:
                     continue
         start_age, end_age = float(ages[begin] * HOUR), float(ages[end] * HOUR)
+        excluded_paid = any(paid_present[before:after+1])
         formula = (f"реакции: прирост не менее +{number(burst)} за {age_text(duration * HOUR)} "
-                   f"с учётом точности счётчиков; средняя скорость ≥ {number(rate)}/ч, "
+                   f"с учётом точности счётчиков"
+                   f"{' (без платных звёзд)' if excluded_paid else ''}; "
+                   f"средняя скорость ≥ {number(rate)}/ч, "
                    f"до него ≤ {number(background)}/ч, после ≤ {number(tail)}/ч. "
                    "Время изменений внутри интервалов замеров неизвестно")
+        render_payload = {
+            "kind": "bounded_burst", "measurementMode": MEASUREMENT_MODE,
+            "burstLower": burst, "burstRateLower": round(float(rate), 2),
+            "backgroundRateUpper": round(float(background), 2), "afterRateUpper": round(float(tail), 2),
+            "firstAfterRateUpper": round(float(immediate), 2),
+            "beforeRange": list(low), "afterRange": list(high),
+            "backgroundStartAge": float(ages[before] * HOUR),
+            "confirmationEndAge": float(ages[after] * HOUR),
+            "timingUnknown": True,
+        }
+        if excluded_paid:
+            render_payload["paidReactionsExcluded"] = True
         signs.append(make_sign(
             PATTERN, FAMILY, prepared, Metric.REACTIONS, .75,
             start_age, end_age, timedelta(hours=float(duration)), formula,
-            {"kind": "bounded_burst", "measurementMode": MEASUREMENT_MODE,
-             "burstLower": burst, "burstRateLower": round(float(rate), 2),
-             "backgroundRateUpper": round(float(background), 2), "afterRateUpper": round(float(tail), 2),
-             "firstAfterRateUpper": round(float(immediate), 2),
-             "beforeRange": list(low), "afterRange": list(high),
-             "backgroundStartAge": float(ages[before] * HOUR),
-             "confirmationEndAge": float(ages[after] * HOUR),
-             "timingUnknown": True},
+            render_payload,
             ("reaction_counter_batch_update", "news_event", "pinned_post")))
     withdrawal_prefix = np.r_[0, np.cumsum(withdrawals)]
     signs.extend(_decoupled(prepared, ages, bounds, validity_prefix, withdrawal_prefix,
-                            delay=context.counter_delay / HOUR))
+                            delay=context.counter_delay / HOUR, paid_present=paid_present))
     if not signs and series.platform == "telegram" and any(row[2] == "rounded" for row in rows):
         signs.extend(_reported_plateau(prepared, ages, bounds, validity_prefix, withdrawal_prefix))
     # Without own comparable views or attested precision only the saved shape
@@ -176,7 +176,7 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
                       or series.platform == "telegram" and any(
             row[2] in {"rounded", "unknown"} or row[4] and any(k.startswith("paid:") for k in row[4])
             for row in rows)):
-        signs.extend(_reported_own_shape(prepared, ages, rows))
+        signs.extend(_reported_own_shape(prepared, ages, [row[:5] for row in rows]))
     return tuple(strongest(signs))
 
 
@@ -289,7 +289,8 @@ def _views(prepared, count):
                 series.interval_uncertain[:count])]
 
 
-def _decoupled(prepared, ages, bounds, reaction_bad_prefix, withdrawals, *, views_override=None, delay=0.0):
+def _decoupled(prepared, ages, bounds, reaction_bad_prefix, withdrawals, *,
+               views_override=None, delay=0.0, paid_present=None):
     """Reaction packs at any age, without a synthetic zero or an early model.
 
     Require observed subsequent viewers, a tenfold fall in reactions/view,
@@ -369,8 +370,10 @@ def _decoupled(prepared, ages, bounds, reaction_bad_prefix, withdrawals, *, view
         if not confirmed and (ages[first] >= 6
                               or 10 * after_reactions / after_views > burst / burst_views):
             continue
+        excluded_paid = bool(paid_present and any(paid_present[first:after+1]))
+        paid_note = " (без платных звёзд)" if excluded_paid else ""
         formula = (f"прирост реакций ≥ +{number(burst)} при приросте просмотров "
-                   f"≤ +{number(burst_views)} за {age_text(duration * HOUR)} с учётом точности счётчиков; "
+                   f"≤ +{number(burst_views)} за {age_text(duration * HOUR)} с учётом точности счётчиков{paid_note}; "
                    f"затем реакции ≤ +{number(after_reactions)}, просмотры ≥ +{number(after_views)} "
                    f"за {age_text(float(ages[after] - ages[end]) * HOUR)}. "
                    "Время изменений внутри интервалов замеров неизвестно")
@@ -379,7 +382,7 @@ def _decoupled(prepared, ages, bounds, reaction_bad_prefix, withdrawals, *, view
                        f"реакций ≥ {number(burst)}, просмотров ≤ {number(burst_views)}; "
                        f"затем за {age_text(float(ages[after] - ages[end]) * HOUR)} "
                        f"реакции ≤ +{number(after_reactions)}, просмотры ≥ +{number(after_views)} "
-                       "с учётом точности счётчиков. Рост до первого замера не наблюдался")
+                       f"с учётом точности счётчиков{paid_note}. Рост до первого замера не наблюдался")
         render = {"kind": "bounded_burst", "mode": "initial_plateau" if begin is None else "early_ratio",
                   "measurementMode": MEASUREMENT_MODE,
                   "burstLower": burst, "burstViewsUpper": burst_views,
@@ -389,6 +392,8 @@ def _decoupled(prepared, ages, bounds, reaction_bad_prefix, withdrawals, *, view
                   "burstRateLower": round(rate, 2), "afterRateUpper": round(tail, 2),
                   "firstAfterRateUpper": round(immediate, 2),
                   "confirmationEndAge": float(ages[after] * HOUR), "timingUnknown": True}
+        if excluded_paid:
+            render["paidReactionsExcluded"] = True
         if withdrawn:
             render["withdrawnReactions"] = withdrawn
         if confirmed:

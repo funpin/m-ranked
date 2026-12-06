@@ -1,7 +1,9 @@
 """Observed reaction/view ordering, including Telegram's product rule 1:1.
 
 Telegram's ratio is an explicit screening convention, not a physical upper
-bound or an estimate of unique reacting users. Paid/unknown totals abstain.
+bound or an estimate of unique reacting users. Paid-only and unknown totals
+abstain; when ordinary reactions are retained alongside `paid:*`, paid stars
+are excluded before comparison.
 """
 from __future__ import annotations
 
@@ -11,12 +13,12 @@ from bisect import bisect_right
 import numpy as np
 
 from ..domain import Family, Metric, Sign
-from ..series import PreparedSeries, views_ratio_unreliable
+from ..series import PreparedSeries, ordinary_reaction_total, views_ratio_unreliable
 from .base import DetectorContext, make_sign, number
 from .bounded_reaction_burst import reaction_bounds, _views
 
 ID = "reactions_exceed_views"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 PATTERN = 7
 FAMILY = Family.CROSS_METRIC
 NEEDS_NORM = False
@@ -78,14 +80,23 @@ def _telegram_order(prepared: PreparedSeries, context: DetectorContext) -> tuple
                                series.values[Metric.VIEWS][:count])):
         return ()
     views = _views(prepared, count)
-    reactions = [None if uncertain else reaction_bounds(value, quality, breakdown)
-                 for value, quality, uncertain, breakdown in zip(
+    breakdowns = series.reaction_breakdowns[:count] or (None,) * count
+    view_qualities = series.qualities[Metric.VIEWS][:count]
+    ordinary_values = [ordinary_reaction_total(value, breakdown)
+                       for value, breakdown in zip(series.values[Metric.REACTIONS][:count], breakdowns)]
+    reactions = [None if uncertain else reaction_bounds(
+                     value, quality, breakdown,
+                     allow_paid_unknown=vq in {"exact", "rounded"},
+                 )
+                 for value, quality, uncertain, breakdown, vq in zip(
                      series.values[Metric.REACTIONS][:count], series.qualities[Metric.REACTIONS][:count],
-                     series.interval_uncertain[:count], series.reaction_breakdowns[:count] or (None,) * count)]
+                     series.interval_uncertain[:count], breakdowns, view_qualities)]
     groups, group = [], []
     for i, (r, v) in enumerate(zip(reactions, views)):
-        qualifies = (r is not None and v is not None and series.values[Metric.REACTIONS][i] >= 20
-                     and series.values[Metric.REACTIONS][i] > series.values[Metric.VIEWS][i])
+        ord_r = ordinary_values[i]
+        v_val = series.values[Metric.VIEWS][i]
+        qualifies = (r is not None and v is not None and ord_r is not None and v_val is not None
+                     and ord_r >= 20 and ord_r > v_val)
         separated = group and (series.observed_at[i] - series.observed_at[group[-1]]).total_seconds() > 5400
         if group and (not qualifies or separated):
             groups.append(group)
@@ -105,18 +116,27 @@ def _telegram_order(prepared: PreparedSeries, context: DetectorContext) -> tuple
         strength = .75 if sustained else .5
         start_age = (series.observed_at[group[0]] - series.published_at).total_seconds()
         end_age = (series.observed_at[group[-1]] - series.published_at).total_seconds()
-        observed_r, observed_v = series.values[Metric.REACTIONS][worst], series.values[Metric.VIEWS][worst]
-        formula = (f"по правилу сравнения 1:1: реакции {number(observed_r)} > просмотры {number(observed_v)} "
+        observed_r = ordinary_values[worst]
+        observed_v = series.values[Metric.VIEWS][worst]
+        excluded_paid = any(
+            ordinary_values[i] != series.values[Metric.REACTIONS][i]
+            for i in group
+        )
+        paid_note = " (без платных звёзд)" if excluded_paid else ""
+        formula = (f"по правилу сравнения 1:1{paid_note}: реакции {number(observed_r)} > просмотры {number(observed_v)} "
                    f"в {len(group)} замер{'е' if len(group) == 1 else 'ах'}; "
                    f"с учётом точности: реакции [{number(r[0])}; {number(r[1])}], "
                    f"просмотры [{number(v[0])}; {number(v[1])}]. "
                    + ("Превышение сохраняется с учётом округления" if r[0] > v[1]
                       else "Диапазоны пересекаются: величина превышения требует проверки"))
+        render = {"kind": "exceed", "measurementMode": TELEGRAM_ORDER_MODE,
+                  "reactions": observed_r, "views": observed_v, "points": len(group),
+                  "comparisonRatio": 1, "reactionRange": list(r), "viewRange": list(v),
+                  "boundsOverlap": r[0] <= v[1]}
+        if excluded_paid:
+            render["paidReactionsExcluded"] = True
         signs.append(make_sign(
             PATTERN, FAMILY, prepared, Metric.REACTIONS, strength, start_age, end_age,
             timedelta(seconds=max(1, end_age - start_age)), formula,
-            {"kind": "exceed", "measurementMode": TELEGRAM_ORDER_MODE,
-             "reactions": observed_r, "views": observed_v, "points": len(group),
-             "comparisonRatio": 1, "reactionRange": list(r), "viewRange": list(v),
-             "boundsOverlap": r[0] <= v[1]}, ("views_counter_delay", "multiple_reactions_per_viewer")))
+            render, ("views_counter_delay", "multiple_reactions_per_viewer")))
     return tuple(signs)
