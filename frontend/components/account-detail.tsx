@@ -9,7 +9,7 @@ import { AccountSkeleton } from "@/components/skeletons";
 import { DaySpotlight } from "@/components/day-spotlight";
 import { AnomalyLevelCell } from "@/components/anomaly-level-cell";
 import { PublicationRow } from "@/components/account-publication-row";
-import { AccountMorePublications } from "@/components/account-more-publications";
+import { AccountMorePublications } from "@/components/account-more-publications-lazy";
 import type { AccountLevelsLoad } from "@/lib/anomaly";
 import type { TailProfileLoad } from "@/lib/account-tail";
 import type { FindingsLoad } from "@/components/account-analysis-card";

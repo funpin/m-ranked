@@ -10,20 +10,27 @@ from pathlib import Path
 
 import pytest
 
+from telegram_bot import emoji as bot_emoji
 from telegram_bot.emoji import band, icon
 from telegram_bot.render import (
     Message,
     decode_callback,
+    decode_views_callback,
     encode_callback,
+    encode_views_callback,
     our_week_stats,
     period_label,
     render_digest,
     render_help,
+    render_sections,
     render_top,
     render_week,
     split_message,
     text_only,
     top_keyboard,
+    views_caption,
+    views_keyboard,
+    visible_units,
     week_label,
 )
 from telegram_bot.cover import CoverData
@@ -188,25 +195,26 @@ def test_non_http_link_is_not_rendered():
 def test_long_output_is_split_on_lines():
     base = fixture("findings_all.json")["items"][0]
     items = []
-    for platform in ("telegram", "vk", "rutube"):
-        for number in range(20):
-            item = copy.deepcopy(base)
-            item.update(platform=platform,
-                        publicUrl=f"https://example.org/{platform}/{'длинный-путь-' * 6}{number}")
-            items.append(item)
+    for number in range(20):
+        item = copy.deepcopy(base)
+        item.update(
+            institutionShortName=f"Очень длинное название университета номер {number} " * 5,
+            publicUrl=f"https://example.org/telegram/post-{number}",
+        )
+        items.append(item)
     body = with_items(fixture("findings_all.json"), items)
-    query = TopQuery(count=20)
+    query = TopQuery(who="all", count=20)
     messages = render_top(query, body, OUR_ID, LABEL)
     assert len(messages) > 1
-    assert all(len(m.text) <= 4096 for m in messages)
+    assert all(visible_units(m.text) <= 4096 for m in messages)
     assert all(m.keyboard is None for m in messages[:-1])
     assert messages[-1].keyboard == top_keyboard(query)
-    # Ни одна строка не порвана: теги внутри каждой строки парные, ссылок всего 60.
+    # Ни одна строка не порвана: теги внутри каждой строки парные, ссылок всего 20.
     lines = "\n".join(m.text for m in messages).split("\n")
     for line in lines:
         assert line.count("<b>") == line.count("</b>")
         assert line.count("<a ") == line.count("</a>")
-    assert sum(line.count("<a ") for line in lines) == 60
+    assert sum(line.count("<a ") for line in lines) == 20
 
 
 def test_split_message_keeps_lines_whole():
@@ -453,18 +461,17 @@ def digest_args():
     return (fixture("findings_institution.json"), fixture("findings_all.json"))
 
 
-BANDS = ("🏆 <b>НАШИ ЛУЧШИЕ</b>", "🌐 <b>ДРУГИЕ ВУЗЫ</b>", "📅 <b>НЕДЕЛЯ</b>", "🔮 <b>ПРОГНОЗ</b>")
+BANDS = ("📅 <b>НЕДЕЛЯ</b>", "🔮 <b>ПРОГНОЗ</b>", "🏆 <b>НАШИ ЛУЧШИЕ</b>", "🌐 <b>ДРУГИЕ ВУЗЫ</b>")
 
 
 def test_digest_others_exclude_us():
     ours, others = digest_args()
     messages = render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID)
     text = text_of(messages)
-    head, _, rest = text.partition(BANDS[1])
+    head, _, rest = text.partition(BANDS[3])
     assert rest, "блок «Другие вузы» должен быть"
-    block = rest.split(BANDS[2])[0]
-    assert "Дельта" not in block
-    lines = post_lines(block)
+    assert "Дельта" not in rest
+    lines = post_lines(rest)
     assert len(lines) == 10
     assert all("просм." not in line for line in lines)  # в «Других вузах» без просмотров
     assert lines[0] == (f'{icon("rank_1")} <b>Альфа</b> · {icon("telegram")} '
@@ -473,22 +480,29 @@ def test_digest_others_exclude_us():
     assert "https://t.me/example/15" in head and "просм." in head  # свои посты в блоке «наши»
     assert "Дельта" not in head  # наш вуз в строках не повторяется
     assert "≈12-е ± 7" in text
-    assert all(len(m.text) <= 4096 for m in messages)
+    assert all(visible_units(m.text) <= 4096 for m in messages)
 
 
 def test_digest_bands_in_order():
     ours, others = digest_args()
-    text = text_of(render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID))
+    messages = render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID)
+    assert len(messages) == 3
+    text = text_of(messages)
     assert text.startswith("<b>Дайджест · 10–16 окт</b>")  # имя не передано — без него
-    positions = [text.index(band) for band in BANDS]
+    positions = [text.index(b) for b in BANDS]
     assert positions == sorted(positions)
-    week = text[positions[2]:positions[3]]
-    assert "20 постов (+100 %)" in week and "<b>Всего:</b>" in week
+    # 1-е сообщение без обложки: шапка + НЕДЕЛЯ + ПРОГНОЗ
+    assert BANDS[0] in messages[0].text and BANDS[1] in messages[0].text
+    assert "20 постов (+100 %)" in messages[0].text
+    assert "<blockquote><b>Всего: 127,0 тыс.</b> просм." in messages[0].text
     assert "Неделя к неделе" not in text  # заголовок заменён лентой
-    assert text[positions[3]:].strip().endswith("≈12-е ± 7")
+    assert messages[0].text.strip().endswith("≈12-е ± 7")
+    # 2-е сообщение: НАШИ ЛУЧШИЕ; 3-е: ДРУГИЕ ВУЗЫ
+    assert messages[1].text.startswith(BANDS[2])
+    assert messages[2].text.startswith(BANDS[3])
     # Прогноза нет — нет и ленты «ПРОГНОЗ».
     bare = text_of(render_digest(ours, others, CURRENT, None, None, OUR_ID))
-    assert BANDS[3] not in bare and all(band in bare for band in BANDS[:3])
+    assert BANDS[1] not in bare and all(b in bare for b in (BANDS[0], BANDS[2], BANDS[3]))
     assert "сравнение появится через неделю" in bare
 
 
@@ -512,12 +526,20 @@ def cover_data(title: str = "Дельта") -> CoverData:
 def test_digest_with_cover_starts_with_caption_header():
     ours, others = digest_args()
     messages = render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID,
-                             cover=cover_data())
+                             cover=cover_data(), views_chart=b"png")
+    assert len(messages) == 5
     assert messages[0] == Message("<b>Дайджест · Дельта · 10–16 окт</b>")  # картинку рисует вызывающий
-    rest = text_of(messages[1:])
+    assert messages[1].text.startswith(BANDS[0]) and BANDS[1] in messages[1].text
+    assert messages[2].text.startswith(BANDS[2])
+    assert messages[3] == Message(
+        "<b>Топ-5 вузов по просмотрам за неделю</b>",
+        photo=b"png",
+        drop_on_photo_error=True,
+    )
+    assert messages[4].text.startswith(BANDS[3])
+    rest = text_of([messages[1], messages[2], messages[4]])
     assert "Дайджест" not in rest                        # шапка не повторяется в тексте
-    assert rest.startswith(BANDS[0])
-    assert all(band in rest for band in BANDS)
+    assert all(b in rest for b in BANDS)
     plain = text_of(render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID))
     assert plain.split("\n", 2)[2] == rest              # тело то же, что без обложки
 
@@ -594,7 +616,7 @@ def test_week_label_from_as_of():
 def test_help_lists_all_word_kinds():
     text = render_help(alerts=False, admin=False)
     for word in ("кто", "площадка", "период", "сколько", "/top все тг", "/top мфти месяц",
-                 "/week", "/digest", "/id", "мфти", "telegram"):
+                 "/week", "/digest", "/views", "/id", "мфти", "telegram"):
         assert word in text
     assert "/status" not in text and "/settings" not in text
     assert "/status" in render_help(alerts=True, admin=False)
@@ -607,7 +629,7 @@ def test_help_lists_all_word_kinds():
 def test_help_uses_bands_and_bold_commands():
     text = render_help(alerts=False, admin=False)
     assert band("band_ours", "ПОСТЫ") in text and band("band_week", "НЕДЕЛЯ") in text
-    for command in ("/top", "/week", "/digest", "/id"):
+    for command in ("/top", "/week", "/digest", "/views", "/id"):
         assert f"<b>{command}</b>" in text
     assert "<code>/top все тг</code>" in text and "<code>/top мфти месяц</code>" in text
     for slot in ("logo", "telegram", "vk", "max", "rutube"):
@@ -649,5 +671,109 @@ def test_week_change_is_capped_like_the_cover():
 def test_week_lines_have_platform_icons_and_plurals():
     text = render_week({"telegram": {"posts": 21, "views": 900, "reactions": 1},
                         "vk": {"posts": 13, "views": 5, "reactions": 3}}, None, None, OUR_ID)[0].text
-    assert "✈️ <b>900</b> просм. · 21 пост · 1 реакция" in text
-    assert "🔵 <b>5</b> просм. · 13 постов · 3 реакции" in text
+    assert "✈️ <b>900</b> просм.\n21 пост · 1 реакция" in text
+    assert "🔵 <b>5</b> просм.\n13 постов · 3 реакции" in text
+    assert "<blockquote><b>Всего: 905</b> просм.\n34 поста · 4 реакции</blockquote>" in text
+
+
+def test_week_reactions_plural_over_1000_uses_genitive():
+    text = render_week({"telegram": {"posts": 47, "views": 169_000, "reactions": 2202}},
+                       {"telegram": {"posts": 39, "views": 155_000, "reactions": 2650}},
+                       None, OUR_ID)[0].text
+    assert "2,2 тыс. реакций" in text
+    assert "2,2 тыс. реакции" not in text
+
+
+def test_visible_units_ignores_html_tags_and_counts_utf16():
+    tag = '<tg-emoji emoji-id="5368324170671202286">✈️</tg-emoji>'
+    assert visible_units(tag) == 2
+    assert visible_units("<b>A &amp; B</b>") == 5
+    assert visible_units("🚀") == 2
+
+
+def test_split_message_counts_visible_text_and_never_breaks_tags():
+    emoji_line = '<tg-emoji emoji-id="5368324170671202286">✈️</tg-emoji> <a href="https://example.org/p/1234567890">пост</a>'
+    # 60 строк: сырой HTML > 6000 символов, видимый текст ~540 UTF-16 единиц -> 1 сообщение.
+    text = "\n".join([emoji_line] * 60)
+    assert len(text) > 4096
+    assert split_message(text) == [text]
+
+    # Длинная строка с HTML-тегами режется без обрыва тегов.
+    long_line = f'<b>{"а" * 60}</b> ' + '<a href="https://example.org/long">ссылка</a> ' + "б" * 60
+    parts = split_message(long_line, limit=50)
+    assert len(parts) >= 3
+    assert all(visible_units(p) <= 50 for p in parts)
+    # Ни один тег не остался незакрытым / оборванным.
+    for part in parts:
+        assert part.count("<") == part.count(">")
+        assert '<a href="https://example.org/long">' not in part or "</a>" in part
+
+
+def test_split_long_html_line_keeps_tg_emoji_atomic_and_no_empty_tags():
+    emoji_tag = '<tg-emoji emoji-id="123">✈️</tg-emoji>'
+    parts = split_message(emoji_tag * 5, limit=4)
+    assert parts == [emoji_tag * 2, emoji_tag * 2, emoji_tag]
+    assert all(visible_units(p) <= 4 for p in parts)
+    # Не порождает пустых пар вроде <b></b> на стыке перед новым тегом.
+    parts_bold = split_message("1234<b>5678</b>", limit=4)
+    assert parts_bold == ["1234", "<b>5678</b>"]
+
+
+def test_split_message_balances_multiline_blockquote():
+    text = "<blockquote>первая строка\nвторая строка</blockquote>"
+    parts = split_message(text, limit=15)
+    assert len(parts) == 2
+    assert parts[0] == "<blockquote>первая строка</blockquote>"
+    assert parts[1] == "<blockquote>вторая строка</blockquote>"
+
+
+def test_digest_with_custom_emoji_never_detaches_bands(monkeypatch):
+    fake_ids = {
+        "telegram": "5368324170671202286", "vk": "5368324170671202287",
+        "max": "5368324170671202288", "rutube": "5368324170671202289",
+        "rank_1": "5368324170671202290", "rank_2": "5368324170671202291",
+        "rank_3": "5368324170671202292", "promo": "5368324170671202293",
+        **{f"{slot}_{i}": f"5368324170671202{i}{k}"
+           for k, slot in enumerate(("band_ours", "band_others", "band_week", "band_forecast"))
+           for i in range(1, 6)},
+    }
+    monkeypatch.setattr(bot_emoji, "IDS", fake_ids)
+    ours, others = digest_args()
+    messages = render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID,
+                             cover=cover_data(), views_chart=b"png")
+    assert len(messages) == 5
+    # Ни одна плашка не остаётся последней строкой сообщения в отрыве от содержимого.
+    for msg in messages:
+        if msg.photo is not None:
+            continue
+        lines = [line for line in msg.text.splitlines() if line.strip()]
+        assert lines
+        for label in ("НАШИ ЛУЧШИЕ", "ДРУГИЕ ВУЗЫ", "НЕДЕЛЯ", "ПРОГНОЗ"):
+            banner_html = bot_emoji.banner(label)
+            assert banner_html is not None
+            assert lines[-1] != banner_html
+
+
+def test_render_sections_keeps_band_with_first_line():
+    sec = [band("band_week", "НЕДЕЛЯ"), "строка 1", "строка 2", "строка 3"]
+    msgs = render_sections([sec], limit=25)
+    assert len(msgs) >= 2
+    assert msgs[0].text.startswith(band("band_week", "НЕДЕЛЯ") + "\nстрока 1")
+
+
+def test_views_callback_roundtrip_and_keyboard():
+    assert encode_views_callback("top5", "7d") == "v|t|w"
+    assert encode_views_callback("peers", "30d", 42) == "v|p|m|42"
+    assert encode_views_callback("top5", "30d", -1001234567890) == "v|t|m|-1001234567890"
+    assert decode_views_callback("v|t|w") == ("top5", "7d", None)
+    assert decode_views_callback("v|p|m|42") == ("peers", "30d", 42)
+    assert decode_views_callback("v|x|w") is None
+    assert decode_views_callback("t|o|a|w||0") is None
+    kb = views_keyboard("top5", "7d", 42)
+    assert len(kb) == 2
+    assert [b["text"] for b in kb[0]] == ["✅ Топ-5", "⬜ Соседи"]
+    assert [b["text"] for b in kb[1]] == ["✅ Неделя", "⬜ Месяц"]
+    assert kb[0][1]["callback_data"] == "v|p|w|42"
+    assert kb[1][1]["callback_data"] == "v|t|m|42"
+    assert views_caption("top5", "10–16 окт") == "<b>Топ-5 вузов по просмотрам · 10–16 окт</b>"
+    assert views_caption("peers", None) == "<b>Соседи по просмотрам</b>"
