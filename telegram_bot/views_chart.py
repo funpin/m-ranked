@@ -68,7 +68,7 @@ RANK_GAP = 10
 NAME_WIDTH = 186
 NAME_GAP = 14
 LABEL_GAP = 16
-LABEL_RESERVE = 290
+LABEL_RESERVE = 312
 BAR_HEIGHT = 38
 BAR_RADIUS = 10
 BAR_MIN = 10
@@ -318,7 +318,7 @@ def _layout_legend(legend: Box, measure: Measure) -> tuple[dict[str, Box], dict[
 
     for platform in PLATFORM_ORDER:
         label = PLATFORM_LABELS[platform]
-        lw = measure(label, "subtitle", LEGEND_SIZE)
+        lw = measure(label, "legend", LEGEND_SIZE)
         need = LEGEND_DOT_SIZE + LEGEND_DOT_GAP + lw
         if lx + need > legend.right:
             break
@@ -328,7 +328,7 @@ def _layout_legend(legend: Box, measure: Measure) -> tuple[dict[str, Box], dict[
         texts[f"legend_label:{platform}"] = label
         lx += lw + LEGEND_ITEM_GAP
 
-    burst_w = measure(LEGEND_BURST_LABEL, "subtitle", LEGEND_SIZE)
+    burst_w = measure(LEGEND_BURST_LABEL, "legend", LEGEND_SIZE)
     burst_need = LEGEND_BURST_W + LEGEND_DOT_GAP + burst_w
     if lx + burst_need <= legend.right:
         items["legend_dot:burst"] = Box(lx, legend.y + (legend.h - LEGEND_BURST_H) // 2,
@@ -363,10 +363,10 @@ def _layout_row(
     texts[f"rank:{key}"] = rank_text
 
     name_x = rank_x + RANK_WIDTH + RANK_GAP
-    name_font_key = "subtitle"  # measure совместим с cover.Measure (Regular/SemiBold близки)
+    name_font_key = "name_bold" if row.is_our else "name"
     fitted_name = _fit(row.name, name_font_key, NAME_SIZE, NAME_WIDTH, measure)
     name_w = min(NAME_WIDTH, measure(fitted_name, name_font_key, NAME_SIZE))
-    name_h = min(ROW_HEIGHT, chart_line_height("name", NAME_SIZE))
+    name_h = min(ROW_HEIGHT, chart_line_height(name_font_key, NAME_SIZE))
     items[f"name:{key}"] = Box(name_x, y + (ROW_HEIGHT - name_h) // 2, name_w, name_h)
     texts[f"name:{key}"] = fitted_name
 
@@ -395,7 +395,7 @@ def _layout_row(
 
     if row.excess_total > 0:
         badge_text = f"+{format_count(row.excess_total)}"
-        badge_w = measure(badge_text, "number", BADGE_SIZE) + 2 * BADGE_PAD
+        badge_w = measure(badge_text, "badge", BADGE_SIZE) + 2 * BADGE_PAD
         badge_x = label_x + label_w + BADGE_GAP
         if badge_x + badge_w <= content_right:
             items[f"badge:{key}"] = Box(badge_x, y + (ROW_HEIGHT - BADGE_HEIGHT) // 2,

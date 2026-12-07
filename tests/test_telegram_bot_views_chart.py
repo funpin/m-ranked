@@ -8,12 +8,13 @@ import pytest
 from PIL import Image
 
 from telegram_bot import views_chart
-from telegram_bot.cover import LOGO_SIZE, MARGIN, Box, pil_measure
+from telegram_bot.cover import LOGO_SIZE, MARGIN, Box
 from telegram_bot.views_chart import (
     HEIGHT,
     WIDTH,
     InstitutionRow,
     ViewsChartData,
+    chart_measure,
     draw,
     layout,
     views_chart_data,
@@ -138,7 +139,7 @@ def _card_owns(card_name: str, other_name: str) -> bool:
     return other_id == row_id and kind in {"accent", "rank", "name", "bar", "tail", "label", "badge"}
 
 
-def assert_zones(data: ViewsChartData, measure=pil_measure) -> views_chart.ViewsChartLayout:
+def assert_zones(data: ViewsChartData, measure=chart_measure) -> views_chart.ViewsChartLayout:
     result = layout(data, measure)
     inner = _inner()
     assert result.canvas == Box(0, 0, WIDTH, HEIGHT)
@@ -218,6 +219,18 @@ def test_layout_geometry_invariants_extremes_and_random() -> None:
     ]
     for data in extremes:
         assert_zones(data)
+
+    # Худший по ширине подписей случай: «999,9 тыс.» + плашка «+999,9 тыс.» на самой длинной полосе.
+    tight = ViewsChartData(
+        "Топ-5 вузов по просмотрам",
+        "1–7 дек · 4 соцсети",
+        [_row(1, "Ш" * 40, {"telegram": 999_900}, {"vk": 999_900}, is_our=True)],
+        None,
+    )
+    tight_layout = assert_zones(tight)
+    assert "badge:r0" in tight_layout.items
+    assert tight_layout.texts["label:r0"] == "999,9 тыс."
+    assert tight_layout.texts["badge:r0"] == "+999,9 тыс."
 
     # 50 случайных наборов.
     for seed in range(50):
