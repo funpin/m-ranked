@@ -21,6 +21,7 @@ from .emoji import icon
 from .render import (
     SITE_ORIGIN,
     Message,
+    ViewsMode,
     engagement_line,
     format_count,
     format_index,
@@ -38,6 +39,7 @@ from .words import TopQuery
 if TYPE_CHECKING:
     from .cover import CoverData
     from .handlers import Bot
+    from .views_chart import ViewsChartData
 
 log = logging.getLogger(__name__)
 
@@ -394,6 +396,43 @@ async def with_cover(messages: list[Message], data: CoverData | None) -> list[Me
     return [replace(messages[0], photo=photo), *messages[1:]]
 
 
+def views_chart_for(
+    dashboard: dict[str, Any],
+    our: int | None,
+    mode: ViewsMode,
+    label: str | None,
+) -> ViewsChartData | None:
+    """Данные графика просмотров (в потоке: ленивый импорт views_chart/Pillow)."""
+    from . import views_chart
+
+    return views_chart.views_chart_data(dashboard, our, mode, label)
+
+
+def _draw_views(data: ViewsChartData) -> bytes:
+    """Выполняется в потоке: импорт views_chart и рисование PNG."""
+    from . import views_chart
+
+    return views_chart.draw(data)
+
+
+async def render_views_photo(
+    dashboard: dict[str, Any],
+    our: int | None,
+    mode: ViewsMode,
+    label: str | None,
+) -> bytes | None:
+    """Нарисовать график просмотров вне цикла событий или вернуть None при
+    отсутствии данных / ошибке (в журнале только класс ошибки)."""
+    try:
+        data = await asyncio.to_thread(views_chart_for, dashboard, our, mode, label)
+        if data is None:
+            return None
+        return await asyncio.to_thread(_draw_views, data)
+    except Exception as error:
+        log.warning("views_chart: %s", type(error).__name__)
+        return None
+
+
 # --- дайджест -----------------------------------------------------------------
 
 async def build_digest(bot: Bot) -> list[Message]:
@@ -416,9 +455,11 @@ async def build_digest(bot: Bot) -> list[Message]:
         forecast = None
     previous = await bot.store.week_snapshot(_today(bot) - timedelta(days=7))
     current = our_week_stats(dashboard, our)
-    data = await prepare_cover(dashboard, our, current, previous, week_label(ours))
+    label = week_label(ours)
+    data = await prepare_cover(dashboard, our, current, previous, label)
+    chart_png = await render_views_photo(dashboard, our, "top5", label)
     messages = render_digest(ours, others, current, previous, forecast, our, cover=data,
-                             name=institution_name(dashboard, our))
+                             name=institution_name(dashboard, our), views_chart=chart_png)
     return await with_cover(messages, data)
 
 

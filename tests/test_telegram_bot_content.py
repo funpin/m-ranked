@@ -600,15 +600,16 @@ def test_digest_contents():
     run(content.send_digest(bot))
     texts = group_texts(telegram)
     text = "\n".join(texts)
-    assert texts[0].startswith("🏆 <b>НАШИ ЛУЧШИЕ</b>")   # шапка — в подписи к обложке
-    assert "<b>НАШИ ЛУЧШИЕ</b>" in text and "<b>ДРУГИЕ ВУЗЫ</b>" in text
+    assert len(texts) == 3
+    assert texts[0].startswith("📅 <b>НЕДЕЛЯ</b>")   # шапка — в подписи к обложке
+    assert texts[1].startswith("🏆 <b>НАШИ ЛУЧШИЕ</b>")
+    assert texts[2].startswith("🌐 <b>ДРУГИЕ ВУЗЫ</b>")
     assert "<b>НЕДЕЛЯ</b>" in text and "<b>ПРОГНОЗ</b>" in text
     assert "20 постов (+100 %)" in text            # неделя к неделе по сохранённому снимку
     assert "Прогноз места в М-Рейтинге" in text and "±" in text
-    others = text.split("<b>ДРУГИЕ ВУЗЫ</b>")[1].split("<b>НЕДЕЛЯ</b>")[0]
+    others = texts[2]
     assert "(мы)" not in others and "Дельта" not in others   # наш вуз среди «других» не показываем
     assert sent_texts(telegram, PERSON) == texts            # получатели с digest
-    assert len(texts) >= 1
     assert run(store.job_last_run("digest")) == bot.clock()
     # Дайджест читает без аномалий: подозрительные посты в «лучшие» не попадают.
     assert all(call["suspicious"] is False for call in source.findings_args)
@@ -640,9 +641,10 @@ def test_send_digest_here_matches_scheduled_digest():
     run(bot.send_digest_here(GROUP))
     assert group_texts(telegram) == scheduled and sent_texts(telegram, PERSON) == []
     photos = telegram.of("photo")
-    assert [call[1] for call in photos] == [GROUP]
-    assert photos[0][2].startswith(b"\x89PNG")       # один чат — своя загрузка
+    assert [call[1] for call in photos] == [GROUP, GROUP]
+    assert all(call[2].startswith(b"\x89PNG") for call in photos)
     assert photos[0][3] == "<b>Дайджест · Дельта · 10–16 окт</b>"
+    assert photos[1][3] == "<b>Топ-5 вузов по просмотрам за неделю</b>"
 
 
 def test_send_digest_here_without_our_institution():
@@ -769,25 +771,33 @@ def test_digest_marked_when_nobody_can_receive_it_anyway():
 
 # --- дайджест: обложка ---------------------------------------------------------
 
-def test_build_digest_starts_with_cover():
+def test_build_digest_five_message_order_with_two_photos():
     bot, _, _, _ = make()
     messages = run(content.build_digest(bot))
-    first = messages[0]
-    assert first.photo is not None and first.photo.startswith(b"\x89PNG")
-    assert first.text == "<b>Дайджест · Дельта · 10–16 окт</b>"
-    assert all(m.photo is None for m in messages[1:])
-    assert messages[1].text.startswith("🏆 <b>НАШИ ЛУЧШИЕ</b>")
+    assert len(messages) == 5
+    assert messages[0].photo is not None and messages[0].photo.startswith(b"\x89PNG")
+    assert messages[0].text == "<b>Дайджест · Дельта · 10–16 окт</b>"
+    assert messages[1].photo is None and messages[1].text.startswith("📅 <b>НЕДЕЛЯ</b>")
+    assert messages[2].photo is None and messages[2].text.startswith("🏆 <b>НАШИ ЛУЧШИЕ</b>")
+    assert messages[3].photo is not None and messages[3].photo.startswith(b"\x89PNG")
+    assert messages[3].text == "<b>Топ-5 вузов по просмотрам за неделю</b>"
+    assert messages[3].keyboard is None and messages[3].drop_on_photo_error is True
+    assert messages[4].photo is None and messages[4].text.startswith("🌐 <b>ДРУГИЕ ВУЗЫ</b>")
 
 
 def test_send_digest_delivers_cover_and_text_to_everyone():
     bot, telegram, _, store = make()
     run(content.send_digest(bot))
     photos = telegram.of("photo")
-    assert {call[1] for call in photos} == {PERSON, GROUP} and len(photos) == 2
-    assert isinstance(photos[0][2], bytes)                  # первому — загрузка
-    assert photos[1][2] == f"big-{photos[0][4]}"            # второму — file_id
+    # Две картинки (обложка + Топ-5) × 2 получателя = 4 отправки, второму — по file_id.
+    assert {call[1] for call in photos} == {PERSON, GROUP} and len(photos) == 4
+    first_chat = photos[0][1]
+    first_pair = [p for p in photos if p[1] == first_chat]
+    second_pair = [p for p in photos if p[1] != first_chat]
+    assert all(isinstance(p[2], bytes) for p in first_pair)
+    assert [p[2] for p in second_pair] == [f"big-{p[4]}" for p in first_pair]
     assert group_texts(telegram) == sent_texts(telegram, PERSON)
-    assert group_texts(telegram)[0].startswith("🏆 <b>НАШИ ЛУЧШИЕ</b>")
+    assert group_texts(telegram)[0].startswith("📅 <b>НЕДЕЛЯ</b>")
     assert run(store.job_last_run("digest")) == bot.clock()
 
 
@@ -800,9 +810,35 @@ def test_digest_cover_draw_failure_sends_text_only(monkeypatch, caplog):
     monkeypatch.setattr(cover, "draw", broken)
     bot, telegram, _, store = make()
     run(content.send_digest(bot))
-    assert telegram.of("photo") == []
+    # Обложка не нарисовалась -> шапка склеена с НЕДЕЛЯ; график Топ-5 по-прежнему уходит.
+    assert [call[3] for call in telegram.of("photo")] == [
+        "<b>Топ-5 вузов по просмотрам за неделю</b>",
+        "<b>Топ-5 вузов по просмотрам за неделю</b>",
+    ]
     texts = group_texts(telegram)
-    assert texts[0].startswith("<b>Дайджест · Дельта · 10–16 окт</b>\n\n🏆 <b>НАШИ ЛУЧШИЕ</b>")
+    assert texts[0].startswith("<b>Дайджест · Дельта · 10–16 окт</b>\n\n📅 <b>НЕДЕЛЯ</b>")
+    assert "MemoryError" in caplog.text
+    assert run(store.job_last_run("digest")) == bot.clock()
+
+
+def test_digest_views_chart_draw_failure_still_sends_other_four_messages(monkeypatch, caplog):
+    from telegram_bot import views_chart
+
+    def broken(data):
+        raise MemoryError
+
+    monkeypatch.setattr(views_chart, "draw", broken)
+    bot, telegram, _, store = make()
+    run(content.send_digest(bot))
+    assert [call[3] for call in telegram.of("photo")] == [
+        "<b>Дайджест · Дельта · 10–16 окт</b>",
+        "<b>Дайджест · Дельта · 10–16 окт</b>",
+    ]
+    texts = group_texts(telegram)
+    assert len(texts) == 3
+    assert texts[0].startswith("📅 <b>НЕДЕЛЯ</b>")
+    assert texts[1].startswith("🏆 <b>НАШИ ЛУЧШИЕ</b>")
+    assert texts[2].startswith("🌐 <b>ДРУГИЕ ВУЗЫ</b>")
     assert "MemoryError" in caplog.text
     assert run(store.job_last_run("digest")) == bot.clock()
 
@@ -849,11 +885,12 @@ def test_digest_without_any_platform_has_no_cover(monkeypatch):
 def test_cover_import_and_draw_run_off_the_event_loop(monkeypatch):
     import threading
 
-    from telegram_bot import cover
+    from telegram_bot import cover, views_chart
 
     main = threading.get_ident()
     threads = []
     real_cover_for = content.cover_for
+    real_views_for = content.views_chart_for
 
     def spy_cover_for(*args):
         threads.append(("cover_for", threading.get_ident()))
@@ -863,10 +900,21 @@ def test_cover_import_and_draw_run_off_the_event_loop(monkeypatch):
         threads.append(("draw", threading.get_ident()))
         return b"png"
 
+    def spy_views_for(*args):
+        threads.append(("views_for", threading.get_ident()))
+        return real_views_for(*args)
+
+    def spy_views_draw(data):
+        threads.append(("views_draw", threading.get_ident()))
+        return b"views-png"
+
     monkeypatch.setattr(content, "cover_for", spy_cover_for)
     monkeypatch.setattr(cover, "draw", spy_draw)
+    monkeypatch.setattr(content, "views_chart_for", spy_views_for)
+    monkeypatch.setattr(views_chart, "draw", spy_views_draw)
     bot, _, _, _ = make()
     messages = run(content.build_digest(bot))
     assert messages[0].photo == b"png"
-    assert [name for name, _ in threads] == ["cover_for", "draw"]
+    assert messages[3].photo == b"views-png"
+    assert [name for name, _ in threads] == ["cover_for", "views_for", "views_draw", "draw"]
     assert all(ident != main for _, ident in threads)   # импорт Pillow и рисование — в потоке
