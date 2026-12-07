@@ -382,16 +382,25 @@ async def prepare_cover(dashboard: dict[str, Any], our: int,
     return data if data.rows else None
 
 
+async def draw_cover(data: CoverData | None) -> bytes | None:
+    """Нарисовать обложку вне цикла событий или вернуть None при ошибке."""
+    if data is None:
+        return None
+    try:
+        return await asyncio.to_thread(_draw, data)
+    except Exception as error:  # шрифт, Pillow, память: дайджест важнее картинки
+        log.warning("cover: %s", type(error).__name__)
+        return None
+
+
 async def with_cover(messages: list[Message], data: CoverData | None) -> list[Message]:
     """Нарисовать обложку вне цикла событий и подставить в первое сообщение
     (подпись-шапку). Обложки нет (data=None) — сообщения как есть; не
     нарисовалась — только текст, в журнале класс ошибки."""
     if data is None:
         return messages
-    try:
-        photo = await asyncio.to_thread(_draw, data)
-    except Exception as error:  # шрифт, Pillow, память: дайджест важнее картинки
-        log.warning("cover: %s", type(error).__name__)
+    photo = await draw_cover(data)
+    if photo is None:
         return text_only(messages)
     return [replace(messages[0], photo=photo), *messages[1:]]
 
@@ -458,9 +467,13 @@ async def build_digest(bot: Bot) -> list[Message]:
     label = week_label(ours)
     data = await prepare_cover(dashboard, our, current, previous, label)
     chart_png = await render_views_photo(dashboard, our, "top5", label)
-    messages = render_digest(ours, others, current, previous, forecast, our, cover=data,
+    cover_png = await draw_cover(data)
+    messages = render_digest(ours, others, current, previous, forecast, our,
+                             cover=data if cover_png is not None else None,
                              name=institution_name(dashboard, our), views_chart=chart_png)
-    return await with_cover(messages, data)
+    if cover_png is not None:
+        return [replace(messages[0], photo=cover_png), *messages[1:]]
+    return messages
 
 
 async def send_digest(bot: Bot) -> None:

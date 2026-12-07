@@ -692,22 +692,26 @@ def plural(count: int, one: str, few: str, many: str) -> str:
 
 
 def _stats_line(title: str, current: dict[str, int], previous: dict[str, int] | None,
-                have_previous: bool, *, bold_title: bool = False) -> str:
-    """Двухстрочный блок площадки или итога для читаемости на мобильных:
-    «<значок> <b>169,0 тыс.</b> просм. (+9 %)\n47 постов (+21 %) · 2,2 тыс. реакций (−17 %)»."""
+                have_previous: bool, *, bold_title: bool = False,
+                include_views: bool = True) -> str:
+    """Строка площадки или итога:
+    - с просмотрами (без обложки и для «Всего:»): две короткие строки;
+    - без просмотров (под обложкой, где просмотры уже нарисованы): одна короткая строка."""
     def change(key: str) -> str:
         return _change(current[key], (previous or {}).get(key, 0) if have_previous else None)
 
     posts, reactions = current["posts"], current["reactions"]
     # «2,2 тыс. реакций»: после «тыс.» и «млн» — всегда родительный множественного.
     react_word = "реакций" if reactions >= 1000 else plural(reactions, "реакция", "реакции", "реакций")
+    tail = (f"{posts} {plural(posts, 'пост', 'поста', 'постов')}{change('posts')} · "
+            f"{format_count(reactions)} {react_word}{change('reactions')}")
+    if not include_views:
+        return f"{title} {tail}"
     views_str = format_count(current["views"])
     if bold_title:
         head = f"<b>{title} {views_str}</b> просм.{change('views')}"
     else:
         head = f"{title} <b>{views_str}</b> просм.{change('views')}"
-    tail = (f"{posts} {plural(posts, 'пост', 'поста', 'постов')}{change('posts')} · "
-            f"{format_count(reactions)} {react_word}{change('reactions')}")
     return f"{head}\n{tail}"
 
 
@@ -719,7 +723,7 @@ def _forecast_line(forecast: dict[str, Any] | None, our_id: int) -> str | None:
         rank = round(float(row["categories"]["social"]["rank"]))
     except (TypeError, KeyError, ValueError):
         return None
-    line = f"Прогноз места в М-Рейтинге (соцсети): ≈{rank}-е"
+    line = f"М-Рейтинг (соцсети): ≈{rank}-е"
     error = (forecast.get("errors") or {}).get("social")
     if isinstance(error, (int, float)):
         line += f" ± {int(error) if float(error).is_integer() else _decimal_comma(error)}"
@@ -728,7 +732,7 @@ def _forecast_line(forecast: dict[str, Any] | None, our_id: int) -> str | None:
     return line
 
 
-def _week_stats(current: dict, previous: dict | None) -> list[str]:
+def _week_stats(current: dict, previous: dict | None, *, include_views: bool = True) -> list[str]:
     blocks: list[str] = []
     empty = {"posts": 0, "views": 0, "reactions": 0}
     codes = [code for code in PLATFORM_ORDER if code in current or code in (previous or {})]
@@ -736,16 +740,18 @@ def _week_stats(current: dict, previous: dict | None) -> list[str]:
         blocks.append("Данных за неделю пока нет.")
     totals = [dict(empty), dict(empty)]
     for idx, code in enumerate(codes):
-        if idx > 0:
+        if idx > 0 and include_views:
             blocks.append("")
         now, before = {**empty, **current.get(code, {})}, {**empty, **(previous or {}).get(code, {})}
-        blocks.append(_stats_line(icon(code), now, before, previous is not None))
+        blocks.append(_stats_line(icon(code), now, before, previous is not None,
+                                  include_views=include_views))
         for key in empty:
             totals[0][key] += now[key]
             totals[1][key] += before[key]
     if len(codes) > 1:
         blocks.append("")
-        total_block = _stats_line("Всего:", totals[0], totals[1], previous is not None, bold_title=True)
+        total_block = _stats_line("Всего:", totals[0], totals[1], previous is not None,
+                                  bold_title=True, include_views=True)
         blocks.append(f"<blockquote>{total_block}</blockquote>")
     if previous is None:
         blocks.append("<i>Первая неделя наблюдений: сравнение появится через неделю.</i>")
@@ -771,15 +777,18 @@ def _prepend_header(header: str, messages: list[Message]) -> list[Message]:
 
 def render_week(current: dict, previous: dict | None, forecast: dict | None,
                 our_id: int, *, cover: CoverData | None = None,
-                label: str | None = None) -> list[Message]:
-    # Первая строка — шапка; с обложкой её несёт подпись, в тексте она не повторяется.
-    sections: list[list[str]] = [[band("band_week", "НЕДЕЛЯ"), *_week_stats(current, previous)]]
+                label: str | None = None, name: str | None = None) -> list[Message]:
+    # Первая строка — шапка; с обложкой её несёт подпись, а просмотры по площадкам
+    # уже нарисованы на обложке, поэтому в тексте остаются активность и итог «Всего:».
+    sections: list[list[str]] = [[band("band_week", "НЕДЕЛЯ"),
+                                  *_week_stats(current, previous, include_views=cover is None)]]
     forecast_line = _forecast_line(forecast, our_id)
     if forecast_line:
         sections.append([band("band_forecast", "ПРОГНОЗ"), esc(forecast_line)])
     body = render_sections(sections)
     if cover is None:
-        return _prepend_header("<b>Неделя к неделе</b>", body)
+        head = cover_caption("Неделя к неделе", name, label) if name else "<b>Неделя к неделе</b>"
+        return _prepend_header(head, body)
     return [Message(cover_caption("Неделя к неделе", cover.title, label)), *body]
 
 
@@ -789,7 +798,7 @@ def render_digest(ours: dict, others: dict, current: dict, previous: dict | None
                   views_chart: bytes | None = None) -> list[Message]:
     """5-сообщенческий дайджест («Мы» → «Рынок»):
     1) обложка (подпись-шапка, фото подставит вызывающий);
-    2) НЕДЕЛЯ + ПРОГНОЗ;
+    2) НЕДЕЛЯ + ПРОГНОЗ (с обложкой — без дубля просмотров по площадкам);
     3) НАШИ ЛУЧШИЕ;
     4) график «Топ-5 вузов по просмотрам за неделю» (если нарисован, без кнопок);
     5) ДРУГИЕ ВУЗЫ (все 10 мест вместе).
@@ -799,7 +808,8 @@ def render_digest(ours: dict, others: dict, current: dict, previous: dict | None
                if item.get("institutionLegacyId") != our_id]
     head = " · ".join(esc(part) for part in (name, label) if part) or "за неделю"
 
-    week_sections: list[list[str]] = [[band("band_week", "НЕДЕЛЯ"), *_week_stats(current, previous)]]
+    week_sections: list[list[str]] = [[band("band_week", "НЕДЕЛЯ"),
+                                       *_week_stats(current, previous, include_views=cover is None)]]
     forecast_line = _forecast_line(forecast, our_id)
     if forecast_line:
         week_sections.append([band("band_forecast", "ПРОГНОЗ"), esc(forecast_line)])

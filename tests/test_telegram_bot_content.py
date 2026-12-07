@@ -606,7 +606,9 @@ def test_digest_contents():
     assert texts[2].startswith("🌐 <b>ДРУГИЕ ВУЗЫ</b>")
     assert "<b>НЕДЕЛЯ</b>" in text and "<b>ПРОГНОЗ</b>" in text
     assert "20 постов (+100 %)" in text            # неделя к неделе по сохранённому снимку
-    assert "Прогноз места в М-Рейтинге" in text and "±" in text
+    assert "112,0 тыс." not in texts[0]            # просмотры по площадкам не дублируют обложку
+    assert "<blockquote><b>Всего: 127,0 тыс.</b> просм." in texts[0]
+    assert "М-Рейтинг (соцсети):" in text and "±" in text
     others = texts[2]
     assert "(мы)" not in others and "Дельта" not in others   # наш вуз среди «других» не показываем
     assert sent_texts(telegram, PERSON) == texts            # получатели с digest
@@ -623,7 +625,7 @@ def test_digest_without_forecast_and_previous():
     source.forecast_down = True
     run(content.send_digest(bot))
     text = "\n".join(group_texts(telegram))
-    assert "Прогноз места" not in text and "Первая неделя наблюдений" in text
+    assert "М-Рейтинг (соцсети):" not in text and "Первая неделя наблюдений" in text
 
 
 def test_digest_goes_only_to_digest_subscribers():
@@ -817,6 +819,7 @@ def test_digest_cover_draw_failure_sends_text_only(monkeypatch, caplog):
     ]
     texts = group_texts(telegram)
     assert texts[0].startswith("<b>Дайджест · Дельта · 10–16 окт</b>\n\n📅 <b>НЕДЕЛЯ</b>")
+    assert "112,0 тыс." in texts[0]                # обложка не нарисовалась -> просмотры в тексте сохранены
     assert "MemoryError" in caplog.text
     assert run(store.job_last_run("digest")) == bot.clock()
 

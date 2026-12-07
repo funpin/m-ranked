@@ -428,7 +428,7 @@ def test_week_without_previous():
     assert "сравнение появится через неделю" in text
     assert "%" not in text
     assert "✈️ <b>112,0 тыс.</b> просм." in text and band("band_week", "НЕДЕЛЯ") in text
-    assert "Прогноз" not in text
+    assert "М-Рейтинг" not in text
 
 
 def test_week_changes():
@@ -442,7 +442,8 @@ def test_week_changes():
 def test_week_forecast_line():
     forecast = fixture("forecast.json")
     text = week_text(CURRENT, PREVIOUS, forecast, OUR_ID)
-    assert "Прогноз места в М-Рейтинге (соцсети): ≈12-е ± 7" in text
+    assert "М-Рейтинг (соцсети): ≈12-е ± 7" in text
+    assert "Прогноз места" not in text
     assert "ранний" not in text
     forecast["early"] = True
     text = week_text(CURRENT, PREVIOUS, forecast, OUR_ID)
@@ -451,10 +452,10 @@ def test_week_forecast_line():
 
 def test_week_forecast_missing_pieces_are_omitted():
     forecast = fixture("forecast.json")
-    assert "Прогноз" not in week_text(CURRENT, PREVIOUS, None, OUR_ID)
-    assert "Прогноз" not in week_text(CURRENT, PREVIOUS, forecast, 999)
+    assert "М-Рейтинг" not in week_text(CURRENT, PREVIOUS, None, OUR_ID)
+    assert "М-Рейтинг" not in week_text(CURRENT, PREVIOUS, forecast, 999)
     forecast["rows"][0]["categories"]["social"]["rank"] = None
-    assert "Прогноз" not in week_text(CURRENT, PREVIOUS, forecast, OUR_ID)
+    assert "М-Рейтинг" not in week_text(CURRENT, PREVIOUS, forecast, OUR_ID)
 
 
 def digest_args():
@@ -540,8 +541,14 @@ def test_digest_with_cover_starts_with_caption_header():
     rest = text_of([messages[1], messages[2], messages[4]])
     assert "Дайджест" not in rest                        # шапка не повторяется в тексте
     assert all(b in rest for b in BANDS)
-    plain = text_of(render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID))
-    assert plain.split("\n", 2)[2] == rest              # тело то же, что без обложки
+    # С обложкой просмотры по площадкам не дублируются в тексте (остаётся сумма в «Всего:»).
+    assert "✈️ 20 постов (+100 %) · 3,4 тыс. реакций (+13 %)" in messages[1].text
+    assert "112,0 тыс." not in messages[1].text
+    assert "<blockquote><b>Всего: 127,0 тыс.</b> просм." in messages[1].text
+    # А без обложки просмотры по площадкам присутствуют в тексте.
+    plain = render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID)
+    assert "✈️ <b>112,0 тыс.</b> просм." in plain[0].text
+    assert plain[1:] == [messages[2], messages[4]]
 
 
 def test_digest_text_only_header_names_the_institution():
@@ -549,15 +556,26 @@ def test_digest_text_only_header_names_the_institution():
     named = render_digest(ours, others, CURRENT, PREVIOUS, None, OUR_ID, name="Дельта <&>")
     assert named[0].text.startswith("<b>Дайджест · Дельта &lt;&amp;&gt; · 10–16 окт</b>\n")
     assert text_of(named).count("Дельта") == 1
-    # С обложкой имя уже в подписи; тело не повторяет шапку и имя.
+    # С обложкой имя уже в подписи; тело не повторяет шапку, имя и просмотры по площадкам.
     covered = render_digest(ours, others, CURRENT, PREVIOUS, None, OUR_ID,
                             cover=cover_data(), name="Дельта")
     assert covered[0] == Message("<b>Дайджест · Дельта · 10–16 окт</b>")
     assert "Дайджест" not in text_of(covered[1:])
-    assert text_of(covered[1:]) == text_of(named).split("\n", 2)[2]
+    assert "112,0 тыс." not in covered[1].text
+    assert covered[2:] == named[1:]
     # Нет ни имени, ни недели — прежний заголовок.
     assert render_digest(ours, others, CURRENT, None, None, OUR_ID, name=None)[0].text \
         .startswith("<b>Дайджест · 10–16 окт</b>")
+
+
+def test_week_with_cover_omits_duplicate_platform_views_but_keeps_total():
+    messages = render_week(CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID,
+                           cover=cover_data(), label=LABEL)
+    body = messages[1].text
+    assert "✈️ 20 постов (+100 %) · 3,4 тыс. реакций (+13 %)\n🔵 8 постов (0 %) · 900 реакций (раньше 0)" in body
+    assert "112,0 тыс." not in body and "15,0 тыс." not in body
+    assert "<blockquote><b>Всего: 127,0 тыс.</b> просм." in body
+    assert "М-Рейтинг (соцсети): ≈12-е ± 7" in body
 
 
 def test_week_with_cover_starts_with_caption_header():
