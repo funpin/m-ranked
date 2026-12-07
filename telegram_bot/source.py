@@ -228,8 +228,10 @@ class ApiSource:
         return await self._get("/api/v1/findings/anomalous",
                                self._findings_params(institution, period))
 
-    async def dashboard(self) -> dict:
-        return await self._get("/api/v1/compare/dashboard", {"period": "7d"})
+    async def dashboard(self, period: str = "7d") -> dict:
+        if period not in ("7d", "30d"):
+            raise ValueError(f"неподдерживаемый период сводки: {period!r}")
+        return await self._get("/api/v1/compare/dashboard", {"period": period})
 
     async def forecast(self) -> dict | None:
         return await self._get("/api/v1/rating/forecast", {}, missing_ok=True)

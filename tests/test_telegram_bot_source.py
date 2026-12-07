@@ -315,3 +315,18 @@ def test_findings_all_pages_paginates_deduplicates_caps_and_reuses_cache():
     assert len(seen) == 4
     assert [item["publicationId"] for item in body_cached["items"]] == ["p1", "p2", "p3", "p4", "p5"]
     assert [item["publicationId"] for item in page1["items"]] == ["p1", "p2"]
+
+
+def test_dashboard_accepts_period_and_caches_separately():
+    clock = Clock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"period": request.url.params.get("period")})
+
+    source, seen = source_with(handler, clock=clock)
+    assert asyncio.run(source.dashboard()) == {"period": "7d"}
+    assert asyncio.run(source.dashboard("30d")) == {"period": "30d"}
+    assert asyncio.run(source.dashboard("7d")) == {"period": "7d"}
+    assert [r.url.params.get("period") for r in seen] == ["7d", "30d"]
+    with pytest.raises(ValueError):
+        asyncio.run(source.dashboard("1d"))

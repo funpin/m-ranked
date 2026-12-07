@@ -464,3 +464,47 @@ def test_send_photo_token_not_in_errors(caplog):
         _run(go)
     assert TOKEN not in str(raised.value) and raised.value.__cause__ is None
     assert TOKEN not in caplog.text
+
+
+def test_send_photo_supports_inline_keyboard_bytes_and_file_id():
+    keyboard = [[{"text": "✅ Топ-5", "callback_data": "v|t|w"}]]
+    recorder = Recorder(ok({"message_id": 10}), ok({"message_id": 11}))
+
+    async def go():
+        async with _client(recorder) as client:
+            await client.send_photo(5, PNG, "<b>Топ-5</b>", keyboard)
+            await client.send_photo(5, "file-id-2", "<b>Топ-5</b>", keyboard)
+
+    _run(go)
+    fields = _multipart_fields(recorder.requests[0])
+    assert json.loads(fields["reply_markup"][1].decode()) == {"inline_keyboard": keyboard}
+    body = recorder.body(1)
+    assert body["reply_markup"] == {"inline_keyboard": keyboard}
+
+
+def test_edit_message_media_uploads_multipart_photo_and_keyboard():
+    keyboard = [[{"text": "✅ Соседи", "callback_data": "v|p|m"}]]
+    recorder = Recorder(
+        ok({"message_id": 12}),
+        fail(400, "Bad Request: message is not modified"),
+    )
+
+    async def go():
+        async with _client(recorder) as client:
+            await client.edit_message_media(5, 12, PNG, "<b>Соседи</b>", keyboard)
+            await client.edit_message_media(5, 12, PNG, "<b>Соседи</b>", keyboard)
+
+    _run(go)
+    request = recorder.requests[0]
+    assert request.url.path == f"/bot{TOKEN}/editMessageMedia"
+    fields = _multipart_fields(request)
+    assert fields["chat_id"] == (None, b"5")
+    assert fields["message_id"] == (None, b"12")
+    assert fields["photo"] == ("cover.png", PNG)
+    assert json.loads(fields["media"][1].decode()) == {
+        "type": "photo",
+        "media": "attach://photo",
+        "caption": "<b>Соседи</b>",
+        "parse_mode": "HTML",
+    }
+    assert json.loads(fields["reply_markup"][1].decode()) == {"inline_keyboard": keyboard}
