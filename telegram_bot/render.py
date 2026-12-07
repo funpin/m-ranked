@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
 from .emoji import band, icon
@@ -61,11 +61,26 @@ _CALLBACK_RE = re.compile(
 _AUTHOR_LIMIT = 10**19  # 19 цифр — с запасом больше любых id Telegram
 
 
+_VIEWS_MODE_CODES = {"top5": "t", "peers": "p"}
+_VIEWS_PERIOD_CODES = {"7d": "w", "30d": "m"}
+_VIEWS_CALLBACK_RE = re.compile(
+    r"v\|(?P<mode>[tp])\|(?P<period>[wm])(?:\|(?P<author>-?[1-9][0-9]{0,18}))?",
+    re.ASCII,
+)
+_HTML_TAG_RE = re.compile(r"<[^<>]*>")
+_HTML_TOKEN_RE = re.compile(r"<tg-emoji\b[^<>]*>.*?</tg-emoji>|<[^<>]*>|&[a-zA-Z0-9#]+;|.", re.DOTALL)
+_OPEN_TAG_RE = re.compile(r"<(/?)([a-z-]+)(?:\s[^<>]*)?>", re.ASCII)
+
+ViewsMode = Literal["top5", "peers"]
+ViewsPeriod = Literal["7d", "30d"]
+
+
 @dataclass(frozen=True)
 class Message:
     text: str  # при photo — подпись к картинке
     keyboard: list[list[dict]] | None = None
     photo: bytes | None = None  # PNG; пустое у подписи-шапки, пока обложку не нарисовали
+    drop_on_photo_error: bool = False  # при отказе sendPhoto пропустить (не слать текстом)
 
 
 def esc(value: object) -> str:
@@ -113,26 +128,206 @@ def period_label(period: str, as_of: datetime) -> str:
 
 # --- разбиение длинного текста ---------------------------------------------
 
+def _units(text: str) -> int:
+    """Длина так, как её считает Telegram: в кодовых единицах UTF-16."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def visible_units(text: str) -> int:
+    """Длина видимого текста HTML в кодовых единицах UTF-16 (как считает Telegram
+    Bot API при проверке лимита 4096): теги не считаются, сущности декодируются."""
+    return _units(html.unescape(_HTML_TAG_RE.sub("", text)))
+
+
+def _apply_tags(open_tags: list[tuple[str, str]], fragment: str) -> list[tuple[str, str]]:
+    """Обновить стек открытых HTML-тегов после фрагмента (игнорируя атомарные tg-emoji)."""
+    tags = list(open_tags)
+    for token in _HTML_TOKEN_RE.findall(fragment):
+        if token.startswith("<tg-emoji") or not (token.startswith("<") and token.endswith(">")):
+            continue
+        match = _OPEN_TAG_RE.fullmatch(token)
+        if not match:
+            continue
+        is_closing, tag_name = bool(match.group(1)), match.group(2)
+        if is_closing:
+            for idx in range(len(tags) - 1, -1, -1):
+                if tags[idx][0] == tag_name:
+                    tags.pop(idx)
+                    break
+        else:
+            tags.append((tag_name, token))
+    return tags
+
+
+def _close_tags(open_tags: list[tuple[str, str]]) -> str:
+    return "".join(f"</{name}>" for name, _ in reversed(open_tags))
+
+
+def _reopen_tags(open_tags: list[tuple[str, str]]) -> str:
+    return "".join(raw for _, raw in open_tags)
+
+
+def _split_long_html_line(
+    line: str,
+    limit: int,
+    initial_open: list[tuple[str, str]] | None = None,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Разбить одиночную HTML-строку по видимому тексту UTF-16: не разрывает теги,
+    сущности и `<tg-emoji>`, не порождает пустых `<tag></tag>` на стыке."""
+    open_tags: list[tuple[str, str]] = list(initial_open or ())
+    pending_open: list[tuple[str, str]] = []
+    parts: list[str] = []
+    buf: list[str] = [raw for _, raw in open_tags]
+    used = 0
+
+    def flush() -> None:
+        nonlocal buf, used
+        if not buf and not used:
+            return
+        parts.append("".join(buf) + _close_tags(open_tags))
+        buf = [raw for _, raw in open_tags]
+        used = 0
+
+    for token in _HTML_TOKEN_RE.findall(line):
+        if token.startswith("<") and token.endswith(">") and not token.startswith("<tg-emoji"):
+            match = _OPEN_TAG_RE.fullmatch(token)
+            if match:
+                is_closing, tag_name = bool(match.group(1)), match.group(2)
+                if is_closing:
+                    popped_pending = False
+                    for idx in range(len(pending_open) - 1, -1, -1):
+                        if pending_open[idx][0] == tag_name:
+                            pending_open.pop(idx)
+                            popped_pending = True
+                            break
+                    if not popped_pending:
+                        for idx in range(len(open_tags) - 1, -1, -1):
+                            if open_tags[idx][0] == tag_name:
+                                open_tags.pop(idx)
+                                break
+                        buf.append(token)
+                else:
+                    pending_open.append((tag_name, token))
+            else:
+                buf.append(token)
+            continue
+
+        cost = visible_units(token) if token.startswith("<tg-emoji") else _units(html.unescape(token))
+        if used + cost > limit and used > 0:
+            flush()
+        if pending_open:
+            open_tags.extend(pending_open)
+            buf.extend(raw for _, raw in pending_open)
+            pending_open.clear()
+        buf.append(token)
+        used += cost
+
+    if used > 0 or not parts:
+        parts.append("".join(buf) + _close_tags(open_tags))
+    if pending_open:
+        open_tags.extend(pending_open)
+    return parts or [""], open_tags
+
+
 def split_message(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
-    """Режет по строкам; строка длиннее лимита режется жёстко (в наших текстах
-    такого нет, но Telegram отверг бы всё сообщение)."""
+    """Режет по строкам по видимому тексту UTF-16; строка длиннее лимита
+    режется без разрыва HTML-тегов, многострочные теги закрываются/переоткрываются."""
     parts: list[str] = []
     current = ""
+    current_units = 0
+    open_tags: list[tuple[str, str]] = []
     for line in text.split("\n"):
-        while len(line) > limit:
+        line_units = visible_units(line)
+        if line_units > limit:
+            if current:
+                parts.append(current + _close_tags(open_tags))
+                current = ""
+                current_units = 0
+            pieces, open_tags = _split_long_html_line(line, limit, open_tags)
+            parts.extend(pieces[:-1])
+            # Убираем закрывающие теги из хвоста, если далее продолжается текст
+            tail = pieces[-1]
+            closing = _close_tags(open_tags)
+            if closing and tail.endswith(closing):
+                tail = tail[:-len(closing)]
+            current = tail
+            current_units = visible_units(current)
+            continue
+        if current and current_units + 1 + line_units <= limit:
+            current += "\n" + line
+            current_units += 1 + line_units
+            open_tags = _apply_tags(open_tags, line)
+        else:
+            if current:
+                parts.append(current + _close_tags(open_tags))
+            current = _reopen_tags(open_tags) + line
+            current_units = line_units
+            open_tags = _apply_tags(open_tags, line)
+    parts.append(current + _close_tags(open_tags))
+    return parts
+
+
+def _section_units(section: list[str]) -> list[str]:
+    """Разложить секцию на неделимые блоки; плашка-заголовок склеена с первым
+    непустым блоком содержимого, чтобы никогда не остаться оторванной в конце."""
+    items = [item for item in section]
+    if len(items) < 2:
+        return items
+    first_content = next((i for i in range(1, len(items)) if items[i] != ""), None)
+    if first_content is None:
+        return ["\n".join(items)]
+    head = "\n".join(items[:first_content + 1])
+    return [head, *items[first_content + 1:]]
+
+
+def render_sections(sections: list[list[str]], limit: int = TELEGRAM_LIMIT,
+                    keyboard: list[list[dict]] | None = None) -> list[Message]:
+    """Собрать логические секции в сообщения Telegram: секции предпочитают
+    держаться целиком, плашка никогда не отрывается от первого элемента секции."""
+    parts: list[str] = []
+    current = ""
+    current_units = 0
+
+    def append_block(block: str, sep: str) -> None:
+        nonlocal current, current_units
+        block_units = visible_units(block)
+        sep_units = len(sep)
+        if block_units > limit:
             if current:
                 parts.append(current)
                 current = ""
-            parts.append(line[:limit])
-            line = line[limit:]
-        if current and len(current) + 1 + len(line) <= limit:
-            current += "\n" + line
+                current_units = 0
+            split_blocks = split_message(block, limit)
+            parts.extend(split_blocks[:-1])
+            current = split_blocks[-1]
+            current_units = visible_units(current)
+            return
+        if current and current_units + sep_units + block_units <= limit:
+            current += sep + block
+            current_units += sep_units + block_units
         else:
             if current:
                 parts.append(current)
-            current = line
-    parts.append(current)
-    return parts
+            current = block
+            current_units = block_units
+
+    for section in sections:
+        if not section:
+            continue
+        whole = "\n".join(section)
+        whole_units = visible_units(whole)
+        if whole_units <= limit:
+            append_block(whole, "\n\n")
+            continue
+        for idx, unit in enumerate(_section_units(section)):
+            if unit == "" and not current:
+                continue
+            append_block(unit, "\n\n" if idx == 0 else "\n")
+
+    if current or not parts:
+        parts.append(current)
+    return [Message(part, keyboard if index == len(parts) - 1 else None)
+            for index, part in enumerate(parts)]
 
 
 def _messages(text: str, keyboard: list[list[dict]] | None = None) -> list[Message]:
@@ -143,10 +338,6 @@ def _messages(text: str, keyboard: list[list[dict]] | None = None) -> list[Messa
 
 
 # --- подпись-шапка обложки ----------------------------------------------------
-
-def _units(text: str) -> int:
-    """Длина так, как её считает Telegram: в кодовых единицах UTF-16."""
-    return len(text.encode("utf-16-le")) // 2
 
 
 def cover_caption(prefix: str, name: str, label: str | None) -> str:
@@ -176,7 +367,7 @@ def text_only(messages: list[Message]) -> list[Message]:
         return []
     caption, rest = Message(messages[0].text, messages[0].keyboard), list(messages[1:])
     if rest and rest[0].photo is None and \
-            len(caption.text) + 2 + len(rest[0].text) <= TELEGRAM_LIMIT:
+            visible_units(caption.text) + 2 + visible_units(rest[0].text) <= TELEGRAM_LIMIT:
         return [replace(rest[0], text=f"{caption.text}\n\n{rest[0].text}"), *rest[1:]]
     return [caption, *rest]
 
@@ -421,6 +612,49 @@ def top_keyboard(query: TopQuery, author: int | None = None) -> list[list[dict]]
     ]
 
 
+def encode_views_callback(mode: ViewsMode, period: ViewsPeriod, author: int | None = None) -> str:
+    """`v|режим|период[|автор]` для переключения графика `/views`."""
+    data = f"v|{_VIEWS_MODE_CODES[mode]}|{_VIEWS_PERIOD_CODES[period]}"
+    if author is not None:
+        if (not isinstance(author, int) or isinstance(author, bool) or author == 0
+                or abs(author) >= _AUTHOR_LIMIT):
+            raise ValueError("автор меню — ненулевой id Telegram")
+        data += f"|{author}"
+    if len(data.encode("utf-8")) > CALLBACK_LIMIT:
+        raise ValueError("callback data длиннее 64 байт")
+    return data
+
+
+def decode_views_callback(data: str) -> tuple[ViewsMode, ViewsPeriod, int | None] | None:
+    """(режим, период, автор или None) или None для мусора."""
+    match = _VIEWS_CALLBACK_RE.fullmatch(data) if isinstance(data, str) else None
+    if match is None:
+        return None
+    mode: ViewsMode = "top5" if match["mode"] == "t" else "peers"
+    period: ViewsPeriod = "7d" if match["period"] == "w" else "30d"
+    return mode, period, int(match["author"]) if match["author"] else None
+
+
+def views_keyboard(mode: ViewsMode, period: ViewsPeriod, author: int | None = None) -> list[list[dict]]:
+    """Кнопки под графиком `/views`: режим (`Топ-5` / `Соседи`) и период (`Неделя` / `Месяц`)."""
+    def button(label: str, chosen: bool, target_mode: ViewsMode, target_period: ViewsPeriod) -> dict:
+        return {"text": ("✅ " if chosen else "⬜ ") + label,
+                "callback_data": encode_views_callback(target_mode, target_period, author)}
+
+    return [
+        [button("Топ-5", mode == "top5", "top5", period),
+         button("Соседи", mode == "peers", "peers", period)],
+        [button("Неделя", period == "7d", mode, "7d"),
+         button("Месяц", period == "30d", mode, "30d")],
+    ]
+
+
+def views_caption(mode: ViewsMode, label: str | None) -> str:
+    """Подпись под графиком `/views`."""
+    title = "Топ-5 вузов по просмотрам" if mode == "top5" else "Соседи по просмотрам"
+    return f"<b>{esc(title)} · {esc(label)}</b>" if label else f"<b>{esc(title)}</b>"
+
+
 # --- /week и дайджест -------------------------------------------------------
 
 def our_week_stats(dashboard: dict[str, Any], our_id: int) -> dict[str, dict[str, int]]:
@@ -458,16 +692,23 @@ def plural(count: int, one: str, few: str, many: str) -> str:
 
 
 def _stats_line(title: str, current: dict[str, int], previous: dict[str, int] | None,
-                have_previous: bool) -> str:
-    """Строка недели: «<значок> <b>77,9 тыс.</b> просм. (+12 %) · 24 поста · 868 реакций»."""
+                have_previous: bool, *, bold_title: bool = False) -> str:
+    """Двухстрочный блок площадки или итога для читаемости на мобильных:
+    «<значок> <b>169,0 тыс.</b> просм. (+9 %)\n47 постов (+21 %) · 2,2 тыс. реакций (−17 %)»."""
     def change(key: str) -> str:
         return _change(current[key], (previous or {}).get(key, 0) if have_previous else None)
 
     posts, reactions = current["posts"], current["reactions"]
-    return (f"{title} <b>{format_count(current['views'])}</b> просм.{change('views')} · "
-            f"{posts} {plural(posts, 'пост', 'поста', 'постов')}{change('posts')} · "
-            f"{format_count(reactions)} {plural(reactions, 'реакция', 'реакции', 'реакций')}"
-            f"{change('reactions')}")
+    # «2,2 тыс. реакций»: после «тыс.» и «млн» — всегда родительный множественного.
+    react_word = "реакций" if reactions >= 1000 else plural(reactions, "реакция", "реакции", "реакций")
+    views_str = format_count(current["views"])
+    if bold_title:
+        head = f"<b>{title} {views_str}</b> просм.{change('views')}"
+    else:
+        head = f"{title} <b>{views_str}</b> просм.{change('views')}"
+    tail = (f"{posts} {plural(posts, 'пост', 'поста', 'постов')}{change('posts')} · "
+            f"{format_count(reactions)} {react_word}{change('reactions')}")
+    return f"{head}\n{tail}"
 
 
 def _forecast_line(forecast: dict[str, Any] | None, our_id: int) -> str | None:
@@ -488,23 +729,27 @@ def _forecast_line(forecast: dict[str, Any] | None, our_id: int) -> str | None:
 
 
 def _week_stats(current: dict, previous: dict | None) -> list[str]:
-    lines = []
+    blocks: list[str] = []
     empty = {"posts": 0, "views": 0, "reactions": 0}
     codes = [code for code in PLATFORM_ORDER if code in current or code in (previous or {})]
     if not codes:
-        lines.append("Данных за неделю пока нет.")
+        blocks.append("Данных за неделю пока нет.")
     totals = [dict(empty), dict(empty)]
-    for code in codes:
+    for idx, code in enumerate(codes):
+        if idx > 0:
+            blocks.append("")
         now, before = {**empty, **current.get(code, {})}, {**empty, **(previous or {}).get(code, {})}
-        lines.append(_stats_line(icon(code), now, before, previous is not None))
+        blocks.append(_stats_line(icon(code), now, before, previous is not None))
         for key in empty:
             totals[0][key] += now[key]
             totals[1][key] += before[key]
     if len(codes) > 1:
-        lines.append(_stats_line("<b>Всего:</b>", totals[0], totals[1], previous is not None))
+        blocks.append("")
+        total_block = _stats_line("Всего:", totals[0], totals[1], previous is not None, bold_title=True)
+        blocks.append(f"<blockquote>{total_block}</blockquote>")
     if previous is None:
-        lines.append("<i>Первая неделя наблюдений: сравнение появится через неделю.</i>")
-    return lines
+        blocks.append("<i>Первая неделя наблюдений: сравнение появится через неделю.</i>")
+    return blocks
 
 
 def week_label(body: dict[str, Any]) -> str | None:
@@ -515,47 +760,70 @@ def week_label(body: dict[str, Any]) -> str | None:
         return None
 
 
-def _with_cover(caption: str | None, body: list[str]) -> list[Message]:
-    """Без обложки — текст как есть; с обложкой первое сообщение — подпись-шапка
-    (картинку подставит вызывающий), тело — следующими, без повтора шапки."""
-    if caption is None:
-        return _messages("\n".join(body))
-    return [Message(caption), *_messages("\n".join(body[1:]).lstrip("\n"))]
+def _prepend_header(header: str, messages: list[Message]) -> list[Message]:
+    """Вставить текстовую шапку в начало первого сообщения (или отдельной частью)."""
+    if not messages:
+        return [Message(header)]
+    if visible_units(header) + 2 + visible_units(messages[0].text) <= TELEGRAM_LIMIT:
+        return [replace(messages[0], text=f"{header}\n\n{messages[0].text}"), *messages[1:]]
+    return [Message(header), *messages]
 
 
 def render_week(current: dict, previous: dict | None, forecast: dict | None,
                 our_id: int, *, cover: CoverData | None = None,
                 label: str | None = None) -> list[Message]:
     # Первая строка — шапка; с обложкой её несёт подпись, в тексте она не повторяется.
-    lines = ["<b>Неделя к неделе</b>", "", band("band_week", "НЕДЕЛЯ"),
-             *_week_stats(current, previous)]
+    sections: list[list[str]] = [[band("band_week", "НЕДЕЛЯ"), *_week_stats(current, previous)]]
     forecast_line = _forecast_line(forecast, our_id)
     if forecast_line:
-        lines += ["", band("band_forecast", "ПРОГНОЗ"), esc(forecast_line)]
-    caption = None if cover is None else cover_caption("Неделя к неделе", cover.title, label)
-    return _with_cover(caption, lines)
+        sections.append([band("band_forecast", "ПРОГНОЗ"), esc(forecast_line)])
+    body = render_sections(sections)
+    if cover is None:
+        return _prepend_header("<b>Неделя к неделе</b>", body)
+    return [Message(cover_caption("Неделя к неделе", cover.title, label)), *body]
 
 
 def render_digest(ours: dict, others: dict, current: dict, previous: dict | None,
                   forecast: dict | None, our_id: int, *,
-                  cover: CoverData | None = None, name: str | None = None) -> list[Message]:
-    """`name` — короткое имя нашего вуза: без обложки оно в заголовке текста
-    («Дайджест · вуз · неделя»); с обложкой его несёт подпись (cover.title)."""
+                  cover: CoverData | None = None, name: str | None = None,
+                  views_chart: bytes | None = None) -> list[Message]:
+    """5-сообщенческий дайджест («Мы» → «Рынок»):
+    1) обложка (подпись-шапка, фото подставит вызывающий);
+    2) НЕДЕЛЯ + ПРОГНОЗ;
+    3) НАШИ ЛУЧШИЕ;
+    4) график «Топ-5 вузов по просмотрам за неделю» (если нарисован, без кнопок);
+    5) ДРУГИЕ ВУЗЫ (все 10 мест вместе).
+    Без обложки шапка «Дайджест · вуз · неделя» встаёт в начало сообщения НЕДЕЛЯ."""
     label = week_label(ours)
     foreign = [item for item in others.get("items") or []
                if item.get("institutionLegacyId") != our_id]
     head = " · ".join(esc(part) for part in (name, label) if part) or "за неделю"
-    lines = [f"<b>Дайджест · {head}</b>",
-             "", band("band_ours", "НАШИ ЛУЧШИЕ"),
-             *_own_list(list(ours.get("items") or []), "all", DEFAULT_COUNT),
-             "", band("band_others", "ДРУГИЕ ВУЗЫ"),
-             *_mixed_list(foreign, DIGEST_OTHERS_COUNT, None, views=False),
-             "", band("band_week", "НЕДЕЛЯ"), *_week_stats(current, previous)]
+
+    week_sections: list[list[str]] = [[band("band_week", "НЕДЕЛЯ"), *_week_stats(current, previous)]]
     forecast_line = _forecast_line(forecast, our_id)
     if forecast_line:
-        lines += ["", band("band_forecast", "ПРОГНОЗ"), esc(forecast_line)]
-    caption = None if cover is None else cover_caption("Дайджест", cover.title, label)
-    return _with_cover(caption, lines)
+        week_sections.append([band("band_forecast", "ПРОГНОЗ"), esc(forecast_line)])
+    week_msgs = render_sections(week_sections)
+    ours_msgs = render_sections([[band("band_ours", "НАШИ ЛУЧШИЕ"),
+                                  *_own_list(list(ours.get("items") or []), "all", DEFAULT_COUNT)]])
+    others_msgs = render_sections([[band("band_others", "ДРУГИЕ ВУЗЫ"),
+                                    *_mixed_list(foreign, DIGEST_OTHERS_COUNT, None, views=False)]])
+
+    messages: list[Message] = []
+    if cover is not None:
+        messages.append(Message(cover_caption("Дайджест", cover.title, label)))
+        messages.extend(week_msgs)
+    else:
+        messages.extend(_prepend_header(f"<b>Дайджест · {head}</b>", week_msgs))
+    messages.extend(ours_msgs)
+    if views_chart is not None:
+        messages.append(Message(
+            "<b>Топ-5 вузов по просмотрам за неделю</b>",
+            photo=views_chart,
+            drop_on_photo_error=True,
+        ))
+    messages.extend(others_msgs)
+    return messages
 
 
 # --- /help ------------------------------------------------------------------
@@ -565,6 +833,11 @@ def render_help(*, alerts: bool, admin: bool) -> str:
     экранировать нечего (литералов <, > и & в нём нет)."""
     lines = [
         f"{icon('logo')} <b>m-ranked · что умеет бот</b>",
+        "",
+        band("band_week", "НЕДЕЛЯ"),
+        "<b>/digest</b> — дайджест прямо сейчас",
+        "<b>/views</b> — просмотры вузов: топ-5 и соседи",
+        "<b>/week</b> — неделя к неделе и прогноз места в М-Рейтинге",
         "",
         band("band_ours", "ПОСТЫ"),
         "<b>/top</b> — лучшие посты. Слова в любом порядке, все необязательны:",
@@ -576,10 +849,6 @@ def render_help(*, alerts: bool, admin: bool) -> str:
         "• сколько: число до 20",
         "Примеры: <code>/top</code> · <code>/top все тг</code> · "
         "<code>/top мфти месяц</code> · <code>/top все вк 20</code>",
-        "",
-        band("band_week", "НЕДЕЛЯ"),
-        "<b>/week</b> — неделя к неделе и прогноз места в М-Рейтинге",
-        "<b>/digest</b> — дайджест прямо сейчас",
     ]
     if alerts or admin:
         lines += ["", band("alert_urgent", "СЕРВЕР")]

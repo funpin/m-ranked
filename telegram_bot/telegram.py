@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -187,15 +188,52 @@ class TelegramClient:
             payload["reply_markup"] = markup
         return await self._call("sendMessage", payload, chat_id=chat_id)
 
-    async def send_photo(self, chat_id: int, photo: bytes | str, caption: str) -> dict:
-        """Картинка с подписью (HTML): байты — загрузка файла, строка — file_id
-        уже загруженной. Ошибки — как у send_message."""
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo: bytes | str,
+        caption: str,
+        keyboard: list[list[dict]] | None = None,
+    ) -> dict:
+        """Картинка с подписью (HTML) и опциональными кнопками: байты — загрузка
+        файла, строка — file_id уже загруженной. Ошибки — как у send_message."""
         payload: dict[str, Any] = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"}
+        markup = _keyboard_markup(keyboard)
         if isinstance(photo, str):
             payload["photo"] = photo
+            if markup is not None:
+                payload["reply_markup"] = markup
             return await self._call("sendPhoto", payload, chat_id=chat_id) or {}
+        if markup is not None:
+            payload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
         files = {"photo": (PHOTO_NAME, bytes(photo), "image/png")}
         return await self._call("sendPhoto", payload, chat_id=chat_id, files=files) or {}
+
+    async def edit_message_media(
+        self,
+        chat_id: int,
+        message_id: int,
+        photo: bytes,
+        caption: str,
+        keyboard: list[list[dict]] | None = None,
+    ) -> None:
+        """Обновить картинку, подпись и кнопки сообщения на месте (multipart attach://photo)."""
+        media = {
+            "type": "photo",
+            "media": "attach://photo",
+            "caption": caption,
+            "parse_mode": "HTML",
+        }
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "media": json.dumps(media, ensure_ascii=False),
+        }
+        markup = _keyboard_markup(keyboard)
+        if markup is not None:
+            payload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
+        files = {"photo": (PHOTO_NAME, bytes(photo), "image/png")}
+        await self._call("editMessageMedia", payload, chat_id=chat_id, files=files)
 
     async def edit_message(
         self,
