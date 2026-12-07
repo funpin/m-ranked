@@ -550,7 +550,9 @@ def test_week_sends_cover_then_text():
     assert chat_id == PERSON and photo.startswith(b"\x89PNG")
     assert caption == "<b>Неделя к неделе · Дельта · 10–16 окт</b>"
     text = sent_texts(telegram, PERSON)[0]
-    assert text.startswith("📅 <b>НЕДЕЛЯ</b>\n✈️") and "Прогноз места" in text
+    assert text.startswith("📅 <b>НЕДЕЛЯ</b>\n✈️ 20 постов") and "М-Рейтинг (соцсети):" in text
+    assert "112,0 тыс." not in text
+    assert "<blockquote><b>Всего: 127,0 тыс.</b> просм." in text
     assert "Неделя к неделе" not in text                 # шапка — только в подписи
 
 
@@ -567,7 +569,7 @@ def test_week_cover_draw_failure_sends_text_only(monkeypatch, caplog):
     assert telegram.of("photo") == []
     texts = sent_texts(telegram, PERSON)
     assert len(texts) == 1
-    assert texts[0].startswith("<b>Неделя к неделе · Дельта · 10–16 окт</b>\n\n📅 <b>НЕДЕЛЯ</b>\n✈️")
+    assert texts[0].startswith("<b>Неделя к неделе · Дельта · 10–16 окт</b>\n\n📅 <b>НЕДЕЛЯ</b>\n✈️ <b>112,0 тыс.</b>")
     assert "OSError" in caplog.text and "/secret/path" not in caplog.text
 
 

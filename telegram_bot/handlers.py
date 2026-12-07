@@ -645,8 +645,13 @@ class Bot:
         previous = await self.store.week_snapshot(today - timedelta(days=7))
         current, label = our_week_stats(dashboard, our), week_label(dashboard)
         data = await content.prepare_cover(dashboard, our, current, previous, label)
-        messages = render_week(current, previous, forecast, our, cover=data, label=label)
-        await self.send_all(chat_id, await content.with_cover(messages, data))
+        cover_png = await content.draw_cover(data)
+        messages = render_week(current, previous, forecast, our,
+                               cover=data if cover_png is not None else None,
+                               label=label, name=data.title if data is not None else None)
+        if cover_png is not None:
+            messages = [replace(messages[0], photo=cover_png), *messages[1:]]
+        await self.send_all(chat_id, messages)
 
     # --- /views ---------------------------------------------------------
 
