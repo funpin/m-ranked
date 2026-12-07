@@ -68,7 +68,7 @@ _VIEWS_CALLBACK_RE = re.compile(
     re.ASCII,
 )
 _HTML_TAG_RE = re.compile(r"<[^<>]*>")
-_HTML_TOKEN_RE = re.compile(r"<[^<>]*>|&[a-zA-Z0-9#]+;|.", re.DOTALL)
+_HTML_TOKEN_RE = re.compile(r"<tg-emoji\b[^<>]*>.*?</tg-emoji>|<[^<>]*>|&[a-zA-Z0-9#]+;|.", re.DOTALL)
 _OPEN_TAG_RE = re.compile(r"<(/?)([a-z-]+)(?:\s[^<>]*)?>", re.ASCII)
 
 ViewsMode = Literal["top5", "peers"]
@@ -139,76 +139,131 @@ def visible_units(text: str) -> int:
     return _units(html.unescape(_HTML_TAG_RE.sub("", text)))
 
 
-def _split_long_html_line(line: str, limit: int) -> list[str]:
-    """Разбить одиночную HTML-строку по видимому тексту UTF-16, не разрывая теги
-    и сущности и корректно закрывая/переоткрывая открытые теги на стыке."""
+def _apply_tags(open_tags: list[tuple[str, str]], fragment: str) -> list[tuple[str, str]]:
+    """Обновить стек открытых HTML-тегов после фрагмента (игнорируя атомарные tg-emoji)."""
+    tags = list(open_tags)
+    for token in _HTML_TOKEN_RE.findall(fragment):
+        if token.startswith("<tg-emoji") or not (token.startswith("<") and token.endswith(">")):
+            continue
+        match = _OPEN_TAG_RE.fullmatch(token)
+        if not match:
+            continue
+        is_closing, tag_name = bool(match.group(1)), match.group(2)
+        if is_closing:
+            for idx in range(len(tags) - 1, -1, -1):
+                if tags[idx][0] == tag_name:
+                    tags.pop(idx)
+                    break
+        else:
+            tags.append((tag_name, token))
+    return tags
+
+
+def _close_tags(open_tags: list[tuple[str, str]]) -> str:
+    return "".join(f"</{name}>" for name, _ in reversed(open_tags))
+
+
+def _reopen_tags(open_tags: list[tuple[str, str]]) -> str:
+    return "".join(raw for _, raw in open_tags)
+
+
+def _split_long_html_line(
+    line: str,
+    limit: int,
+    initial_open: list[tuple[str, str]] | None = None,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Разбить одиночную HTML-строку по видимому тексту UTF-16: не разрывает теги,
+    сущности и `<tg-emoji>`, не порождает пустых `<tag></tag>` на стыке."""
+    open_tags: list[tuple[str, str]] = list(initial_open or ())
+    pending_open: list[tuple[str, str]] = []
     parts: list[str] = []
-    buf: list[str] = []
+    buf: list[str] = [raw for _, raw in open_tags]
     used = 0
-    open_tags: list[tuple[str, str]] = []  # (имя тега, исходный открывающий тег)
 
     def flush() -> None:
         nonlocal buf, used
-        if not buf:
+        if not buf and not used:
             return
-        closing = "".join(f"</{name}>" for name, _ in reversed(open_tags))
-        parts.append("".join(buf) + closing)
+        parts.append("".join(buf) + _close_tags(open_tags))
         buf = [raw for _, raw in open_tags]
         used = 0
 
     for token in _HTML_TOKEN_RE.findall(line):
-        if token.startswith("<") and token.endswith(">"):
+        if token.startswith("<") and token.endswith(">") and not token.startswith("<tg-emoji"):
             match = _OPEN_TAG_RE.fullmatch(token)
             if match:
                 is_closing, tag_name = bool(match.group(1)), match.group(2)
                 if is_closing:
-                    for idx in range(len(open_tags) - 1, -1, -1):
-                        if open_tags[idx][0] == tag_name:
-                            open_tags.pop(idx)
+                    popped_pending = False
+                    for idx in range(len(pending_open) - 1, -1, -1):
+                        if pending_open[idx][0] == tag_name:
+                            pending_open.pop(idx)
+                            popped_pending = True
                             break
+                    if not popped_pending:
+                        for idx in range(len(open_tags) - 1, -1, -1):
+                            if open_tags[idx][0] == tag_name:
+                                open_tags.pop(idx)
+                                break
+                        buf.append(token)
                 else:
-                    open_tags.append((tag_name, token))
-            buf.append(token)
+                    pending_open.append((tag_name, token))
+            else:
+                buf.append(token)
             continue
-        cost = _units(html.unescape(token))
+
+        cost = visible_units(token) if token.startswith("<tg-emoji") else _units(html.unescape(token))
         if used + cost > limit and used > 0:
             flush()
+        if pending_open:
+            open_tags.extend(pending_open)
+            buf.extend(raw for _, raw in pending_open)
+            pending_open.clear()
         buf.append(token)
         used += cost
 
-    if buf and (used > 0 or not parts):
-        closing = "".join(f"</{name}>" for name, _ in reversed(open_tags))
-        parts.append("".join(buf) + closing)
-    return parts or [""]
+    if used > 0 or not parts:
+        parts.append("".join(buf) + _close_tags(open_tags))
+    if pending_open:
+        open_tags.extend(pending_open)
+    return parts or [""], open_tags
 
 
 def split_message(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
     """Режет по строкам по видимому тексту UTF-16; строка длиннее лимита
-    режется без разрыва HTML-тегов."""
+    режется без разрыва HTML-тегов, многострочные теги закрываются/переоткрываются."""
     parts: list[str] = []
     current = ""
     current_units = 0
+    open_tags: list[tuple[str, str]] = []
     for line in text.split("\n"):
         line_units = visible_units(line)
         if line_units > limit:
             if current:
-                parts.append(current)
+                parts.append(current + _close_tags(open_tags))
                 current = ""
                 current_units = 0
-            pieces = _split_long_html_line(line, limit)
+            pieces, open_tags = _split_long_html_line(line, limit, open_tags)
             parts.extend(pieces[:-1])
-            current = pieces[-1]
+            # Убираем закрывающие теги из хвоста, если далее продолжается текст
+            tail = pieces[-1]
+            closing = _close_tags(open_tags)
+            if closing and tail.endswith(closing):
+                tail = tail[:-len(closing)]
+            current = tail
             current_units = visible_units(current)
             continue
         if current and current_units + 1 + line_units <= limit:
             current += "\n" + line
             current_units += 1 + line_units
+            open_tags = _apply_tags(open_tags, line)
         else:
             if current:
-                parts.append(current)
-            current = line
+                parts.append(current + _close_tags(open_tags))
+            current = _reopen_tags(open_tags) + line
             current_units = line_units
-    parts.append(current)
+            open_tags = _apply_tags(open_tags, line)
+    parts.append(current + _close_tags(open_tags))
     return parts
 
 

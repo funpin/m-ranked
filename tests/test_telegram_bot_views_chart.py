@@ -71,6 +71,19 @@ def test_views_chart_data_aggregates_clean_and_excess_and_clamps_corrupt_values(
     assert row.full_total == 180_000
 
 
+def test_views_chart_data_clamps_non_finite_values() -> None:
+    dashboard = _make_dashboard([
+        (1, "Альфа", {
+            "telegram": (100_000, float("nan")),
+            "vk": (float("inf"), 10_000),
+        }),
+    ])
+    data = views_chart_data(dashboard, 1, "top5", "1–7 дек")
+    assert data is not None
+    assert data.rows[0].clean == {"telegram": 100_000, "vk": 0, "max": 0, "rutube": 0}
+    assert data.rows[0].excess == {"telegram": 0, "vk": 0, "max": 0, "rutube": 0}
+
+
 def test_views_chart_data_top5_outside_and_inside() -> None:
     entries = [
         (i, f"Вуз-{i}", {"telegram": (100_000 * (10 - i), 90_000 * (10 - i))})
@@ -256,7 +269,10 @@ def test_layout_geometry_invariants_extremes_and_random() -> None:
 
 
 def test_text_boxes_hold_real_font_lines() -> None:
-    for key, size in (("title", 46), ("subtitle", 24), ("name", 25), ("name_bold", 25), ("number", 24), ("badge", 19)):
+    checks = [("title", s) for s in range(34, 48, 2)] + [
+        ("subtitle", 24), ("legend", 20), ("name", 25), ("name_bold", 25), ("number", 24), ("badge", 19),
+    ]
+    for key, size in checks:
         font = views_chart.load_chart_font(key, size)
         ascent, descent = font.getmetrics()
         assert ascent + descent <= views_chart.chart_line_height(key, size), (key, size)

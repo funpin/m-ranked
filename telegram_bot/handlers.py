@@ -63,6 +63,7 @@ ANSWER_BELOW = "ответ ниже"
 MUTE_REFUSED = "заглушать тревоги можно только в личке, из списка тревог"
 STALE_BUTTON = "кнопка устарела"
 FOREIGN_MENU = "Это меню вызвал другой участник — напишите свой /top"
+FOREIGN_VIEWS_MENU = "Это меню вызвал другой участник — напишите свой /views"
 MAX_CHOICES = 8
 
 BASE_COMMANDS = [
@@ -680,7 +681,13 @@ class Bot:
         if photo is None:
             await self.reply(chat_id, "Не удалось построить график просмотров, попробуйте позже.")
             return
-        await self.send_all(chat_id, [Message(caption, keyboard, photo=photo)])
+        try:
+            await self.telegram.send_photo(chat_id, photo, caption, keyboard)
+        except (BotBlocked, CannotInitiate):
+            raise
+        except TelegramError as error:
+            log.warning("views send_photo: %s", type(error).__name__)
+            await self.reply(chat_id, "Не удалось отправить график просмотров, попробуйте позже.")
 
     async def _views_callback(self, callback: dict, access: Access, message: dict) -> None:
         callback_id = callback["id"]
@@ -693,7 +700,7 @@ class Bot:
             await self.telegram.answer_callback(callback_id, NO_ACCESS)
             return
         if foreign_press(author, access):
-            await self.telegram.answer_callback(callback_id, FOREIGN_MENU)
+            await self.telegram.answer_callback(callback_id, FOREIGN_VIEWS_MENU)
             return
         try:
             photo, caption, keyboard = await self._views_payload(mode, period, author)

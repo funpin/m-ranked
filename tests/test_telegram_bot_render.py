@@ -703,10 +703,28 @@ def test_split_message_counts_visible_text_and_never_breaks_tags():
     parts = split_message(long_line, limit=50)
     assert len(parts) >= 3
     assert all(visible_units(p) <= 50 for p in parts)
+    # Ни один тег не остался незакрытым / оборванным.
     for part in parts:
-        # Ни один тег не остался незакрытым / оборванным.
         assert part.count("<") == part.count(">")
         assert '<a href="https://example.org/long">' not in part or "</a>" in part
+
+
+def test_split_long_html_line_keeps_tg_emoji_atomic_and_no_empty_tags():
+    emoji_tag = '<tg-emoji emoji-id="123">✈️</tg-emoji>'
+    parts = split_message(emoji_tag * 5, limit=4)
+    assert parts == [emoji_tag * 2, emoji_tag * 2, emoji_tag]
+    assert all(visible_units(p) <= 4 for p in parts)
+    # Не порождает пустых пар вроде <b></b> на стыке перед новым тегом.
+    parts_bold = split_message("1234<b>5678</b>", limit=4)
+    assert parts_bold == ["1234", "<b>5678</b>"]
+
+
+def test_split_message_balances_multiline_blockquote():
+    text = "<blockquote>первая строка\nвторая строка</blockquote>"
+    parts = split_message(text, limit=15)
+    assert len(parts) == 2
+    assert parts[0] == "<blockquote>первая строка</blockquote>"
+    assert parts[1] == "<blockquote>вторая строка</blockquote>"
 
 
 def test_digest_with_custom_emoji_never_detaches_bands(monkeypatch):

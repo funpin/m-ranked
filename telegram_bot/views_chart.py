@@ -169,7 +169,7 @@ class ViewsChartLayout:
 
 
 def _safe_int(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return 0
     return max(0, int(round(value)))
 
@@ -196,7 +196,12 @@ def views_chart_data(
             continue
         total = _safe_int(row.get("viewsTotal"))
         raw_adjusted = row.get("viewsAdjusted")
-        if raw_adjusted is None or isinstance(raw_adjusted, bool) or not isinstance(raw_adjusted, (int, float)):
+        if (
+            raw_adjusted is None
+            or isinstance(raw_adjusted, bool)
+            or not isinstance(raw_adjusted, (int, float))
+            or not math.isfinite(raw_adjusted)
+        ):
             clean = total
         else:
             clean = min(total, max(0, int(round(raw_adjusted))))

@@ -1110,6 +1110,7 @@ def test_views_callback_respects_group_author_lock_and_access():
     assert source.calls == []
     assert telegram.of("edit_media") == []
     assert "другой участник" in telegram.of("answer")[0][2]
+    assert "/views" in telegram.of("answer")[0][2]
     # Чужой человек в личке получает отказ.
     telegram.calls.clear()
     handle(bot, callback(STRANGER, STRANGER, 88, "v|p|w"))
@@ -1143,3 +1144,36 @@ def test_send_parts_drops_optional_photo_on_telegram_error():
     asyncio.run(bot.send_all(GROUP, parts))
     assert telegram.of("photo") == []
     assert sent_texts(telegram, GROUP) == ["<b>НЕДЕЛЯ</b>", "<b>ДРУГИЕ ВУЗЫ</b>"]
+
+
+def test_views_send_photo_failure_replies_without_dead_buttons():
+    bot, telegram, _, _ = make_bot()
+    telegram.photo_failing = {PERSON}
+    handle(bot, private_message(PERSON, "/views"))
+    assert telegram.of("photo") == []
+    sends = [call for call in telegram.of("send") if call[1] == PERSON]
+    assert len(sends) == 1
+    assert "Не удалось отправить график" in sends[0][2]
+    assert sends[0][3] is None  # никаких мёртвых кнопок editMessageMedia на текстовом сообщении
+
+
+def test_broadcast_optional_photo_file_id_failure_reuploads_for_next_recipient():
+    bot, telegram, _, _ = make_bot(recipients=[
+        Recipient(GROUP, "chat", "Первый", digest=True),
+        Recipient(PERSON, "person", "Второй", digest=True),
+        Recipient(33, "person", "Третий", digest=True),
+    ])
+    telegram.file_id_failing = {PERSON}
+    parts = [
+        Message("<b>НЕДЕЛЯ</b>"),
+        Message("<b>Топ-5 вузов по просмотрам за неделю</b>", photo=b"\x89PNG-chart", drop_on_photo_error=True),
+        Message("<b>ДРУГИЕ ВУЗЫ</b>"),
+    ]
+    result = asyncio.run(bot.broadcast_report(parts, "digest"))
+    assert result.delivered == 3 and result.transient == 0
+    # Первый (-500) загрузил байты, второй (21) получил отказ по file_id и пропустил фото,
+    # третий (33) загрузил байты заново (stale file_id вытеснен).
+    photos = telegram.of("photo")
+    assert [p[1] for p in photos] == [GROUP, 33]
+    assert all(isinstance(p[2], bytes) for p in photos)
+    assert sent_texts(telegram, PERSON) == ["<b>НЕДЕЛЯ</b>", "<b>ДРУГИЕ ВУЗЫ</b>"]
