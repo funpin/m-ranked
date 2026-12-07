@@ -60,7 +60,7 @@ class FakeTelegram:
         self.calls.append(("send", chat_id, text, keyboard, self._next_id))
         return {"message_id": self._next_id, "chat": {"id": chat_id}}
 
-    async def send_photo(self, chat_id, photo, caption):
+    async def send_photo(self, chat_id, photo, caption, keyboard=None):
         if chat_id in self.blocked:
             raise BotBlocked(chat_id)
         if chat_id in self.failing or chat_id in self.photo_failing or (
@@ -69,7 +69,7 @@ class FakeTelegram:
         if chat_id in self.not_started:
             raise CannotInitiate(chat_id)
         self._next_id += 1
-        self.calls.append(("photo", chat_id, photo, caption, self._next_id))
+        self.calls.append(("photo", chat_id, photo, caption, self._next_id, keyboard))
         # Как в Bot API: несколько размеров; самый большой — не обязательно последний.
         return {"message_id": self._next_id, "chat": {"id": chat_id}, "photo": [
             {"file_id": f"small-{self._next_id}", "width": 90, "height": 45, "file_size": 900},
@@ -81,6 +81,11 @@ class FakeTelegram:
         if self.edit_error is not None:
             raise self.edit_error
         self.calls.append(("edit", chat_id, message_id, text, keyboard))
+
+    async def edit_message_media(self, chat_id, message_id, photo, caption, keyboard=None):
+        if self.edit_error is not None:
+            raise self.edit_error
+        self.calls.append(("edit_media", chat_id, message_id, photo, caption, keyboard))
 
     async def get_me(self):
         return {"id": 1, "is_bot": True, "username": self.username}
@@ -98,6 +103,7 @@ class FakeTelegram:
 class FakeSource:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.dashboard_periods: list[str] = []
         self.down = False
         self.body: dict | None = None
 
@@ -126,8 +132,9 @@ class FakeSource:
         return await self.findings(institution=institution, platform=platform,
                                    period=period, suspicious=suspicious)
 
-    async def dashboard(self) -> dict:
+    async def dashboard(self, period: str = "7d") -> dict:
         self._call("dashboard")
+        self.dashboard_periods.append(period)
         return fixture("dashboard.json")
 
     async def forecast(self) -> dict | None:
@@ -206,7 +213,7 @@ def test_allowed_matrix():
     group = _access(private=False, chat_id=GROUP, known_chat=True)
     alerts_in_group = _access(private=False, chat_id=GROUP, known_chat=True, known_person=True, alerts=True,
                               admin=True)
-    for command in ("top", "week", "digest", "help"):
+    for command in ("top", "week", "digest", "views", "help"):
         assert not allowed(command, stranger)
         assert allowed(command, person) and allowed(command, group) and allowed(command, admin)
     for command in ("id", "start"):
@@ -349,12 +356,12 @@ def test_callback_edits_same_message():
 
 def test_callback_with_long_answer_sends_new_messages():
     bot, telegram, source, _ = make_bot()
-    item = fixture("findings_institution.json")["items"][0]
-    body = fixture("findings_institution.json")
-    body["items"] = [{**item, "platform": platform, "publicUrl": f"https://t.me/{'x' * 120}/{n}"}
-                     for platform in ("telegram", "vk", "max", "rutube") for n in range(20)]
+    item = fixture("findings_all.json")["items"][0]
+    body = fixture("findings_all.json")
+    body["items"] = [{**item, "institutionShortName": f"Очень длинное название университета {n} " * 5}
+                     for n in range(20)]
     source.body = body
-    data = encode_callback(TopQuery(count=20))
+    data = encode_callback(TopQuery(who="all", count=20))
     handle(bot, callback(PERSON, PERSON, 55, data))
     sends = telegram.of("send")
     assert len(sends) > 1 and telegram.of("edit") == []
@@ -539,7 +546,7 @@ def test_week_sends_cover_then_text():
     handle(bot, private_message(PERSON, "/week"))
     kinds = [call[0] for call in telegram.calls if call[0] in ("photo", "send")]
     assert kinds == ["photo", "send"]
-    _, chat_id, photo, caption, _ = telegram.of("photo")[0]
+    _, chat_id, photo, caption, _, _ = telegram.of("photo")[0]
     assert chat_id == PERSON and photo.startswith(b"\x89PNG")
     assert caption == "<b>Неделя к неделе · Дельта · 10–16 окт</b>"
     text = sent_texts(telegram, PERSON)[0]
@@ -582,8 +589,9 @@ def test_help_and_digest_command():
     handle(bot, private_message(PERSON, "/help"))
     assert "/status" not in sent_texts(telegram, PERSON)[-1]
     handle(bot, group_message(STRANGER, "/digest"))
-    assert [call[1] for call in telegram.of("photo")] == [GROUP]
+    assert [call[1] for call in telegram.of("photo")] == [GROUP, GROUP]
     assert telegram.of("photo")[0][3].startswith("<b>Дайджест · Дельта")
+    assert telegram.of("photo")[1][3] == "<b>Топ-5 вузов по просмотрам за неделю</b>"
     assert len(sent_texts(telegram, PERSON)) == 1  # дайджест ушёл только в тот чат
     source.down = True
     handle(bot, group_message(STRANGER, "/digest"))
@@ -858,7 +866,7 @@ def test_settings_flow():
     added = {r.chat_id: r for r in asyncio.run(store.recipients())}[31]
     assert added.alerts is True
     # Человек из списка тревог получает /status в меню.
-    assert ("commands", ["top", "week", "digest", "help", "id", "status"],
+    assert ("commands", ["digest", "views", "top", "week", "status"],
             {"type": "chat", "chat_id": 31}) in telegram.of("commands")
 
     # Пересланное сообщение тоже добавляет человека.
@@ -905,7 +913,7 @@ def test_my_notifications_and_person_removal():
     handle(bot, callback(ADMIN, ADMIN, 77, f"s|p|{PERSON}"))
     press(bot, telegram, ADMIN, "Убрать")
     assert PERSON not in {r.chat_id for r in asyncio.run(store.recipients())}
-    assert ("commands", ["top", "week", "digest", "help", "id"],
+    assert ("commands", ["digest", "views", "top", "week"],
             {"type": "chat", "chat_id": PERSON}) in telegram.of("commands")
 
 
@@ -961,7 +969,7 @@ def test_setup_commands_scopes():
     # Уже записанный админ: флаги сохраняются, права админа — принудительно.
     assert people[ADMIN].is_admin is True and people[ADMIN].digest is True
     assert people[ADMIN].title == "старое имя"
-    base = ["top", "week", "digest", "help", "id"]
+    base = ["digest", "views", "top", "week"]
     commands = telegram.of("commands")
     assert ("commands", base, {"type": "default"}) in commands
     assert ("commands", base, {"type": "all_group_chats"}) in commands
@@ -1054,3 +1062,84 @@ def test_warm_data_sends_no_typing():
     telegram.send_typing = send_typing
     handle(bot, private_message(ADMIN, "/week"))
     assert typing == []
+
+
+# --- /views: просмотры вузов (Топ-5 / Соседи, Неделя / Месяц) -----------------
+
+def test_views_command_sends_top5_week_photo_with_keyboard():
+    bot, telegram, source, _ = make_bot()
+    handle(bot, private_message(PERSON, "/views"))
+    assert source.dashboard_periods == ["7d"]
+    photos = telegram.of("photo")
+    assert len(photos) == 1
+    _, chat_id, photo, caption, _, keyboard = photos[0]
+    assert chat_id == PERSON
+    assert photo.startswith(b"\x89PNG")
+    assert caption == "<b>Топ-5 вузов по просмотрам · 10–16 окт</b>"
+    assert [b["text"] for b in keyboard[0]] == ["✅ Топ-5", "⬜ Соседи"]
+    assert [b["text"] for b in keyboard[1]] == ["✅ Неделя", "⬜ Месяц"]
+
+
+def test_views_callback_edits_media_in_place_for_peers_and_month():
+    bot, telegram, source, _ = make_bot()
+    handle(bot, callback(PERSON, PERSON, 77, "v|p|w"))
+    handle(bot, callback(PERSON, PERSON, 77, "v|p|m"))
+    assert source.dashboard_periods == ["7d", "30d"]
+    edits = telegram.of("edit_media")
+    assert len(edits) == 2
+    assert edits[0][1:3] == (PERSON, 77)
+    assert edits[0][3].startswith(b"\x89PNG")
+    assert edits[0][4] == "<b>Соседи по просмотрам · 10–16 окт</b>"
+    assert [b["text"] for b in edits[0][5][0]] == ["⬜ Топ-5", "✅ Соседи"]
+    assert [b["text"] for b in edits[1][5][1]] == ["⬜ Неделя", "✅ Месяц"]
+    assert edits[1][4] == "<b>Соседи по просмотрам · 17 сен – 16 окт</b>"
+    assert len(telegram.of("answer")) == 2
+
+
+def test_views_callback_respects_group_author_lock_and_access():
+    bot, telegram, source, _ = make_bot()
+    # В группе /views вешает замок на автора.
+    handle(bot, group_message(ADMIN, "/views"))
+    kb = telegram.of("photo")[0][5]
+    peers_data = kb[0][1]["callback_data"]
+    assert peers_data == f"v|p|w|{ADMIN}"
+    telegram.calls.clear()
+    source.calls.clear()
+    # Другой участник группы не может переключать чужое меню.
+    handle(bot, callback(PERSON, GROUP, 88, peers_data, chat_type="supergroup"))
+    assert source.calls == []
+    assert telegram.of("edit_media") == []
+    assert "другой участник" in telegram.of("answer")[0][2]
+    # Чужой человек в личке получает отказ.
+    telegram.calls.clear()
+    handle(bot, callback(STRANGER, STRANGER, 88, "v|p|w"))
+    assert "Доступа нет" in telegram.of("answer")[0][2]
+
+
+def test_views_without_our_institution_and_draw_failure(monkeypatch):
+    bot, telegram, _, _ = make_bot(our=None)
+    handle(bot, private_message(PERSON, "/views"))
+    assert sent_texts(telegram, PERSON) == ["админ ещё не выбрал наш вуз: /settings"]
+
+    from telegram_bot import views_chart
+    bot2, telegram2, _, _ = make_bot()
+    monkeypatch.setattr(views_chart, "draw", lambda data: (_ for _ in ()).throw(RuntimeError("boom")))
+    handle(bot2, private_message(PERSON, "/views"))
+    assert telegram2.of("photo") == []
+    assert sent_texts(telegram2, PERSON)
+    handle(bot2, callback(PERSON, PERSON, 91, "v|p|w"))
+    assert telegram2.of("edit_media") == []
+    assert telegram2.of("answer")
+
+
+def test_send_parts_drops_optional_photo_on_telegram_error():
+    bot, telegram, _, _ = make_bot()
+    telegram.photo_failing = {GROUP}
+    parts = [
+        Message("<b>НЕДЕЛЯ</b>"),
+        Message("<b>Топ-5 вузов по просмотрам за неделю</b>", photo=b"\x89PNG", drop_on_photo_error=True),
+        Message("<b>ДРУГИЕ ВУЗЫ</b>"),
+    ]
+    asyncio.run(bot.send_all(GROUP, parts))
+    assert telegram.of("photo") == []
+    assert sent_texts(telegram, GROUP) == ["<b>НЕДЕЛЯ</b>", "<b>ДРУГИЕ ВУЗЫ</b>"]

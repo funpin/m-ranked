@@ -22,7 +22,10 @@ from .emoji import describe_custom_emoji, icon
 from .render import (
     TELEGRAM_LIMIT,
     Message,
+    ViewsMode,
+    ViewsPeriod,
     decode_callback,
+    decode_views_callback,
     encode_callback,
     esc,
     our_week_stats,
@@ -32,6 +35,9 @@ from .render import (
     render_week,
     split_message,
     text_only,
+    views_caption,
+    views_keyboard,
+    visible_units,
     week_label,
 )
 from .source import ApiSource, SourceUnavailable, person_request
@@ -60,11 +66,10 @@ FOREIGN_MENU = "Это меню вызвал другой участник — �
 MAX_CHOICES = 8
 
 BASE_COMMANDS = [
+    ("digest", "дайджест прямо сейчас"),
+    ("views", "просмотры вузов: топ-5 и соседи"),
     ("top", "лучшие посты: /top все тг, /top мфти месяц"),
     ("week", "неделя к неделе и прогноз места в М-Рейтинге"),
-    ("digest", "дайджест прямо сейчас"),
-    ("help", "справка по командам"),
-    ("id", "ваш Telegram ID"),
 ]
 STATUS_COMMAND = ("status", "главные проверки сервера и сбора")
 SETTINGS_COMMAND = ("settings", "наш вуз, чат, люди и подписки")
@@ -310,12 +315,16 @@ class Bot:
                 continue
             try:
                 result = await self.telegram.send_photo(
-                    chat_id, uploaded.get(message.photo, message.photo), message.text)
+                    chat_id, uploaded.get(message.photo, message.photo),
+                    message.text, message.keyboard)
             except (BotBlocked, CannotInitiate):
                 raise
             except TelegramError as error:
                 log.warning("send_photo: %s", type(error).__name__)
                 uploaded.pop(message.photo, None)
+                if message.drop_on_photo_error:
+                    index += 1
+                    continue
                 parts[index:] = text_only(parts[index:])
                 continue
             file_id = largest_file_id(result)
@@ -329,6 +338,22 @@ class Bot:
         иначе у человека крутится часик."""
         try:
             await self.telegram.edit_message(chat_id, message_id, text, keyboard)
+        finally:
+            await self.telegram.answer_callback(callback_id, note)
+
+    async def edit_media_and_answer(
+        self,
+        callback_id: str,
+        chat_id: int,
+        message_id: int,
+        photo: bytes,
+        caption: str,
+        keyboard: list[list[dict]] | None,
+        note: str | None = None,
+    ) -> None:
+        """Правка картинки и кнопок под сообщением; ответ на callback уходит всегда."""
+        try:
+            await self.telegram.edit_message_media(chat_id, message_id, photo, caption, keyboard)
         finally:
             await self.telegram.answer_callback(callback_id, note)
 
@@ -432,6 +457,8 @@ class Bot:
             await self._week(chat_id)
         elif command == "digest":
             await self.send_digest_here(chat_id)
+        elif command == "views":
+            await self._views_command(chat_id, author)
         elif command == "status":
             message = await self._status_message()
             await self.reply(chat_id, message.text, message.keyboard)
@@ -561,7 +588,7 @@ class Bot:
         if query.suggestions:
             hint = f"Может быть: {esc(', '.join(query.suggestions))}?"
             first = messages[0]
-            if len(first.text) + 1 + len(hint) <= TELEGRAM_LIMIT:
+            if visible_units(first.text) + 1 + visible_units(hint) <= TELEGRAM_LIMIT:
                 messages[0] = replace(first, text=f"{first.text}\n{hint}" if first.keyboard
                                       else f"{hint}\n{first.text}")
             else:
@@ -620,6 +647,70 @@ class Bot:
         messages = render_week(current, previous, forecast, our, cover=data, label=label)
         await self.send_all(chat_id, await content.with_cover(messages, data))
 
+    # --- /views ---------------------------------------------------------
+
+    async def _views_payload(
+        self,
+        mode: ViewsMode,
+        period: ViewsPeriod,
+        author: int | None,
+    ) -> tuple[bytes | None, str, list[list[dict]]]:
+        our = await self.store.get_setting(OUR_INSTITUTION)
+        if our is None:
+            raise _NoOurs
+        dashboard = await self.source.dashboard(period)
+        try:
+            as_of = datetime.fromisoformat(dashboard["asOf"])
+        except (KeyError, TypeError, ValueError):
+            as_of = None
+        label = period_label(period, as_of) if as_of is not None else None
+        photo = await content.render_views_photo(dashboard, our, mode, label)
+        return photo, views_caption(mode, label), views_keyboard(mode, period, author)
+
+    async def _views_command(self, chat_id: int, author: int | None = None) -> None:
+        try:
+            photo, caption, keyboard = await self._views_payload("top5", "7d", author)
+        except SourceUnavailable as error:
+            log.warning("views: %s", type(error).__name__)
+            await self.reply(chat_id, SOURCE_DOWN)
+            return
+        except _NoOurs:
+            await self.reply(chat_id, NO_OURS)
+            return
+        if photo is None:
+            await self.reply(chat_id, "Не удалось построить график просмотров, попробуйте позже.")
+            return
+        await self.send_all(chat_id, [Message(caption, keyboard, photo=photo)])
+
+    async def _views_callback(self, callback: dict, access: Access, message: dict) -> None:
+        callback_id = callback["id"]
+        decoded = decode_views_callback(callback.get("data") or "")
+        if decoded is None:
+            await self.telegram.answer_callback(callback_id, STALE_BUTTON)
+            return
+        mode, period, author = decoded
+        if not allowed("views", access):
+            await self.telegram.answer_callback(callback_id, NO_ACCESS)
+            return
+        if foreign_press(author, access):
+            await self.telegram.answer_callback(callback_id, FOREIGN_MENU)
+            return
+        try:
+            photo, caption, keyboard = await self._views_payload(mode, period, author)
+        except SourceUnavailable as error:
+            log.warning("views callback: %s", type(error).__name__)
+            await self.telegram.answer_callback(callback_id, SOURCE_DOWN)
+            return
+        except _NoOurs:
+            await self.telegram.answer_callback(callback_id, NO_OURS)
+            return
+        if photo is None:
+            await self.telegram.answer_callback(callback_id, "не удалось обновить график")
+            return
+        await self.edit_media_and_answer(
+            callback_id, access.chat_id, message["message_id"], photo, caption, keyboard,
+        )
+
     # --- кнопки ---------------------------------------------------------
 
     async def _on_callback(self, callback: dict) -> None:
@@ -636,6 +727,8 @@ class Bot:
         )
         if data.startswith("t|"):
             await self._top_callback(callback, access, message)
+        elif data.startswith("v|"):
+            await self._views_callback(callback, access, message)
         elif data.startswith("s|"):
             await settings.on_callback(self, callback, access, message)
         elif data.startswith("st|"):

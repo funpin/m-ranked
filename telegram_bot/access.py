@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from .store import Recipient
 
 PUBLIC_COMMANDS = frozenset({"start", "id"})
-CONTENT_COMMANDS = frozenset({"top", "week", "digest", "help"})
+CONTENT_COMMANDS = frozenset({"top", "week", "digest", "views", "help"})
 
 
 @dataclass(frozen=True)
