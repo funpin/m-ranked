@@ -1,7 +1,7 @@
 """Снимки прогноза М-Рейтинга на одноразовой базе «Находок»; без неё пропускается.
 
-Применить 0084 и 0093 к базе перед запуском: psql -f db/migrations/0084_rating_forecast.sql
--f db/migrations/0093_rating_formula_v2.sql.
+Применить 0084, 0093 и 0101 к базе перед запуском: psql -f db/migrations/0084_rating_forecast.sql
+-f db/migrations/0093_rating_formula_v2.sql -f db/migrations/0101_rating_formula_v3.sql.
 """
 from __future__ import annotations
 
@@ -64,14 +64,15 @@ def test_formula_v1_matches_the_python_definition(dsn):
     assert row["source_hash"] == hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def test_formula_v2_matches_the_python_definition(dsn):
+def test_formula_v2_and_v3_match_the_python_definitions(dsn):
     with _connect(dsn) as connection:
         rows = connection.execute("SELECT version, definition, status, source_hash FROM rating.formula_definition "
                                   "WHERE formula_key=%s ORDER BY version", (rf.FORMULA_KEY,)).fetchall()
-    assert [(row["version"], row["status"]) for row in rows] == [(1, "published"), (2, "published")]
-    assert rows[1]["definition"] == rf.FORMULA_V2
-    canonical = json.dumps(rf.FORMULA_V2, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    assert rows[1]["source_hash"] == hashlib.sha256(canonical.encode()).hexdigest()
+    assert [(row["version"], row["status"]) for row in rows] == [(1, "published"), (2, "published"), (3, "published")]
+    for row, expected in ((rows[1], rf.FORMULA_V2), (rows[2], rf.FORMULA_V3)):
+        assert row["definition"] == expected
+        canonical = json.dumps(expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        assert row["source_hash"] == hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def test_a_v2_snapshot_replaces_v1_as_the_month_forecast(dsn):
@@ -272,6 +273,21 @@ def test_platform_month_marks_accounts_added_mid_month_uncovered(dsn):
     assert row["covered"] is False
     # История, догруженная до начала месяца, делает месяц покрытым.
     world.post(datetime(2026, 7, 1, 9, tzinfo=timezone.utc), {})
+    row = next(row for row in _platform_month(dsn, *SEPT, SEPT[1]) if row["code"] == code)
+    assert row["covered"] is True
+
+
+def test_platform_month_marks_account_without_any_publications_uncovered(dsn):
+    """Гжельский ГУ (MAX, ноябрь 2026): аккаунт создан до начала месяца, но сборщик
+    ни разу не собрал ни одной публикации — площадка должна идти в fallback, а не в 0."""
+    world = World(dsn, "max")
+    code = f"t{world.legacy_id}"
+    coded(dsn, world, code)
+    with _connect(dsn) as connection:
+        connection.execute("UPDATE catalog.platform_account SET created_at='2026-08-01' WHERE id=%s", (world.account,))
+    row = next(row for row in _platform_month(dsn, *SEPT, SEPT[1]) if row["code"] == code)
+    assert row["covered"] is False
+    world.post(datetime(2026, 9, 5, 9, tzinfo=timezone.utc), {})
     row = next(row for row in _platform_month(dsn, *SEPT, SEPT[1]) if row["code"] == code)
     assert row["covered"] is True
 
