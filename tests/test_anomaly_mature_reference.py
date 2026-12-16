@@ -131,9 +131,11 @@ def test_release_artifact_is_loadable_and_cached():
         assert ref.platform=='max' and len(ref.components)==4
         # Each artifact is valid for 28 days after its reference became available.
         assert ref.expires_at-ref.available_at<=timedelta(days=28)
-    assert bundle.expires_at>=datetime(2026,12,15,tzinfo=timezone.utc)
+    assert bundle.expires_at>=datetime(2027,1,12,tzinfo=timezone.utc)
     dec_post=PostSeries(UUID(int=6),A,'max',datetime(2026,12,6,tzinfo=timezone.utc),False,(),{})
     assert bundle.for_post(dec_post) is not None
+    mid_dec_post=PostSeries(UUID(int=7),A,'max',datetime(2026,12,16,tzinfo=timezone.utc),False,(),{})
+    assert bundle.for_post(mid_dec_post) is not None and bundle.for_post(mid_dec_post).version=='max-2026-12-v1'
 
 
 def test_a_post_uses_the_newest_artifact_that_covers_its_publication():
