@@ -449,13 +449,21 @@ def drift(new: Norm, previous: Norm | None) -> Drift:
         for current, before in ((cell.log_rate, old.log_rate), (cell.log_erv, old.log_erv)):
             if current is not None and before is not None:
                 shifts.append(abs(current.median - before.median) / max(before.mad, MAD_FLOOR))
-    exponents = [0.0] + [abs(fit.b - previous.decay[metric].b)
-                         for metric, fit in new.decay.items() if metric in previous.decay]
+    exponents = [0.0] + [
+        abs(fit.b - previous.decay[metric].b)
+        for metric, fit in new.decay.items()
+        if metric in previous.decay
+        and min(_metric_support(new, metric), _metric_support(previous, metric)) >= DRIFT_MIN_CONFIDENCE
+    ]
     return Drift(max(shifts), max(exponents))
 
 
 def _support(cell: NormCell) -> float:
     return cell.confidence if cell.confidence is not None else min(1.0, cell.sample_size / FULL_CONFIDENCE_POSTS)
+
+
+def _metric_support(norm: Norm, metric: str) -> float:
+    return max((_support(cell) for (name, _), cell in norm.cells.items() if name == metric), default=0.0)
 
 
 @dataclass(frozen=True, slots=True)
