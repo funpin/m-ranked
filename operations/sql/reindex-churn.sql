@@ -4,6 +4,20 @@
 \set ON_ERROR_STOP off
 SET lock_timeout = '10s';
 SET statement_timeout = '30min';
+
+-- Сначала убираем невалидные *_ccnew-индексы от прошлых прерванных запусков
+-- REINDEX CONCURRENTLY: они не используются, но занимают место и тормозят запись.
+-- Удаляются строго невалидные копии с суффиксом _ccnew[0-9]* в рабочих схемах.
+SELECT format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I', n.nspname, c.relname)
+  FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE NOT i.indisvalid
+   AND c.relname ~ '_ccnew[0-9]*$'
+   AND n.nspname IN ('ingest', 'analytics', 'ops_and_admin')
+ ORDER BY pg_relation_size(c.oid) ASC
+\gexec
+
 REINDEX INDEX CONCURRENTLY analytics.publication_latest_account_idx;
 REINDEX INDEX CONCURRENTLY analytics.publication_latest_revision_idx;
 REINDEX INDEX CONCURRENTLY analytics.publication_latest_pkey;
@@ -36,9 +50,19 @@ SELECT format('REINDEX INDEX CONCURRENTLY %s', i.indexrelid::regclass)
  ORDER BY pg_relation_size(i.indexrelid)
 \gexec
 
--- Прерванный REINDEX CONCURRENTLY оставляет нерабочую копию *_ccnew: она
--- занимает место и замедляет запись. Сама служба её не удаляет — только
--- называет, чтобы оператор проверил и удалил DROP INDEX CONCURRENTLY.
+-- Если какой-то шаг текущего прогона прервался по lock_timeout, сразу убираем
+-- оставленную им невалидную копию *_ccnew; всё прочее невалидное по-прежнему
+-- выводится в лог для ручного разбора.
+SELECT format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I', n.nspname, c.relname)
+  FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE NOT i.indisvalid
+   AND c.relname ~ '_ccnew[0-9]*$'
+   AND n.nspname IN ('ingest', 'analytics', 'ops_and_admin')
+ ORDER BY pg_relation_size(c.oid) ASC
+\gexec
+
 SELECT 'invalid index left: ' || i.indexrelid::regclass
   FROM pg_index i JOIN pg_namespace n ON n.oid = (SELECT relnamespace FROM pg_class WHERE oid = i.indexrelid)
  WHERE NOT i.indisvalid AND n.nspname IN ('ingest', 'analytics', 'ops_and_admin');

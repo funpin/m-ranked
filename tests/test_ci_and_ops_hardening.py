@@ -153,3 +153,15 @@ def test_root_oneshot_systemd_units_carry_hardening_and_resource_bounds() -> Non
     backup_unit = (ROOT / "operations/systemd/m-ranked-target-dump-backup.service").read_text(encoding="utf-8")
     assert "ReadWritePaths=/var/backups/m-ranked" in backup_unit
     assert "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER" in backup_unit
+
+
+def test_reindex_sql_cleans_invalid_ccnew_and_timer_avoids_norms_window() -> None:
+    for sql_name in ("reindex-churn.sql", "reindex-collector-churn.sql"):
+        sql = (ROOT / "operations" / "sql" / sql_name).read_text(encoding="utf-8")
+        assert sql.count("DROP INDEX CONCURRENTLY IF EXISTS") == 2, sql_name
+        assert "NOT i.indisvalid" in sql, sql_name
+        assert "_ccnew[0-9]*$" in sql, sql_name
+        assert "invalid index left:" in sql, sql_name
+
+    timer = (ROOT / "operations/systemd/m-ranked-target-reindex.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=Sun *-*-* 06:30:00 Europe/Moscow" in timer
