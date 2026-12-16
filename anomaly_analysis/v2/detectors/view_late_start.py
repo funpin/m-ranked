@@ -13,10 +13,10 @@ import numpy as np
 from ..domain import Family, Metric, Sign
 from ..series import HOUR, PreparedSeries
 from .base import DetectorContext, make_sign, number
-from .view_burst_response import MIN_SURPRISE, PLATFORMS, burst_response
+from .view_burst_response import MIN_SURPRISE, PLATFORMS, burst_response, stretched_wave_response
 
 ID = "view_late_start"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PATTERN = 21
 FAMILY = Family.SHAPE
 NEEDS_NORM = False
@@ -42,6 +42,8 @@ def detect(prepared: PreparedSeries, context: DetectorContext) -> tuple[Sign, ..
     if total < MIN_VIEWS or early >= EARLY_SHARE * total:
         return ()
     response = burst_response(prepared)
+    if response is None or response.outcome != "decoupled" or response.surprise < MIN_SURPRISE:
+        response = stretched_wave_response(prepared)
     if response is None or response.outcome != "decoupled" or response.surprise < MIN_SURPRISE:
         return ()
     formula = (f"к 6 ч {number(early)} просмотров — {early / total:.1%} от {number(total)} к 72 ч; "

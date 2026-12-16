@@ -16,7 +16,7 @@ from __future__ import annotations
 import calendar
 import math
 import statistics
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -65,8 +65,47 @@ FORMULA_V2: dict[str, Any] = {
     "defaultErrors": {"social": 5, "max": 5, "vk": 5, "rutube": 8},
 }
 
+# Версия 3 (миграция 0101, подбор 16.12.2026 на сентябре–ноябре):
+# - базовые степенные шкалы VK/MAX (0.7) и пороги V2 сохранены (на разностях
+#   месяц-к-месяцу r=0.936 в MAX и 0.884 в VK, веса подбаллов ровно по 1/3);
+# - каузальная калибровка эффективного контингента S_eff = k_i · S_ours на вуз
+#   по прошлым покрытым месяцам (совместно VK+MAX, сжатие 0.85, ±0.8 в лог-шкале);
+# - Rutube: перенос остатка глубины просмотров (0.7 · (факт − own) прошлых
+#   покрытых месяцев) вместо смеси 0.5/0.5 (смесь остаётся фоллбеком без истории);
+# - узкое правило нулей источника: только MAX при серии ≥ 3 нулевых месяцев подряд
+#   (эмпирически 93 % остаются 0 по всем 233 вузам в 2026).
+FORMULA_V3: dict[str, Any] = {
+    "formulaKey": FORMULA_KEY,
+    "version": 3,
+    "timezone": "Europe/Moscow",
+    "weights": {"max": 0.4, "vk": 0.3, "rutube": 0.3},
+    "scale": {"kind": "power", "exponent": 0.7},
+    "posts": {"low": 15, "high": 90},
+    "viewsPerStudent": {"vk": {"low": 0, "high": 1.7}, "max": {"low": 0, "high": 0.33}},
+    "erv": {"vk": {"low": 0, "high": 0.035}, "max": {"low": 0, "high": 0.08}},
+    "rutube": {
+        "minVideos": 5, "countBy": "uploaded",
+        "videos": {"low": 20, "high": 150},
+        "viewsPerStudent": {"low": 0.01, "high": 5},
+        "depthConstant": 25, "officialBlend": 0.5,
+        "residualCarry": 0.7, "residualCap": 30,
+    },
+    "studentCalibration": {
+        "platforms": ["vk", "max"],
+        "minPosts": 5,
+        "lookbackMonths": 2,
+        "shrinkage": 0.85,
+        "l2Prior": 0.15,
+        "maxLogShift": 0.8,
+    },
+    "sourceZeroRule": {"platforms": ["max"], "minConsecutiveMonths": 3},
+    "matureAfterDays": 3,
+    "earlyBeforeDay": 7,
+    "defaultErrors": {"social": 2, "max": 2, "vk": 2, "rutube": 5},
+}
+
 # Версия, которой ночное задание пишет новые снимки.
-FORMULA_CURRENT = FORMULA_V2
+FORMULA_CURRENT = FORMULA_V3
 
 
 @dataclass(frozen=True)
@@ -94,13 +133,23 @@ class InstitutionMonth:
 class BaseMonth:
     """Последний опубликованный месяц: баллы всех вузов официального рейтинга.
 
-    prior — баллы месяца перед ним: по двум месяцам видно, что источник не
-    учитывает канал вуза (ноль два месяца подряд при живом канале).
+    prior — баллы месяца перед ним (для совместимости с V1);
+    history — более ранние опубликованные месяцы от новых к старым (t−2, t−3, ...),
+    чтобы проверять серии нулей источника любой длины (в V3: MAX ≥ 3 месяца).
     """
     period: str
     scores: Mapping[str, Mapping[str, float | None]]
     names: Mapping[str, str]
     prior: Mapping[str, Mapping[str, float | None]] = field(default_factory=dict)
+    history: Sequence[Mapping[str, Mapping[str, float | None]]] = ()
+
+
+@dataclass(frozen=True)
+class HistoricalMonth:
+    """Прошлый опубликованный месяц: наши метрики и официальные баллы (для V3)."""
+    period: str
+    institutions: Mapping[str, InstitutionMonth]
+    official: Mapping[str, Mapping[str, float | None]]
 
 
 @dataclass(frozen=True)
@@ -132,7 +181,8 @@ def _scaled(formula: Mapping[str, Any]):
 
 
 def _rutube_v2(month: PlatformMonth, per_student: float | None, official: float | None, scale: float,
-               metrics: dict[str, Any], rule: Mapping[str, Any]) -> PlatformScore:
+               metrics: dict[str, Any], rule: Mapping[str, Any],
+               residual: float | None = None) -> PlatformScore:
     videos = (month.uploaded_posts if month.uploaded_posts is not None else month.posts) * scale
     metrics = {**metrics, "posts": month.uploaded_posts if month.uploaded_posts is not None else month.posts,
                "publishedPosts": month.posts, "postsExtrapolated": round(videos, 1)}
@@ -141,6 +191,9 @@ def _rutube_v2(month: PlatformMonth, per_student: float | None, official: float 
     subscores = {"videos": subscore(videos, rule["videos"]["low"], rule["videos"]["high"]),
                  "views": subscore(per_student, rule["viewsPerStudent"]["low"], rule["viewsPerStudent"]["high"])}
     own = min(100.0, (subscores["videos"] + subscores["views"]) / 3 + rule["depthConstant"])
+    if residual is not None and "residualCarry" in rule:
+        score = min(100.0, max(0.0, own + rule["residualCarry"] * residual))
+        return PlatformScore(score, "formula", {**subscores, "own": own, "residual": round(residual, 2)}, metrics)
     blend = rule["officialBlend"]
     score = blend * official + (1 - blend) * own if official is not None and official > 0 else own
     return PlatformScore(score, "formula", {**subscores, "own": own}, metrics)
@@ -148,7 +201,9 @@ def _rutube_v2(month: PlatformMonth, per_student: float | None, official: float 
 
 def platform_score(platform: str, month: PlatformMonth | None, students: int | None,
                    official: float | None, *, scale: float = 1.0,
-                   formula: Mapping[str, Any] = FORMULA_V1) -> PlatformScore:
+                   formula: Mapping[str, Any] = FORMULA_V1,
+                   student_scale: float = 1.0,
+                   rutube_residual: float | None = None) -> PlatformScore:
     if month is None:
         return PlatformScore(0.0, "no_account", {}, {})
     if not month.covered:
@@ -158,12 +213,16 @@ def platform_score(platform: str, month: PlatformMonth | None, students: int | N
     posts = month.posts * scale
     average = month.views / month.viewed_posts if month.viewed_posts else None
     erv = month.interactions / month.views if month.views else None
-    metrics = {"posts": month.posts, "postsExtrapolated": round(posts, 1),
-               "avgViews": round(average, 1) if average is not None else None,
-               "students": students, "erv": round(erv, 5) if erv is not None else None}
+    metrics: dict[str, Any] = {"posts": month.posts, "postsExtrapolated": round(posts, 1),
+                               "avgViews": round(average, 1) if average is not None else None,
+                               "students": students, "erv": round(erv, 5) if erv is not None else None}
+    if student_scale != 1.0:
+        metrics["studentScale"] = round(student_scale, 3)
+    effective_students = students * student_scale if students else None
     if platform == "rutube" and formula["rutube"].get("countBy") == "uploaded":
-        per_student = average / students if average is not None and students else None
-        return _rutube_v2(month, per_student, official, scale, metrics, formula["rutube"])
+        per_student = average / effective_students if average is not None and effective_students else None
+        return _rutube_v2(month, per_student, official, scale, metrics, formula["rutube"],
+                          residual=rutube_residual)
     if platform == "rutube":
         rule = formula["rutube"]
         if posts < rule["minVideos"]:
@@ -173,7 +232,7 @@ def platform_score(platform: str, month: PlatformMonth | None, students: int | N
         score = blend * own + (1 - blend) * official if official is not None and official > 0 else own
         return PlatformScore(score, "formula", {"videos": own}, metrics)
     views_rule, erv_rule = formula["viewsPerStudent"][platform], formula["erv"][platform]
-    per_student = average / students if average is not None and students else None
+    per_student = average / effective_students if average is not None and effective_students else None
     sub = _scaled(formula)
     subscores = {"posts": sub(posts, formula["posts"]),
                  "views": sub(per_student, views_rule),
@@ -181,19 +240,109 @@ def platform_score(platform: str, month: PlatformMonth | None, students: int | N
     return PlatformScore(sum(subscores.values()) / 3, "formula", subscores, metrics)
 
 
-def ignored_by_source(platform: str, code: str, base: BaseMonth, score: PlatformScore) -> bool:
-    """Источник второй опубликованный месяц подряд ставит площадке 0, а у нас по
-    ней живой канал и ненулевой балл. Так у Орловского ГАУ с июня 2026 по MAX:
-    рейтинг канал не учитывает, и предсказывать ему балл по формуле — ошибка
-    на сотню с лишним мест."""
-    # Только VK и MAX: там ноль при живом канале формулой не получить. Ноль Rutube —
-    # обычный порог «меньше 5 видео» (КГУ (Курск): в августе видео загружены в июле).
-    if platform not in ("max", "vk"):
+def calibrate_student_scales(history: Sequence[HistoricalMonth],
+                             formula: Mapping[str, Any] = FORMULA_V3) -> dict[str, float]:
+    """Каузальная оценка множителя контингента k_i = S_eff / S_ours по прошлым месяцам.
+
+    Единый множитель на вуз подбирается совместно по VK и MAX (единственная общая
+    переменная двух площадок — контингент студентов) с L2-регуляризацией к 1.0,
+    сжатием и ограничением диапазона. Возвращает пустой словарь, если в формуле
+    нет блока studentCalibration.
+    """
+    cfg = formula.get("studentCalibration")
+    if not cfg or not history:
+        return {}
+    recent = list(history)[-int(cfg["lookbackMonths"]):]
+    platforms = tuple(cfg["platforms"])
+    min_posts = int(cfg["minPosts"])
+    shrinkage = float(cfg["shrinkage"])
+    l2_prior = float(cfg["l2Prior"])
+    max_log_shift = float(cfg["maxLogShift"])
+    # Собираем по каждому коду вуза все пригодные наблюдения (площадка, месяц, факт).
+    observations: dict[str, list[tuple[str, PlatformMonth, int, float]]] = {}
+    for item in recent:
+        for code, inst in item.institutions.items():
+            if not inst.students:
+                continue
+            off = item.official.get(code, {})
+            for platform in platforms:
+                pm = inst.platforms.get(platform)
+                actual = off.get(platform)
+                if (pm is None or not pm.covered or pm.posts < min_posts or pm.viewed_posts <= 0
+                        or actual is None or actual <= 0):
+                    continue
+                observations.setdefault(code, []).append((platform, pm, inst.students, float(actual)))
+    grid = [step * 0.02 for step in range(-45, 46)]
+    scales: dict[str, float] = {}
+    for code, obs in observations.items():
+        best_lk, best_loss = 0.0, float("inf")
+        for lk in grid:
+            k = math.exp(lk)
+            loss = (sum(abs(platform_score(platform, pm, stu, None, formula=formula,
+                                           student_scale=k).score - actual)
+                        for platform, pm, stu, actual in obs) / len(obs)
+                    + l2_prior * lk * lk)
+            if loss < best_loss:
+                best_loss, best_lk = loss, lk
+        clamped = max(-max_log_shift, min(max_log_shift, shrinkage * best_lk))
+        scales[code] = round(math.exp(clamped), 4)
+    return scales
+
+
+def calibrate_rutube_residuals(history: Sequence[HistoricalMonth],
+                               student_scales: Mapping[str, float],
+                               formula: Mapping[str, Any] = FORMULA_V3) -> dict[str, float]:
+    """Средний остаток Rutube (факт − own) по прошлым покрытым месяцам — оценка
+    ненаблюдаемой глубины просмотров вуза."""
+    rule = formula.get("rutube") or {}
+    if "residualCarry" not in rule or not history:
+        return {}
+    lookback = int((formula.get("studentCalibration") or {}).get("lookbackMonths", 2))
+    recent = list(history)[-lookback:]
+    min_videos = int(rule["minVideos"])
+    cap = float(rule.get("residualCap", 30.0))
+    grouped: dict[str, list[float]] = {}
+    for item in recent:
+        for code, inst in item.institutions.items():
+            if not inst.students:
+                continue
+            pm = inst.platforms.get("rutube")
+            actual = item.official.get(code, {}).get("rutube")
+            if pm is None or not pm.covered or actual is None or actual <= 0:
+                continue
+            videos = pm.uploaded_posts if pm.uploaded_posts is not None else pm.posts
+            if videos < min_videos:
+                continue
+            own = platform_score("rutube", pm, inst.students, None, formula=formula,
+                                 student_scale=student_scales.get(code, 1.0)).score
+            grouped.setdefault(code, []).append(float(actual) - own)
+    return {code: round(max(-cap, min(cap, statistics.fmean(vals))), 2)
+            for code, vals in grouped.items()}
+
+
+def ignored_by_source(platform: str, code: str, base: BaseMonth, score: PlatformScore,
+                      formula: Mapping[str, Any] = FORMULA_V1) -> bool:
+    """Источник несколько опубликованных месяцев подряд ставит площадке 0 при
+    живом канале у нас. В V1: VK и MAX при 2 нулях подряд; в V2 отключено;
+    в V3: только MAX при ≥ 3 нулях подряд (эмпирически 93 % остаются 0)."""
+    rule = formula.get("sourceZeroRule", True)
+    if not rule:
+        return False
+    if rule is True:
+        platforms: Collection[str] = ("max", "vk")
+        min_months = 2
+    else:
+        platforms = tuple(rule.get("platforms", ()))
+        min_months = int(rule.get("minConsecutiveMonths", 2))
+    if platform not in platforms:
         return False
     if score.source != "formula" or score.score <= 0 or not score.metrics.get("posts"):
         return False
-    return (base.scores.get(code, {}).get(platform) == 0
-            and base.prior.get(code, {}).get(platform) == 0)
+    earlier = list(base.history) if base.history else ([base.prior] if base.prior else [])
+    series = [base.scores, *earlier]
+    if len(series) < min_months:
+        return False
+    return all(month_scores.get(code, {}).get(platform) == 0 for month_scores in series[:min_months])
 
 
 def rank_in_pool(pool: Mapping[str, float], names: Mapping[str, str]) -> dict[str, int]:
@@ -209,17 +358,24 @@ def rank_range(code: str, score: float, error: float, pool: Mapping[str, float])
 
 
 def forecast(institutions: Iterable[InstitutionMonth], base: BaseMonth, errors: Mapping[str, float], *,
-             scale: float = 1.0, formula: Mapping[str, Any] = FORMULA_V1) -> list[dict[str, Any]]:
+             scale: float = 1.0, formula: Mapping[str, Any] = FORMULA_V1,
+             history: Sequence[HistoricalMonth] = ()) -> list[dict[str, Any]]:
     weights = formula["weights"]
+    student_scales = calibrate_student_scales(history, formula) if history else {}
+    rutube_residuals = calibrate_rutube_residuals(history, student_scales, formula) if history else {}
     computed = []
     for institution in institutions:
         official = base.scores.get(institution.code, {})
+        stu_scale = student_scales.get(institution.code, 1.0)
+        rt_resid = rutube_residuals.get(institution.code)
         platforms = {platform: platform_score(platform, institution.platforms.get(platform),
                                               institution.students, official.get(platform),
-                                              scale=scale, formula=formula)
+                                              scale=scale, formula=formula,
+                                              student_scale=stu_scale,
+                                              rutube_residual=rt_resid if platform == "rutube" else None)
                      for platform in PLATFORMS}
         for platform, item in list(platforms.items()):
-            if formula.get("sourceZeroRule", True) and ignored_by_source(platform, institution.code, base, item):
+            if ignored_by_source(platform, institution.code, base, item, formula):
                 platforms[platform] = PlatformScore(0.0, "source_zero", item.subscores, item.metrics)
         scores = {platform: platforms[platform].score for platform in PLATFORMS}
         scores["social"] = sum(weights[platform] * scores[platform] for platform in PLATFORMS)

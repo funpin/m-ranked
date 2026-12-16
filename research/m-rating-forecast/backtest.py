@@ -24,15 +24,17 @@ from api.sql import rating as sql  # noqa: E402
 KEYS = {"social": "social", "max": "ok", "vk": "vk", "rutube": "rt"}
 
 
-FORMULAS = {1: rf.FORMULA_V1, 2: rf.FORMULA_V2}
+FORMULAS = {1: rf.FORMULA_V1, 2: rf.FORMULA_V2, 3: rf.FORMULA_V3}
 
 
-def official(source: dict, month: date, prior: rf.BaseMonth | None = None) -> rf.BaseMonth:
+def official(source: dict, month: date, history: list[rf.BaseMonth] | None = None) -> rf.BaseMonth:
     item = source["months"][month.month - 1]
+    earlier = history or []
     return rf.BaseMonth(period=rf.period_label(month), names={row["code"]: row["name"] for row in item["items"]},
                         scores={row["code"]: {category: row["scores"].get(key) for category, key in KEYS.items()}
                                 for row in item["items"] if row.get("code")},
-                        prior=prior.scores if prior is not None else {})
+                        prior=earlier[0].scores if earlier else {},
+                        history=[entry.scores for entry in earlier])
 
 
 def institutions(connection, month: date, as_of: datetime) -> list[rf.InstitutionMonth]:
@@ -63,14 +65,36 @@ def main() -> int:
     as_of = datetime.now(timezone.utc)
     with psycopg.connect(arguments.dsn, row_factory=dict_row) as connection:
         connection.execute("SET jit = off")
+        inst_cache: dict[date, list[rf.InstitutionMonth]] = {}
+        def load_inst(target_month: date) -> list[rf.InstitutionMonth]:
+            if target_month not in inst_cache:
+                inst_cache[target_month] = institutions(connection, target_month, as_of)
+            return inst_cache[target_month]
         for text in arguments.months.split(","):
             month = date.fromisoformat(f"{text}-01")
             previous = (month - timedelta(days=1)).replace(day=1)
-            before = (previous - timedelta(days=1)).replace(day=1)
-            # Месяц перед базовым — как в ночном задании: по нему V1 узнаёт нули источника.
-            prior = official(source, before) if source["months"][before.month - 1]["items"] else None
-            base, fact = official(source, previous, prior), official(source, month)
-            rows = rf.forecast(institutions(connection, month, as_of), base, formula["defaultErrors"], formula=formula)
+            # Месяцы перед базовым (от новых к старым) — для правил нулей V1/V3.
+            earlier_dates = []
+            cursor = (previous - timedelta(days=1)).replace(day=1)
+            for _ in range(3):
+                if cursor.year == month.year and source["months"][cursor.month - 1]["items"]:
+                    earlier_dates.append(cursor)
+                    cursor = (cursor - timedelta(days=1)).replace(day=1)
+            earlier_bases = [official(source, item) for item in earlier_dates]
+            base, fact = official(source, previous, earlier_bases), official(source, month)
+            cal_history: list[rf.HistoricalMonth] = []
+            if formula.get("studentCalibration") or "residualCarry" in (formula.get("rutube") or {}):
+                lookback = int((formula.get("studentCalibration") or {}).get("lookbackMonths", 2))
+                cal_dates = sorted([previous, *earlier_dates[:max(0, lookback - 1)]])
+                for cal_date in cal_dates:
+                    cal_off = official(source, cal_date)
+                    cal_history.append(rf.HistoricalMonth(
+                        period=cal_off.period,
+                        institutions={item.code: item for item in load_inst(cal_date)},
+                        official=cal_off.scores,
+                    ))
+            rows = rf.forecast(load_inst(month), base, formula["defaultErrors"], formula=formula,
+                               history=cal_history)
             print(f"== {fact.period} (база {base.period}, формула v{formula['version']}), вузов {len(rows)}")
             for category in rf.CATEGORIES:
                 predicted = {row["explanation"]["code"]: row["explanation"]["categories"][category]["score"] for row in rows}

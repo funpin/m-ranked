@@ -111,9 +111,8 @@ def test_definer_functions_read_the_revision_without_foreign_functions():
     assert body.count("SELECT max(id) INTO revision FROM analytics.dataset_revision") == 2
 
 
-def test_job_reads_the_month_before_base_and_v2_keeps_the_formula():
-    """Месяц перед базовым читается и пишется в параметры снимка; правило нулей
-    источника было в V1, в V2 его нет: балл MAX — по формуле."""
+def test_job_reads_the_month_before_base_and_v3_needs_three_max_zeros():
+    """Два нуля подряд в MAX в V3 оставляют формулу, а три нуля подряд дают source_zero."""
     zero_max = [{**SCORES[0], "max_score": 0}]
     rows = MONTH_ROWS + [{**MONTH_ROWS[0], "platform": "max"}]
     database = FakeDatabase(["Август 2026", "Сентябрь 2026"],
@@ -122,6 +121,14 @@ def test_job_reads_the_month_before_base_and_v2_keeps_the_formula():
     [body] = database.forecasts
     assert body["results"][0]["explanation"]["categories"]["max"]["source"] == "formula"
     assert body["parameters"]["priorPeriod"] == "Август 2026"
+    assert body["parameters"]["calibrationPeriods"] == ["Август 2026", "Сентябрь 2026"]
+
+    db3 = FakeDatabase(["Июль 2026", "Август 2026", "Сентябрь 2026"],
+                       {"Июль 2026": zero_max, "Август 2026": zero_max, "Сентябрь 2026": zero_max}, rows)
+    asyncio.run(job.run(db3, datetime(2026, 10, 15, 22, 10, tzinfo=timezone.utc)))
+    [body3] = db3.forecasts
+    assert body3["results"][0]["explanation"]["categories"]["max"]["source"] == "source_zero"
+    assert body3["results"][0]["explanation"]["categories"]["max"]["score"] == 0
 
 
 def test_job_records_snapshots_with_the_current_formula():
@@ -129,7 +136,7 @@ def test_job_records_snapshots_with_the_current_formula():
     database = FakeDatabase(["Август 2026", "Сентябрь 2026"], {"Сентябрь 2026": SCORES}, rows)
     asyncio.run(job.run(database, datetime(2026, 11, 1, 0, 30, tzinfo=timezone.utc)))
     body = database.recorded[0]
-    assert body["version"] == 2 and body["parameters"]["formulaVersion"] == 2
+    assert body["version"] == 3 and body["parameters"]["formulaVersion"] == 3
     rutube = body["results"][0]["explanation"]["platforms"]["rutube"]
     # Видео по дате загрузки: 6, а не 4 опубликованных.
     assert rutube["metrics"]["posts"] == 6 and rutube["source"] == "formula"

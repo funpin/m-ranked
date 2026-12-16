@@ -14,10 +14,17 @@ WITH coded AS (
      WHERE code.namespace = 'm-rating' AND code.valid_to IS NULL
 ), account AS (
     SELECT account.id, account.institution_id, account.platform::text AS platform,
-           account.enabled AND (account.created_at <= %(window_start)s OR EXISTS (
-               SELECT 1 FROM ingest.publication earliest
-                WHERE earliest.primary_account_id = account.id
-                  AND earliest.published_at < %(window_start)s)) AS covered
+           account.enabled AND (
+               (account.created_at <= %(window_start)s AND EXISTS (
+                   SELECT 1 FROM ingest.publication any_pub
+                    WHERE any_pub.primary_account_id = account.id
+                      AND any_pub.deleted_at IS NULL))
+               OR EXISTS (
+                   SELECT 1 FROM ingest.publication earliest
+                    WHERE earliest.primary_account_id = account.id
+                      AND earliest.deleted_at IS NULL
+                      AND earliest.published_at < %(window_start)s)
+           ) AS covered
       FROM catalog.visible_platform_account account
       JOIN coded ON coded.institution_id = account.institution_id
      WHERE account.platform IN ('vk', 'max', 'rutube')

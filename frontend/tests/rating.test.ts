@@ -68,7 +68,7 @@ test("source notes explain every non-formula cell", () => {
   assert.equal(sourceNote(cell(5, { source: "formula" }), "Сентябрь 2026"), null);
   assert.equal(sourceNote(cell(5, { source: "fallback" }), "Сентябрь 2026"), "нет полных данных — взят балл за сентябрь 2026");
   assert.equal(sourceNote(cell(5, { source: "source_zero" }), "Сентябрь 2026"),
-    "рейтинг не учитывает этот канал: 0 два месяца подряд");
+    "рейтинг не учитывает этот канал: 0 несколько месяцев подряд");
 });
 
 test("view parameter falls back to the forecast", () => {

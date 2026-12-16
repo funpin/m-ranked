@@ -34,7 +34,7 @@ from .detectors.joint_cliff import CONFIRMED_CLIFF_MODE
 from .detectors.late_engagement import MEASUREMENT_MODE as LATE_ENGAGEMENT_MODE
 from .detectors.linear_feed import CONFIRMED_HOURLY_MODE, STEADY_STOP_MODE
 from .detectors.reaction_stream import CONFIRMED_STREAM_MODE
-from .detectors.view_burst_response import burst_response
+from .detectors.view_burst_response import MIN_SURPRISE as VIEW_BURST_MIN_SURPRISE, burst_response, stretched_wave_response
 from .detectors.view_packet import CONFIRMED_MODE as CONFIRMED_PACKET_MODE
 from .detectors.reactions_exceed_views import TELEGRAM_ORDER_MODE
 from .discount import estimate_post_discounts
@@ -193,6 +193,10 @@ def assess(subject: PostSeries, siblings: Sequence[PostSeries] = (), *, norms: N
         versions["mature_reference_model"] = reference.version_for(subject)
     result = verdict(prepared, context, [*signs, *carried], versions, norm_version)
     burst = burst_response(prepared)
+    if burst is None or burst.outcome != "decoupled" or burst.surprise < VIEW_BURST_MIN_SURPRISE:
+        stretched = stretched_wave_response(prepared)
+        if stretched is not None:
+            burst = stretched
     platform_norm = norms.platform if norms is not None and norms.platform.platform == subject.platform else None
     promotion = detect_promotion(
         prepared,

@@ -49,3 +49,9 @@ def test_vk_video_is_left_out_of_engagement_only():
     assert "publication.publication_type = 'video'" in compare._ENGAGEMENT24
     assert "account.platform = 'vk'" in compare._ENGAGEMENT24
     assert "views_adjusted" in compare.DASHBOARD
+
+
+def test_compare_dashboard_uses_full_view_discounts_with_recheck_fallback():
+    assert "discount_full.discounted_views_full" in compare.DASHBOARD
+    assert "discount_full.discounted_views_full IS NOT NULL" in compare.DASHBOARD
+    assert "coalesce(recheck.effective_level, state.level, 0) < 2" in compare.DASHBOARD

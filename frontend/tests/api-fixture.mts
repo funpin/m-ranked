@@ -264,8 +264,8 @@ function ratingForecast(month: string): Schema["RatingForecast"] {
       categories: { social: social(20, "partial"), max: cell(30), vk: { ...cell(25, "fallback"), metrics: null }, rutube: cell(60) } },
   ];
   return { month, status: retrospective ? "retrospective" : "running", period: retrospective ? "Сентябрь 2026" : "Октябрь 2026",
-    basePeriod: retrospective ? "Август 2026" : "Сентябрь 2026", asOf: "2026-10-15T22:10:00Z", early: false, formulaVersion: 1,
-    errors: { social: 7, max: 10, vk: 9, rutube: 8 }, rows };
+    basePeriod: retrospective ? "Август 2026" : "Сентябрь 2026", asOf: "2026-10-15T22:10:00Z", early: false, formulaVersion: retrospective ? 2 : 3,
+    errors: { social: 2, max: 2, vk: 2, rutube: 5 }, rows };
 }
 
 function dashboard(period: "7d" | "30d"): Schema["ComparisonDashboard"] {

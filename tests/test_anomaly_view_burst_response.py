@@ -126,3 +126,87 @@ def test_certain_burst_stays_writable_as_json():
     result = assess(series(burst_views=30_000_000, base_views=20_000.0, rate=0.05))
     assert result.burst is not None and result.burst[0] == "decoupled" and math.isfinite(result.burst[3])
     json.dumps(result.burst, allow_nan=False)
+
+
+def wave_series(
+    wave_start=5,
+    wave_hours=6,
+    wave_views_per_hour=1400,
+    wave_reactions_per_hour=2,
+    *,
+    base_views=120.0,
+    rate=0.03,
+    hours=80,
+    late_reaction_pump=0,
+    late_pump_hour=16,
+):
+    observed, views, reactions = [], [], []
+    v, r = 0.0, 0.0
+    for minute in range(15, hours * 60 + 1, 15):
+        hour = (minute - 1) // 60
+        pace = base_views * 3 / (1 + hour / 6)
+        v += pace / 4
+        r += pace / 4 * rate
+        if wave_start <= hour < wave_start + wave_hours:
+            v += wave_views_per_hour / 4
+            r += wave_reactions_per_hour / 4
+        if late_reaction_pump and hour == late_pump_hour:
+            r += late_reaction_pump / 4
+        observed.append(PUBLISHED + timedelta(minutes=minute))
+        views.append(int(v))
+        reactions.append(int(r))
+    return PostSeries(
+        UUID(int=190), UUID(int=9), "vk", PUBLISHED, False, tuple(observed),
+        {V: tuple(views), R: tuple(reactions)}, publication_type="photo",
+    )
+
+
+def test_stretched_multi_hour_decoupled_wave_is_detected_and_discounted():
+    item = wave_series()
+    prep = prepared(item)
+    assert view_burst_response.burst_response(prep) is None
+    (sign,) = detect(item)
+    assert sign.pattern == 19 and sign.strength >= STRONG
+    assert sign.render["mode"] == view_burst_response.STRETCHED_MODE
+    assert sign.render["outcome"] == "decoupled"
+    verdict = assess(item, analyzed_at=item.observed_at[-1])
+    assert verdict.episode_views is not None and verdict.episode_views >= 5000
+
+
+def test_stretched_wave_with_live_reactions_is_not_a_sign():
+    item = wave_series(wave_reactions_per_hour=42)
+    assert view_burst_response.stretched_wave_response(prepared(item)) is None
+    assert not detect(item)
+
+
+def test_later_reaction_pump_does_not_create_false_view_wave():
+    item = wave_series(
+        wave_start=5,
+        wave_hours=5,
+        wave_views_per_hour=1000,
+        wave_reactions_per_hour=25,
+        base_views=120.0,
+        rate=0.03,
+        late_reaction_pump=800,
+        late_pump_hour=18,
+    )
+    assert view_burst_response.stretched_wave_response(prepared(item)) is None
+    assert not detect(item)
+
+
+def test_stretched_decoupled_wave_suppresses_false_late_start_promotion():
+    item = wave_series(
+        wave_start=20,
+        wave_hours=8,
+        wave_views_per_hour=1500,
+        wave_reactions_per_hour=0,
+        base_views=15.0,
+        rate=0.04,
+    )
+    verdict = assess(item, analyzed_at=item.observed_at[-1])
+    assert verdict.promotion is None
+    patterns = {s.pattern for s in verdict.signs} | {
+        p for s in verdict.signs for p in s.render.get("sameEpisodePatterns", ())
+    }
+    assert {19, 21} <= patterns
+    assert verdict.episode_views is not None and verdict.episode_views >= 8000

@@ -21,7 +21,7 @@ import json
 import logging
 import sys
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -117,30 +117,78 @@ async def _errors(database: Any, month: date, published: dict[date, str]) -> dic
 
 
 async def _forecast_month(database: Any, month: date, status: str, as_of: datetime,
-                          published: dict[date, str]) -> dict | None:
-    base_month = rf.base_month_for(month, published)
-    if base_month is None:
+                          published: dict[date, str], *,
+                          base_cache: dict[str, rf.BaseMonth] | None = None,
+                          inst_cache: dict[date, list[rf.InstitutionMonth]] | None = None) -> dict | None:
+    earlier = sorted(item for item in published if item < month)
+    if not earlier:
         logger.warning("нет опубликованного базового месяца для %s — пропуск", month.isoformat())
         return None
-    base = await _base(database, published[base_month])
-    # Месяц перед базовым — чтобы узнать нули источника два месяца подряд.
-    prior_month = rf.base_month_for(base_month, published)
-    prior = await _base(database, published[prior_month]) if prior_month else None
-    if prior is not None:
-        base = rf.BaseMonth(period=base.period, scores=base.scores, names=base.names, prior=prior.scores)
-    if not base.scores:
-        logger.warning("базовый месяц %s пуст — пропуск", base.period)
+    base_month = earlier[-1]
+    zero_rule = rf.FORMULA_CURRENT.get("sourceZeroRule")
+    zero_need = int(zero_rule.get("minConsecutiveMonths", 2)) if isinstance(zero_rule, Mapping) else 2
+    cal_cfg = rf.FORMULA_CURRENT.get("studentCalibration")
+    has_carry = "residualCarry" in (rf.FORMULA_CURRENT.get("rutube") or {})
+    cal_lookback = int((cal_cfg or {}).get("lookbackMonths", 2)) if (cal_cfg or has_carry) else 0
+    need_months = max(2, zero_need, cal_lookback)
+    recent_months = earlier[-need_months:]
+
+    async def load_base(period_month_date: date) -> rf.BaseMonth:
+        label = published[period_month_date]
+        if base_cache is not None and label in base_cache:
+            return base_cache[label]
+        loaded = await _base(database, label)
+        if base_cache is not None:
+            base_cache[label] = loaded
+        return loaded
+
+    async def load_insts(target_month: date) -> list[rf.InstitutionMonth]:
+        if inst_cache is not None and target_month in inst_cache:
+            return inst_cache[target_month]
+        loaded = await _institutions(database, target_month, as_of)
+        if inst_cache is not None:
+            inst_cache[target_month] = loaded
+        return loaded
+
+    bases = {item: await load_base(item) for item in recent_months}
+    base_raw = bases[base_month]
+    if not base_raw.scores:
+        logger.warning("базовый месяц %s пуст — пропуск", base_raw.period)
         return None
+    # Месяцы перед базовым (от новых к старым) — для правила нулей источника.
+    earlier_bases = [bases[item] for item in reversed(recent_months[:-1])]
+    prior = earlier_bases[0] if earlier_bases else None
+    base = rf.BaseMonth(
+        period=base_raw.period, scores=base_raw.scores, names=base_raw.names,
+        prior=prior.scores if prior is not None else {},
+        history=[item.scores for item in earlier_bases],
+    )
+    calibration_history: list[rf.HistoricalMonth] = []
+    if cal_lookback > 0:
+        for hist_month in earlier[-cal_lookback:]:
+            if not bases[hist_month].scores:
+                continue
+            hist_insts = await load_insts(hist_month)
+            calibration_history.append(rf.HistoricalMonth(
+                period=published[hist_month],
+                institutions={item.code: item for item in hist_insts},
+                official=bases[hist_month].scores,
+            ))
     scale, early = (1.0, False) if status == "retrospective" else rf.running_scale(month, as_of)
-    institutions = await _institutions(database, month, as_of)
+    institutions = await load_insts(month)
     errors = await _errors(database, month, published)
-    results = rf.forecast(institutions, base, errors, scale=scale, formula=rf.FORMULA_CURRENT)
+    results = rf.forecast(institutions, base, errors, scale=scale, formula=rf.FORMULA_CURRENT,
+                          history=calibration_history)
     start, end = rf.month_window(month)
     window_end = min(end, as_of)
-    parameters = {"status": status, "basePeriod": base.period, "period": rf.period_label(month),
-                  "priorPeriod": prior.period if prior is not None else None,
-                  "errors": errors, "postsScale": round(scale, 4), "early": early,
-                  "formulaVersion": rf.FORMULA_CURRENT["version"]}
+    parameters: dict[str, Any] = {
+        "status": status, "basePeriod": base.period, "period": rf.period_label(month),
+        "priorPeriod": prior.period if prior is not None else None,
+        "errors": errors, "postsScale": round(scale, 4), "early": early,
+        "formulaVersion": rf.FORMULA_CURRENT["version"],
+    }
+    if calibration_history:
+        parameters["calibrationPeriods"] = [item.period for item in calibration_history]
     digest = hashlib.sha256(json.dumps({"month": month.isoformat(), "parameters": parameters,
                                         "results": results}, sort_keys=True, default=str).encode()).hexdigest()
     body = {"formulaKey": rf.FORMULA_KEY, "version": rf.FORMULA_CURRENT["version"],
@@ -248,8 +296,11 @@ async def run(database: Any, as_of: datetime, *, retrospective: list[date] | Non
                else rf.months_to_forecast(as_of, published))
     await _emit(progress, "forecast", "running", 56, "Пересчитываем текущие и итоговые месяцы")
     recorded = []
+    base_cache: dict[str, rf.BaseMonth] = {}
+    inst_cache: dict[date, list[rf.InstitutionMonth]] = {}
     for month, status in targets:
-        result = await _forecast_month(database, month, status, as_of, published)
+        result = await _forecast_month(database, month, status, as_of, published,
+                                       base_cache=base_cache, inst_cache=inst_cache)
         if result is not None:
             recorded.append(result)
     if not retrospective:
