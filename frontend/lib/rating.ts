@@ -131,7 +131,7 @@ export function sourceNote(cell: RatingForecastCell, basePeriod: string): string
     case "fallback": return `нет полных данных — взят балл за ${basePeriod.toLowerCase()}`;
     case "partial": return "часть площадок — по баллу прошлого месяца";
     case "no_account": return "аккаунта нет — 0, как в официальном рейтинге";
-    case "source_zero": return "рейтинг не учитывает этот канал: 0 два месяца подряд";
+    case "source_zero": return "рейтинг не учитывает этот канал: 0 несколько месяцев подряд";
     default: return null;
   }
 }

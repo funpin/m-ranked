@@ -68,9 +68,15 @@ test("прогноз: формула картинкой перед таблиц�
   await page.goto("/rating");
   const method = page.getByTestId("rating-method");
   await expect(method.getByTestId("weight-strip").locator("figcaption")).toContainText("MAX 40 %, VK 30 %, Rutube 30 %; не учитывается: Telegram");
+  await expect(method.getByTestId("forecast-formula-version")).toContainText("v3");
+  await expect(method.getByTestId("formula-vk-max")).toContainText("15 → 90");
+  await expect(method.getByTestId("formula-rutube")).toContainText("Δ глубины");
+  await expect(method.getByTestId("formula-v3-calibration")).toContainText("Контингент ×k");
   const methodBox = await method.boundingBox();
   const tableBox = await page.getByTestId("rating-table").boundingBox();
   expect(methodBox!.y).toBeLessThan(tableBox!.y);
+  const axe = await new AxeBuilder({ page }).include("main").analyze();
+  expect(axe.violations).toEqual([]);
 });
 
 test("прогноз неопубликованного месяца без колонок факта", async ({ page }) => {

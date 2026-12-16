@@ -273,11 +273,12 @@ def test_rutube_zeros_are_the_video_threshold_not_an_ignored_channel():
 V2 = rf.FORMULA_V2
 
 
-def test_current_formula_is_v2_and_v1_is_unchanged():
-    assert rf.FORMULA_CURRENT is V2 and V2["version"] == 2
-    assert V2["formulaKey"] == rf.FORMULA_KEY and V2["weights"] == rf.FORMULA_V1["weights"]
-    # V1 остаётся как в миграции 0084: её снимки объяснимы своей версией.
+def test_current_formula_is_v3_and_v1_v2_are_unchanged():
+    assert rf.FORMULA_CURRENT is rf.FORMULA_V3 and rf.FORMULA_V3["version"] == 3
+    assert V2["version"] == 2 and V2["formulaKey"] == rf.FORMULA_KEY and V2["weights"] == rf.FORMULA_V1["weights"]
+    # V1 и V2 остаются как в миграциях 0084 и 0093: их снимки объяснимы своей версией.
     assert rf.FORMULA_V1["posts"] == {"low": 20, "high": 100} and "scale" not in rf.FORMULA_V1
+    assert V2["sourceZeroRule"] is False and "studentCalibration" not in V2
 
 
 def test_power_subscore_without_a_floor():
@@ -361,3 +362,101 @@ def test_v2_does_not_zero_a_channel_the_source_ignored_before():
     assert cell["source"] == "formula" and cell["score"] > 50
     v1 = rf.forecast([ours], base_month, ERRORS)[0]["explanation"]["categories"]["max"]
     assert v1["source"] == "source_zero"
+
+
+# --- Версия 3 (подбор 16.12.2026 на сентябре–ноябре, research/m-rating-forecast) ---
+
+V3 = rf.FORMULA_V3
+
+
+def test_v3_student_calibration_recovers_effective_denominator():
+    """Если официальный контингент вуза в 1.6 раза выше нашего справочника, V3 по
+    прошлому месяцу (VK + MAX) восстанавливает множитель k и снижает ошибку."""
+    # Истинный контингент 1600, в нашем справочнике — 1000.
+    true_students, catalog_students = 1600, 1000
+    prev_vk = month(80, views=80 * 1200, interactions=80 * 24)
+    prev_max = month(80, views=80 * 250, interactions=80 * 10)
+    true_prev_vk = rf.platform_score("vk", prev_vk, true_students, None, formula=V2).score
+    true_prev_max = rf.platform_score("max", prev_max, true_students, None, formula=V2).score
+    prev_inst = institution("u1", {"vk": prev_vk, "max": prev_max}, students=catalog_students)
+    hist = [rf.HistoricalMonth(
+        period="Октябрь 2026",
+        institutions={"u1": prev_inst},
+        official={"u1": {"vk": true_prev_vk, "max": true_prev_max, "rutube": 0.0, "social": 50.0}},
+    )]
+    scales = rf.calibrate_student_scales(hist, V3)
+    assert 1.4 < scales["u1"] < 1.65
+
+    # Новый месяц: просмотры выросли; V3 с калибровкой ближе к истинному баллу, чем V2.
+    now_vk = month(85, views=85 * 1400, interactions=85 * 28)
+    now_max = month(85, views=85 * 280, interactions=85 * 11)
+    true_now_vk = rf.platform_score("vk", now_vk, true_students, None, formula=V2).score
+    true_now_max = rf.platform_score("max", now_max, true_students, None, formula=V2).score
+    now_inst = institution("u1", {"vk": now_vk, "max": now_max}, students=catalog_students)
+    bm = base({"u1": {"social": 50.0, "max": true_prev_max, "vk": true_prev_vk, "rutube": 0.0}})
+    v2_row = rf.forecast([now_inst], bm, ERRORS, formula=V2)[0]["explanation"]["categories"]
+    v3_row = rf.forecast([now_inst], bm, ERRORS, formula=V3, history=hist)[0]["explanation"]
+    assert abs(v3_row["categories"]["vk"]["score"] - true_now_vk) < abs(v2_row["vk"]["score"] - true_now_vk)
+    assert abs(v3_row["categories"]["max"]["score"] - true_now_max) < abs(v2_row["max"]["score"] - true_now_max)
+    assert v3_row["platforms"]["vk"]["metrics"]["studentScale"] == pytest.approx(scales["u1"], abs=1e-3)
+
+
+def test_v3_student_calibration_skips_uncovered_low_posts_and_caps_extremes():
+    low = institution("low", {"vk": month(3)}, students=1000)
+    uncov = institution("uncov", {"vk": month(80, covered=False)}, students=1000)
+    extreme = institution("ext", {"vk": month(80, views=80 * 1600, interactions=80 * 48)}, students=1000)
+    hist = [rf.HistoricalMonth(
+        period="Октябрь 2026",
+        institutions={"low": low, "uncov": uncov, "ext": extreme},
+        official={"low": {"vk": 50.0}, "uncov": {"vk": 50.0}, "ext": {"vk": 10.0}},
+    )]
+    scales = rf.calibrate_student_scales(hist, V3)
+    assert "low" not in scales and "uncov" not in scales
+    assert scales["ext"] <= math.exp(V3["studentCalibration"]["maxLogShift"]) + 1e-4
+
+
+def test_v3_rutube_residual_carry_tracks_video_drop_and_falls_back():
+    """НГУ: в октябре 100 видео и высокий балл (70), в ноябре падение до 8 видео.
+    Перенос остатка пропускает всё падение own, а не гасит его смесью 50/50."""
+    prev_rt = rf.PlatformMonth(posts=100, viewed_posts=100, views=100 * 500, interactions=0,
+                               covered=True, uploaded_posts=100)
+    now_rt = rf.PlatformMonth(posts=8, viewed_posts=8, views=8 * 500, interactions=0,
+                              covered=True, uploaded_posts=8)
+    prev_own = rf.platform_score("rutube", prev_rt, 1000, None, formula=V3).score
+    now_own = rf.platform_score("rutube", now_rt, 1000, None, formula=V3).score
+    prev_actual = prev_own + 10.0  # вуз с высокой глубиной просмотров (+10 сверх own)
+    hist = [rf.HistoricalMonth(
+        period="Октябрь 2026",
+        institutions={"nsu": institution("nsu", {"rutube": prev_rt}, students=1000)},
+        official={"nsu": {"rutube": prev_actual}},
+    )]
+    bm = base({"nsu": {"social": 40.0, "max": 50.0, "vk": 50.0, "rutube": prev_actual}})
+    v3_cell = rf.forecast([institution("nsu", {"rutube": now_rt}, students=1000)], bm, ERRORS,
+                          formula=V3, history=hist)[0]["explanation"]["categories"]["rutube"]
+    v2_cell = rf.forecast([institution("nsu", {"rutube": now_rt}, students=1000)], bm, ERRORS,
+                          formula=V2)[0]["explanation"]["categories"]["rutube"]
+    assert v3_cell["score"] == pytest.approx(now_own + 0.7 * 10.0, abs=0.05)
+    assert v3_cell["score"] < v2_cell["score"]
+
+    # Без покрытой истории Rutube V3 возвращается к смеси 50/50 с прошлым баллом.
+    no_hist = rf.forecast([institution("nsu", {"rutube": now_rt}, students=1000)], bm, ERRORS,
+                          formula=V3)[0]["explanation"]["categories"]["rutube"]
+    assert no_hist["score"] == pytest.approx(0.5 * prev_actual + 0.5 * now_own, abs=0.05)
+
+
+def test_v3_source_zero_applies_only_to_max_after_three_consecutive_zeros():
+    ours = institution("nsu", {"max": month(90, views=90 * 300, interactions=90 * 10),
+                               "vk": month(90, views=90 * 1000, interactions=90 * 20)})
+    zero = {"nsu": {"social": 30.0, "max": 0.0, "vk": 0.0, "rutube": 0.0}}
+    pos = {"nsu": {"social": 50.0, "max": 55.0, "vk": 55.0, "rutube": 0.0}}
+    # 2 нуля подряд в MAX — ещё по формуле (как при коротком сбое).
+    two_zeros = rf.BaseMonth(period="Октябрь 2026", scores=zero, names={"nsu": "НГУ"},
+                             prior=zero, history=[zero, pos])
+    row2 = rf.forecast([ours], two_zeros, ERRORS, formula=V3)[0]["explanation"]["categories"]
+    assert row2["max"]["source"] == "formula" and row2["max"]["score"] > 50
+    # 3 нуля подряд в MAX — source_zero; но VK при 3 нулях всё равно по формуле.
+    three_zeros = rf.BaseMonth(period="Октябрь 2026", scores=zero, names={"nsu": "НГУ"},
+                               prior=zero, history=[zero, zero])
+    row3 = rf.forecast([ours], three_zeros, ERRORS, formula=V3)[0]["explanation"]["categories"]
+    assert (row3["max"]["score"], row3["max"]["source"]) == (0, "source_zero")
+    assert row3["vk"]["source"] == "formula" and row3["vk"]["score"] > 50
