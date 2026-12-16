@@ -13,14 +13,33 @@
 \set ON_ERROR_STOP off
 SET lock_timeout = '10s';
 SET statement_timeout = '30min';
+
+SELECT format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I', n.nspname, c.relname)
+  FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE NOT i.indisvalid
+   AND c.relname ~ '_ccnew[0-9]*$'
+   AND n.nspname IN ('ingest', 'analytics', 'ops_and_admin')
+ ORDER BY pg_relation_size(c.oid) ASC
+\gexec
+
 REINDEX INDEX CONCURRENTLY ingest.collector_availability_run_ref_idx;
 REINDEX INDEX CONCURRENTLY ingest.collector_availability_expiry_idx;
 REINDEX INDEX CONCURRENTLY ingest.collector_publication_working_recent_idx;
 REINDEX INDEX CONCURRENTLY ingest.collector_publication_working_set_pkey;
 REINDEX INDEX CONCURRENTLY ingest.collector_publication_working_expiry_idx;
 
--- Прерванный REINDEX CONCURRENTLY оставляет нерабочую копию *_ccnew: служба
--- её только называет, удаляет оператор DROP INDEX CONCURRENTLY.
+SELECT format('DROP INDEX CONCURRENTLY IF EXISTS %I.%I', n.nspname, c.relname)
+  FROM pg_index i
+  JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE NOT i.indisvalid
+   AND c.relname ~ '_ccnew[0-9]*$'
+   AND n.nspname IN ('ingest', 'analytics', 'ops_and_admin')
+ ORDER BY pg_relation_size(c.oid) ASC
+\gexec
+
 SELECT 'invalid index left: ' || i.indexrelid::regclass
   FROM pg_index i JOIN pg_namespace n ON n.oid = (SELECT relnamespace FROM pg_class WHERE oid = i.indexrelid)
  WHERE NOT i.indisvalid AND n.nspname IN ('ingest', 'analytics', 'ops_and_admin');

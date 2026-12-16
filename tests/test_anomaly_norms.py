@@ -151,6 +151,34 @@ def test_a_cell_built_on_one_post_does_not_count_as_drift():
     assert not drift(previous, floor).sharp
 
 
+def test_low_support_metric_decay_shift_does_not_count_as_drift():
+    from anomaly_analysis.v2.norms import DecayFit, NormCell, Robust
+
+    previous = build_norms("telegram", platform_posts(30, 5), final_age=FINAL).platform
+    low_cell = NormCell("comments", 0, 27, log_rate=Robust(-1.4, 0.22), confidence=0.1)
+    prev_with_sparse = replace(
+        previous,
+        decay={**previous.decay, "comments": DecayFit(7.6, 0.72, 48.0)},
+        cells={**previous.cells, ("comments", 0): low_cell},
+    )
+    curr_with_sparse = replace(
+        prev_with_sparse,
+        decay={**prev_with_sparse.decay, "comments": DecayFit(1.2, 0.20, 48.0)},
+    )
+    # Редкая метрика с поддержкой ниже DRIFT_MIN_CONFIDENCE (1 аккаунт MAX с комментариями)
+    # не должна замораживать нормы площадки при скачке показателя затухания к границе.
+    result = drift(curr_with_sparse, prev_with_sparse)
+    assert not result.sharp
+    assert result.max_exponent_shift == 0.0
+
+    # А резкий сдвиг показателя хорошо поддержанной метрики (views) по-прежнему ловится.
+    shifted_views = replace(
+        previous,
+        decay={**previous.decay, "views": replace(previous.decay["views"], b=0.20)},
+    )
+    assert drift(shifted_views, previous).sharp
+
+
 def test_reference_check_rejects_a_norm_that_hides_the_reference():
     norms = build_norms("telegram", platform_posts(5, 5), final_age=FINAL)
     rng = np.random.default_rng(13)

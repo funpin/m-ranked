@@ -2,7 +2,9 @@
 Description=M-Ranked weekly reindex of high-churn indexes
 
 [Timer]
-OnCalendar=Sun *-*-* 04:40:00 Europe/Moscow
+# Запускается после ночных задач анализа (norms 03:40–05:15, tail 04:50,
+# m0-rollup 05:40), чтобы REINDEX CONCURRENTLY не упирался в lock_timeout.
+OnCalendar=Sun *-*-* 06:30:00 Europe/Moscow
 RandomizedDelaySec=10min
 Persistent=true
 Unit=m-ranked-target-reindex.service
