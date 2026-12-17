@@ -13,10 +13,11 @@ from .account_findings import (
     effective_mechanical_kinds,
 )
 from .detectors.bounded_reaction_burst import reaction_bounds
+from .detectors.linear_feed import MIN_ONSET_AGE as LINEAR_FEED_MIN_ONSET_AGE
 from .domain import Level, Metric, Sign
 from .series import (
     COMPACT_PLATFORMS, HOUR, NOT_AUDIENCE_TYPES, Grid, MetricSeries, PreparedSeries,
-    counter_bounds, counter_estimate_at, views_belong_to_source, views_ratio_unreliable,
+    counter_bounds, counter_estimate_at, minor_view_jitter, views_belong_to_source, views_ratio_unreliable,
 )
 from .tail_ledger import Point, TailLedger
 
@@ -359,9 +360,20 @@ def _expand_view_interval(
         steady = core_rate > 0 and STEADY_VIEW_RANGE[0] * core_rate <= v_rate <= STEADY_VIEW_RANGE[1] * core_rate
         return decoupled or steady
 
+    min_start = (
+        0.0
+        if sign.render.get("mode") == "short_views"
+        else (
+            LINEAR_FEED_MIN_ONSET_AGE
+            if sign.pattern == 1
+            and sign.metric is Metric.VIEWS
+            and start_age >= LINEAR_FEED_MIN_ONSET_AGE
+            else 0.0
+        )
+    )
     return _expand_two_scales(
         prepared, views_data, sign, start_age, end_age, max_span, qualifies, max_age,
-        bounded=view_bounds,
+        bounded=view_bounds, min_start=min_start,
     )
 
 
@@ -376,24 +388,28 @@ def _expand_two_scales(
     max_age: float,
     *,
     bounded: _TightBounds | None = None,
+    min_start: float = 0.0,
 ) -> tuple[float, float]:
     cur_start, cur_end = start_age, end_age
+    allow_origin = min_start <= 0.0
     if sign.scale < COARSE_SCALE:
         grid15 = data.grids.get(FINE_SCALE)
         if grid15 is not None and grid15.rates.size and _fine_usable_around(prepared, start_age, end_age):
             cur_start, cur_end = _expand_on_grid(
                 grid15, cur_start, cur_end, max_span, qualifies,
-                allow_origin=True, series=data, max_age=max_age, bounded=bounded,
+                allow_origin=allow_origin, series=data, max_age=max_age, bounded=bounded,
+                min_start=min_start,
             )
 
     grid1 = data.grids.get(COARSE_SCALE)
     if grid1 is not None and grid1.rates.size:
         cur_start, cur_end = _expand_on_grid(
             grid1, cur_start, cur_end, max_span, qualifies,
-            allow_origin=True, series=data, max_age=max_age, bounded=bounded,
-            strict_outside=sign.scale < COARSE_SCALE,
+            allow_origin=allow_origin, series=data, max_age=max_age, bounded=bounded,
+            strict_outside=sign.scale < COARSE_SCALE, min_start=min_start,
         )
-    return max(0.0, cur_start), min(max_age, cur_end)
+    floor = min_start if start_age >= min_start else 0.0
+    return max(floor, cur_start), min(max_age, cur_end)
 
 
 def _expand_on_grid(
@@ -408,23 +424,35 @@ def _expand_on_grid(
     max_age: float,
     bounded: _TightBounds | None = None,
     strict_outside: bool = False,
+    min_start: float = 0.0,
 ) -> tuple[float, float]:
     edges = grid.edges
     n = grid.rates.size
     if n == 0:
         return cur_start, cur_end
 
+    eff_neg = _effective_negative(series, grid)
+    allow_origin = allow_origin and min_start <= 0.0
+    floor = min_start if cur_start >= min_start else 0.0
+
     # Partial overlapping edges when cur_start / cur_end are not aligned to grid.
     if not strict_outside:
         idx_l = int(np.searchsorted(edges[1:], cur_start, side="right"))
         if 0 <= idx_l < n and edges[idx_l] < cur_start < edges[idx_l + 1]:
             c0, c1 = float(edges[idx_l]), float(edges[idx_l + 1])
-            if cur_end - c0 <= max_span and qualifies(c0, c1, float(grid.rates[idx_l]), bool(grid.usable[idx_l]), bool(grid.negative[idx_l])):
+            if (
+                c0 >= min_start
+                and cur_end - c0 <= max_span
+                and qualifies(c0, c1, float(grid.rates[idx_l]), bool(grid.usable[idx_l]), bool(eff_neg[idx_l]))
+            ):
                 cur_start = c0
         idx_r = int(np.searchsorted(edges[:-1], cur_end, side="left")) - 1
         if 0 <= idx_r < n and edges[idx_r] < cur_end < edges[idx_r + 1]:
             c0, c1 = float(edges[idx_r]), float(edges[idx_r + 1])
-            if c1 - cur_start <= max_span and qualifies(c0, c1, float(grid.rates[idx_r]), bool(grid.usable[idx_r]), bool(grid.negative[idx_r])):
+            if (
+                c1 - cur_start <= max_span
+                and qualifies(c0, c1, float(grid.rates[idx_r]), bool(grid.usable[idx_r]), bool(eff_neg[idx_r]))
+            ):
                 cur_end = c1
 
     step = float(grid.scale.total_seconds())
@@ -454,8 +482,10 @@ def _expand_on_grid(
         progressed = False
         if left_cell >= 0:
             c0, c1 = float(edges[left_cell]), float(edges[left_cell + 1])
-            if cur_end - c0 <= max_span:
-                if qualifies(c0, c1, float(grid.rates[left_cell]), bool(grid.usable[left_cell]), bool(grid.negative[left_cell])):
+            if c0 < min_start:
+                left_cell = -1
+            elif cur_end - c0 <= max_span:
+                if qualifies(c0, c1, float(grid.rates[left_cell]), bool(grid.usable[left_cell]), bool(eff_neg[left_cell])):
                     cur_start = min(cur_start, c0)
                     pause_left = 0
                     left_cell -= 1
@@ -471,7 +501,7 @@ def _expand_on_grid(
         if right_cell < n:
             c0, c1 = float(edges[right_cell]), float(edges[right_cell + 1])
             if c1 - cur_start <= max_span:
-                if qualifies(c0, c1, float(grid.rates[right_cell]), bool(grid.usable[right_cell]), bool(grid.negative[right_cell])):
+                if qualifies(c0, c1, float(grid.rates[right_cell]), bool(grid.usable[right_cell]), bool(eff_neg[right_cell])):
                     cur_end = max(cur_end, c1)
                     pause_right = 0
                     right_cell += 1
@@ -500,7 +530,14 @@ def _expand_on_grid(
                 origin_val = float(series.values[0])
             if origin_val > 0 and qualifies(0.0, origin_end, origin_val / origin_end, True, False):
                 cur_start = 0.0
-    return cur_start, min(max_age, cur_end)
+    return max(floor, cur_start), min(max_age, cur_end)
+
+
+def _effective_negative(data: MetricSeries | None, grid: Grid) -> np.ndarray:
+    """Keep all reaction/major drops masked while tolerating minor view replica jitter."""
+    if data is not None and data.metric is Metric.VIEWS:
+        return grid.negative & ~minor_view_jitter(data, grid)
+    return grid.negative
 
 
 def _fine_usable_around(prepared: PreparedSeries, start_age: float, end_age: float) -> bool:
@@ -524,7 +561,7 @@ def _outside_rate(
     if grid is None or not grid.rates.size:
         return 0.0
     starts, ends = grid.edges[:-1], grid.edges[1:]
-    valid = grid.usable & ~grid.negative
+    valid = grid.usable & ~_effective_negative(data, grid)
     outside = valid.copy()
     for a, b in intervals:
         outside &= ~((starts < b) & (ends > a))
@@ -592,7 +629,7 @@ def _outside_erv(
     r_cells, v_cells = ri[:-1], vi[:-1]
     usable = (
         r_grid.usable[r_cells] & v_grid.usable[v_cells]
-        & ~r_grid.negative[r_cells] & ~v_grid.negative[v_cells]
+        & ~r_grid.negative[r_cells] & ~_effective_negative(views, v_grid)[v_cells]
     )
     outside = usable.copy()
     for a, b in intervals:
