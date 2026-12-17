@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
+from statistics import median
 from typing import Any, Collection, Mapping, Sequence
 from uuid import UUID
 
@@ -38,6 +39,9 @@ UNUSABLE_QUALITY = frozenset({"invalid", "suspected_reset"})
 # просмотры постов Telegram того времени (25a3952c исправил сборщик, но не
 # историю). Такое значение показано целиком и точно.
 COMPACT_FROM = 1000
+# Разброс сдвига поясов между площадками одного вуза, при котором медиана ещё
+# считается согласованной (ADR-018).
+AUDIENCE_OFFSET_MAX_SPREAD = 2
 
 
 def effective_quality(platform: str, quality: str | None, count: int | None) -> str:
@@ -1056,35 +1060,92 @@ class PostgresAnomalyStore:
                     ORDER BY platform_account_id, observed_at DESC""", (list(accounts), since)).fetchall()
         return {row["platform_account_id"]: int(row["subscriber_count"]) for row in rows}
 
+    def _fetch_rhythms(self, connection: Any, account_ids: Sequence[UUID],
+                       window: tuple[date, date] | None) -> list[Mapping[str, Any]]:
+        if not account_ids:
+            return []
+        if window is None:
+            return connection.execute(
+                """SELECT DISTINCT ON (account_id) account_id, metrics -> 'rhythm' AS rhythm
+                     FROM analytics.account_tail_profile
+                    WHERE account_id = ANY(%s::uuid[]) AND computed_for >= current_date - 3
+                      AND metrics ? 'rhythm'
+                    ORDER BY account_id, computed_for DESC""",
+                (list(account_ids),),
+            ).fetchall()
+        return connection.execute(
+            """SELECT DISTINCT ON (account_id) account_id, metrics -> 'rhythm' AS rhythm
+                 FROM analytics.account_tail_profile
+                WHERE account_id = ANY(%s::uuid[])
+                  AND computed_for BETWEEN %s AND %s
+                  AND metrics ? 'rhythm'
+                ORDER BY account_id, computed_for DESC""",
+            (list(account_ids), window[0], window[1]),
+        ).fetchall()
+
     def read_audience_offsets(self, accounts: Sequence[UUID], *,
                               as_of: datetime | None = None) -> dict[UUID, int | None]:
         """Сдвиг времени аудитории от МСК из последнего профиля; None — пояс неизвестен.
 
+        Если ритм у аккаунта в профиле `null`, лениво проверяются видимые
+        соседние площадки того же вуза: согласованные (`clockKnown=True`, разброс
+        не больше `AUDIENCE_OFFSET_MAX_SPREAD`) дают медиану сдвига, а хотя бы
+        один сосед с `clockKnown=False` блокирует подстановку (ADR-018).
         Аккаунта нет в ответе, пока его профиль не посчитан с ритмом: тогда
         вызывающий считает аудиторию московской, как до появления профиля.
         """
         if not accounts:
             return {}
+        if as_of is None:
+            window = None
+        else:
+            as_of_date = as_of.astimezone(MOSCOW).date()
+            window = (as_of_date - timedelta(days=3), as_of_date)
         with self._factory() as connection:
-            if as_of is None:
-                rows = connection.execute(
-                    """SELECT DISTINCT ON (account_id) account_id, metrics -> 'rhythm' AS rhythm
-                         FROM analytics.account_tail_profile
-                        WHERE account_id = ANY(%s::uuid[]) AND computed_for >= current_date - 3
-                          AND metrics ? 'rhythm'
-                        ORDER BY account_id, computed_for DESC""", (list(accounts),)).fetchall()
-            else:
-                as_of_date = as_of.astimezone(MOSCOW).date()
-                rows = connection.execute(
-                    """SELECT DISTINCT ON (account_id) account_id, metrics -> 'rhythm' AS rhythm
-                         FROM analytics.account_tail_profile
-                        WHERE account_id = ANY(%s::uuid[])
-                          AND computed_for BETWEEN %s AND %s
-                          AND metrics ? 'rhythm'
-                        ORDER BY account_id, computed_for DESC""",
-                    (list(accounts), as_of_date - timedelta(days=3), as_of_date)).fetchall()
-        return {row["account_id"]: row["rhythm"]["offsetHours"] if row["rhythm"] and row["rhythm"]["clockKnown"] else None
-                for row in rows}
+            rows = self._fetch_rhythms(connection, list(accounts), window)
+            result: dict[UUID, int | None] = {}
+            null_accounts: list[UUID] = []
+            for row in rows:
+                rhythm = row["rhythm"]
+                account_id = row["account_id"]
+                if rhythm is None:
+                    result[account_id] = None
+                    null_accounts.append(account_id)
+                else:
+                    result[account_id] = int(rhythm["offsetHours"]) if rhythm.get("clockKnown") else None
+            if not null_accounts:
+                return result
+            sibling_rows = connection.execute(
+                """SELECT s.id AS sibling_id, r.id AS requested_id
+                     FROM catalog.visible_platform_account r
+                     JOIN catalog.visible_platform_account s
+                       ON s.institution_id = r.institution_id AND s.id <> r.id
+                    WHERE r.id = ANY(%s::uuid[])""",
+                (null_accounts,),
+            ).fetchall()
+            siblings_by_req: dict[UUID, set[UUID]] = {}
+            sibling_ids: set[UUID] = set()
+            for row in sibling_rows:
+                siblings_by_req.setdefault(row["requested_id"], set()).add(row["sibling_id"])
+                sibling_ids.add(row["sibling_id"])
+            if not sibling_ids:
+                return result
+            sibling_rhythms = {
+                row["account_id"]: row["rhythm"]
+                for row in self._fetch_rhythms(connection, sorted(sibling_ids, key=str), window)
+            }
+        for req_id in null_accounts:
+            non_null = [
+                sibling_rhythms[sib_id]
+                for sib_id in siblings_by_req.get(req_id, ())
+                if sibling_rhythms.get(sib_id) is not None
+            ]
+            if any(not r.get("clockKnown") for r in non_null):
+                continue
+            offsets = [int(r["offsetHours"]) for r in non_null if r.get("clockKnown")]
+            if offsets and max(offsets) - min(offsets) <= AUDIENCE_OFFSET_MAX_SPREAD:
+                result[req_id] = int(round(median(offsets)))
+        return result
 
     def schedule_norm_recheck(self, version_id: int, floor: int, now: datetime, window_seconds: int) -> int:
         """Перепроверить незамороженные выводы по устаревшей норме, растянув по окну.

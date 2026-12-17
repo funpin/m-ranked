@@ -564,3 +564,58 @@ def test_read_mechanical_finding_accounts_includes_organized_response(databases)
         with _admin(databases["admin"]) as connection:
             connection.execute("DELETE FROM analytics.account_anomaly_finding WHERE account_id = ANY(%s)", (accounts,))
             connection.execute("DELETE FROM catalog.platform_account WHERE id = ANY(%s)", (accounts,))
+
+
+def test_read_audience_offsets_resolves_null_rhythm_from_sibling(databases):
+    import json
+
+    inst = uuid4()
+    tg_acc, vk_acc, max_acc = uuid4(), uuid4(), uuid4()
+    accounts = [tg_acc, vk_acc, max_acc]
+    today = datetime.now(timezone.utc).date()
+
+    with _admin(databases["admin"]) as connection:
+        connection.execute("INSERT INTO catalog.institution(id, canonical_name) VALUES (%s, %s)",
+                           (inst, f"Audience offset fixture {inst}"))
+        for account_id, platform in ((tg_acc, "telegram"), (vk_acc, "vk")):
+            connection.execute(
+                """INSERT INTO catalog.platform_account(id, institution_id, platform, canonical_external_id, access_mode)
+                   VALUES (%s, %s, %s, %s, 'public_web')""",
+                (account_id, inst, platform, f"rhythm-{account_id}"),
+            )
+        connection.execute(
+            """INSERT INTO analytics.account_tail_profile(
+                   account_id, computed_for, platform, status, abstain_reason, metrics, method_version)
+               VALUES (%s, %s, 'telegram', NULL, 'few_posts', %s::jsonb, 'account-tail-v1'),
+                      (%s, %s, 'vk', 0, NULL, %s::jsonb, 'account-tail-v1')""",
+            (
+                tg_acc, today, json.dumps({"rhythm": None}),
+                vk_acc, today, json.dumps({"rhythm": {"clockKnown": True, "offsetHours": 5}}),
+            ),
+        )
+    try:
+        store = PostgresAnomalyStore(databases["worker"])
+        assert store.read_audience_offsets([tg_acc]) == {tg_acc: 5}
+
+        with _admin(databases["admin"]) as connection:
+            connection.execute(
+                """INSERT INTO catalog.platform_account(id, institution_id, platform, canonical_external_id, access_mode)
+                   VALUES (%s, %s, 'max', %s, 'public_web')""",
+                (max_acc, inst, f"rhythm-{max_acc}"),
+            )
+            connection.execute(
+                """INSERT INTO analytics.account_tail_profile(
+                       account_id, computed_for, platform, status, abstain_reason, metrics, method_version)
+                   VALUES (%s, %s, 'max', 0, NULL, %s::jsonb, 'account-tail-v1')""",
+                (max_acc, today, json.dumps({"rhythm": {"clockKnown": False, "offsetHours": 8}})),
+            )
+
+        assert store.read_audience_offsets([tg_acc]) == {tg_acc: None}
+        assert store.read_audience_offsets([tg_acc, vk_acc, max_acc]) == {
+            tg_acc: None, vk_acc: 5, max_acc: None,
+        }
+    finally:
+        with _admin(databases["admin"]) as connection:
+            connection.execute("DELETE FROM analytics.account_tail_profile WHERE account_id = ANY(%s)", (accounts,))
+            connection.execute("DELETE FROM catalog.platform_account WHERE id = ANY(%s)", (accounts,))
+            connection.execute("DELETE FROM catalog.institution WHERE id = %s", (inst,))
