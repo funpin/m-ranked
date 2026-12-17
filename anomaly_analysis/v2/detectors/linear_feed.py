@@ -1183,11 +1183,13 @@ def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, boun
             metric is Metric.VIEWS
             and _view_feed_decoupled(prepared, w_start_age, w_end_age, bounded, grid=grid, begin=begin, end=end)
         )
-        if quiet_confirmed and not decoupled_w:
+        through_quiet_w = _through_quiet(prepared, offset, grid, rates, valid, begin, end, mean)
+        if quiet_confirmed and (not decoupled_w or not through_quiet_w):
             begin, end = core
         else:
             start_age, end_age = w_start_age, w_end_age
             decoupled = decoupled_w
+            through_quiet = through_quiet_w
             duration = end_age - start_age
             start_value = float(grid.cumulative[begin])
             delta = float(grid.cumulative[end] - start_value)
@@ -1201,7 +1203,6 @@ def _judge(prepared, context, metric, data, grid, rates, valid, begin, end, boun
                     at_feed_limit, offset, decoupled=decoupled, bg_med=bg_med,
                 )
     audience_feed = metric is Metric.VIEWS and prepared.series.platform in AUDIENCE_CLOCK_PLATFORMS
-    through_quiet = _through_quiet(prepared, offset, grid, rates, valid, begin, end, mean)
     required_step = DAYTIME_DECOUPLED_STEP if decoupled else DAYTIME_STEP
     if (
         audience_feed

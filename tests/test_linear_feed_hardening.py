@@ -600,3 +600,64 @@ def test_major_view_drop_and_reaction_wobble_are_not_masked() -> None:
         if s.metric is Metric.REACTIONS
     ]
     assert r_signs == []
+
+
+@pytest.mark.parametrize("platform", ["max", "vk"])
+def test_widen_rolls_back_to_core_when_quiet_pause_drops_through_quiet(platform: str) -> None:
+    # 17:00 MSK = 14:00 UTC -> 01:00..05:00 MSK is age 8..12h (core, mean=65/h, 03..05 MSK at 55/h).
+    # Age 12..14h (05..07 MSK) has 2/h pause cells inside QUIET_AUDIENCE_HOURS, bridged by _widen
+    # to age 14..15h (65/h). That lowers quiet-hour mean to 28.5/h < 0.5*65, flipping through_quiet
+    # to False while decoupled stays True -> must roll back to core (8..12h).
+    published = datetime(2026, 12, 14, 14, 0, tzinfo=timezone.utc)
+    core_rates = {8: 75.0, 9: 75.0, 10: 55.0, 11: 55.0}
+
+    def view_rate(hour: int) -> float:
+        if hour == 0:
+            return 150.0
+        if hour < 7:
+            return 30.0
+        if hour == 7:
+            return 10.0
+        if hour in core_rates:
+            return core_rates[hour]
+        if hour < 14:
+            return 2.0
+        if hour == 14:
+            return 65.0
+        return 15.0
+
+    def reaction_step(hour: int, sub: int) -> float:
+        if hour == 0:
+            return 3.0 / 12.0
+        if hour < 7:
+            return 1.0 / 12.0
+        if hour < 15:
+            return 0.0
+        return 0.5 / 12.0
+
+    series = _build_5min_series(
+        platform=platform,
+        published=published,
+        total_hours=24,
+        view_rate_at=view_rate,
+        reaction_step_at=reaction_step,
+        pub_id=9124 if platform == "max" else 9125,
+    )
+    prepared = prepare(series, series.observed_at[-1], CADENCE)
+    grid = prepared.metrics[Metric.VIEWS].grids[timedelta(hours=1)]
+    rates = grid.rates * HOUR
+    valid = grid.usable & ~grid.negative
+    assert linear_feed._widen(rates, valid, 8, 12, 65.0, min_cell=6) == (8, 15)
+
+    signs = [
+        s for s in linear_feed.detect(prepared, DetectorContext(platform, audience_offset=0))
+        if s.metric is Metric.VIEWS
+    ]
+    assert len(signs) == 1
+    sign = signs[0]
+    assert (sign.interval.start - published) == timedelta(hours=8)
+    assert (sign.interval.end - published) == timedelta(hours=12)
+    assert sign.render.get("throughQuiet") is True
+    assert sign.render.get("decoupled") is True
+    assert sign.render.get("plateauEvidence") == linear_feed.CONFIRMED_HOURLY_MODE
+    assert sign.strength >= 0.9
