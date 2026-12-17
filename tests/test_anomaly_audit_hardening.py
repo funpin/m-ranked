@@ -406,6 +406,136 @@ def test_read_audience_offsets_uses_as_of_date():
     assert params[1:] == (date(2026, 9, 13), date(2026, 9, 16))
 
 
+def test_read_audience_offsets_sibling_fallback_and_veto():
+    acc_known = UUID(int=1)
+    acc_own_unknown = UUID(int=2)
+    acc_absent = UUID(int=3)
+    acc_tg_null_ok = UUID(int=4)
+    acc_tg_null_veto = UUID(int=5)
+    acc_tg_null_spread = UUID(int=6)
+    acc_tg_all_null = UUID(int=7)
+
+    sib_ok_a, sib_ok_b, sib_ok_null = UUID(int=101), UUID(int=102), UUID(int=103)
+    sib_veto_a, sib_veto_b = UUID(int=201), UUID(int=202)
+    sib_spread_a, sib_spread_b = UUID(int=301), UUID(int=302)
+    sib_absent = UUID(int=401)
+
+    captured: list[tuple[str, tuple]] = []
+
+    class _Conn:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, sql, params):
+            captured.append((sql, params))
+            self._sql = sql
+            return self
+        def fetchall(self):
+            if "visible_platform_account" in self._sql:
+                return [
+                    {"sibling_id": sib_ok_a, "requested_id": acc_tg_null_ok},
+                    {"sibling_id": sib_ok_b, "requested_id": acc_tg_null_ok},
+                    {"sibling_id": sib_ok_null, "requested_id": acc_tg_null_ok},
+                    {"sibling_id": sib_veto_a, "requested_id": acc_tg_null_veto},
+                    {"sibling_id": sib_veto_b, "requested_id": acc_tg_null_veto},
+                    {"sibling_id": sib_spread_a, "requested_id": acc_tg_null_spread},
+                    {"sibling_id": sib_spread_b, "requested_id": acc_tg_null_spread},
+                    {"sibling_id": sib_absent, "requested_id": acc_tg_all_null},
+                ]
+            tail_calls = sum(1 for s, _ in captured if "account_tail_profile" in s)
+            if tail_calls == 1:
+                return [
+                    {"account_id": acc_known, "rhythm": {"clockKnown": True, "offsetHours": 1}},
+                    {"account_id": acc_own_unknown, "rhythm": {"clockKnown": False, "offsetHours": 7}},
+                    {"account_id": acc_tg_null_ok, "rhythm": None},
+                    {"account_id": acc_tg_null_veto, "rhythm": None},
+                    {"account_id": acc_tg_null_spread, "rhythm": None},
+                    {"account_id": acc_tg_all_null, "rhythm": None},
+                ]
+            return [
+                {"account_id": sib_ok_a, "rhythm": {"clockKnown": True, "offsetHours": 3}},
+                {"account_id": sib_ok_b, "rhythm": {"clockKnown": True, "offsetHours": 5}},
+                {"account_id": sib_ok_null, "rhythm": None},
+                {"account_id": sib_veto_a, "rhythm": {"clockKnown": True, "offsetHours": 6}},
+                {"account_id": sib_veto_b, "rhythm": {"clockKnown": False, "offsetHours": 7}},
+                {"account_id": sib_spread_a, "rhythm": {"clockKnown": True, "offsetHours": 0}},
+                {"account_id": sib_spread_b, "rhythm": {"clockKnown": True, "offsetHours": 3}},
+            ]
+
+    st = store_mod.PostgresAnomalyStore("", connection_factory=_Conn)
+    as_of = datetime(2026, 9, 15, 22, 0, tzinfo=timezone.utc)  # 2026-09-16 01:00 MSK
+    res = st.read_audience_offsets(
+        [
+            acc_known, acc_own_unknown, acc_absent,
+            acc_tg_null_ok, acc_tg_null_veto, acc_tg_null_spread, acc_tg_all_null,
+        ],
+        as_of=as_of,
+    )
+    assert res == {
+        acc_known: 1,
+        acc_own_unknown: None,
+        acc_tg_null_ok: 4,
+        acc_tg_null_veto: None,
+        acc_tg_null_spread: None,
+        acc_tg_all_null: None,
+    }
+    assert acc_absent not in res
+
+    assert len(captured) == 3
+    q1_sql, q1_params = captured[0]
+    q2_sql, q2_params = captured[1]
+    q3_sql, q3_params = captured[2]
+    assert "account_tail_profile" in q1_sql and "current_date" not in q1_sql
+    assert q1_params[1:] == (date(2026, 9, 13), date(2026, 9, 16))
+    assert "visible_platform_account" in q2_sql
+    assert set(q2_params[0]) == {acc_tg_null_ok, acc_tg_null_veto, acc_tg_null_spread, acc_tg_all_null}
+    assert acc_own_unknown not in q2_params[0]
+    assert "account_tail_profile" in q3_sql and "current_date" not in q3_sql
+    assert q3_params[1:] == (date(2026, 9, 13), date(2026, 9, 16))
+
+
+def test_read_audience_offsets_skips_sibling_query_when_no_null_rhythm():
+    captured: list[tuple[str, tuple]] = []
+
+    class _Conn:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, sql, params):
+            captured.append((sql, params))
+            return self
+        def fetchall(self):
+            return [
+                {"account_id": UUID(int=1), "rhythm": {"clockKnown": True, "offsetHours": 2}},
+                {"account_id": UUID(int=2), "rhythm": {"clockKnown": False, "offsetHours": 8}},
+                {"account_id": UUID(int=3), "rhythm": {"clockKnown": True, "offsetHours": 0}},
+            ]
+
+    st = store_mod.PostgresAnomalyStore("", connection_factory=_Conn)
+    res = st.read_audience_offsets([UUID(int=1), UUID(int=2), UUID(int=3)])
+    assert res == {UUID(int=1): 2, UUID(int=2): None, UUID(int=3): 0}
+    assert len(captured) == 1
+
+
+def test_read_audience_offsets_skips_third_query_when_no_siblings():
+    captured: list[tuple[str, tuple]] = []
+
+    class _Conn:
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def execute(self, sql, params):
+            captured.append((sql, params))
+            self._sql = sql
+            return self
+        def fetchall(self):
+            if "visible_platform_account" in self._sql:
+                return []
+            return [{"account_id": UUID(int=1), "rhythm": None}]
+
+    st = store_mod.PostgresAnomalyStore("", connection_factory=_Conn)
+    res = st.read_audience_offsets([UUID(int=1)])
+    assert res == {UUID(int=1): None}
+    assert len(captured) == 2
+
+
 # --- AUD-038: kinds milestone scheduling & burst_plateau cleanup ------------
 
 def test_quiet_telegram_post_is_not_postponed_past_kinds_milestone():

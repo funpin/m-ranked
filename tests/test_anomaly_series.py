@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
 import time
 from uuid import UUID
@@ -10,8 +10,8 @@ import pytest
 
 from anomaly_analysis.v2.domain import Metric, PostSeries
 from anomaly_analysis.v2.series import (
-    SCALES, CollectionCadence, PointFlag, age_band, prepare, views_belong_to_source, counter_estimate_at,
-    engagement_estimate_at,
+    SCALES, CollectionCadence, PointFlag, age_band, minor_view_jitter, prepare, views_belong_to_source,
+    counter_estimate_at, engagement_estimate_at,
 )
 
 PUBLISHED = datetime(2026, 3, 2, 9, 0, tzinfo=timezone.utc)
@@ -296,3 +296,64 @@ def test_exact_only_telegram_has_no_bounded_series():
     from anomaly_analysis.v2.series import CollectionCadence, prepare
     exact = _tg([100, 200, 300], ["exact"] * 3)
     assert prepare(exact, exact.observed_at[-1], CollectionCadence()).bounded_views is None
+
+
+def _max_jitter_post():
+    ages = np.arange(0, 5 * H + 1, 5 * M)
+    views = [25 * i for i in range(25)]  # 0..24: 0 -> 600 at 2h
+    views += [606, 612, 618, 624, 630, 625, 631, 637, 643, 649, 655, 660]  # hour 2 (2h..3h): wobble 630->625
+    views += [660] * 11 + [655]  # hour 3 (3h..4h): net-negative 660->655
+    views += [630, 637, 644, 651, 658, 665, 672, 679, 686, 693, 697, 700]  # hour 4 (4h..5h): large drop 655->630->700
+
+    reactions = [26 + i for i in range(25)]  # 0..24: 26 -> 50 at 2h
+    reactions += [49, 55] + [55] * 10  # hour 2: wobble 50->49->55
+    reactions += [55] * 24  # hours 3..4
+
+    return post(ages, {"views": views, "reactions": reactions}, platform="max")
+
+
+def test_minor_view_jitter_marks_small_wobbles_in_growing_hour_without_altering_grid_negative():
+    prepared = prepare(_max_jitter_post(), later(5), CADENCE)
+    hour = timedelta(hours=1)
+    v_data = prepared.metrics[Metric.VIEWS]
+    r_data = prepared.metrics[Metric.REACTIONS]
+    grid_v = v_data.grids[hour]
+    grid_r = r_data.grids[hour]
+
+    assert list(grid_v.negative) == [False, False, True, True, True]
+    mask_v = minor_view_jitter(v_data, grid_v)
+    assert mask_v.dtype == bool and mask_v.shape == grid_v.negative.shape
+    assert list(mask_v) == [False, False, True, False, False]
+
+    mask_r = minor_view_jitter(r_data, grid_r)
+    assert grid_r.negative[2]
+    assert mask_r.dtype == bool and mask_r.shape == grid_r.negative.shape
+    assert not mask_r.any()
+
+
+def test_minor_view_jitter_handles_source_counter_and_degenerate_inputs():
+    prepared = prepare(_max_jitter_post(), later(5), CADENCE)
+    hour = timedelta(hours=1)
+    v_data = prepared.metrics[Metric.VIEWS]
+    grid_v = v_data.grids[hour]
+
+    source_mask = minor_view_jitter(replace(v_data, source_counter=True), grid_v)
+    assert source_mask.shape == grid_v.negative.shape and not source_mask.any()
+
+    short = prepare(post([0, 5 * M], {"views": [10, 20]}, platform="max"), later(1), CADENCE)
+    short_data = short.metrics[Metric.VIEWS]
+    short_grid = short_data.grids[hour]
+    assert short_grid.rates.size == 0
+    empty_mask = minor_view_jitter(short_data, short_grid)
+    assert empty_mask.shape == short_grid.negative.shape and empty_mask.size == 0
+
+    one_point = replace(v_data, ages=v_data.ages[:1], values=v_data.values[:1], flags=v_data.flags[:1])
+    one_point_mask = minor_view_jitter(one_point, grid_v)
+    assert one_point_mask.shape == grid_v.negative.shape and not one_point_mask.any()
+
+    clean = prepare(post(np.arange(0, 2 * H + 1, 5 * M), {"views": list(range(25))}, platform="max"), later(2), CADENCE)
+    clean_data = clean.metrics[Metric.VIEWS]
+    clean_grid = clean_data.grids[hour]
+    assert not clean_grid.negative.any()
+    clean_mask = minor_view_jitter(clean_data, clean_grid)
+    assert clean_mask.shape == clean_grid.negative.shape and not clean_mask.any()

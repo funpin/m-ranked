@@ -33,6 +33,12 @@ GAP_FACTOR = 3.0
 RESET_FRACTION = 0.2
 RESET_MIN_DROP = 10
 
+# Незначительное единичное колебание счётчика просмотров между опросами реплик
+# (до 10 просмотров или 2 % от предыдущего значения) допускается в ячейках
+# сетки с неотрицательным итоговым приростом.
+MINOR_VIEW_JITTER_ABS: float = 10.0
+MINOR_VIEW_JITTER_REL: float = 0.02
+
 # Накопленный счётчик не убывает. Промежуток без замеров с равными краями —
 # доказанное плато: внутри него прироста нет, и он пригоден как обычный
 # участок. До 07.10.2026 сборщик хранил только изменения, и простой клипа
@@ -741,12 +747,11 @@ def _grid(scale: timedelta, ages: np.ndarray, values: np.ndarray, gap: np.ndarra
     # котором лежит её начало, до последнего, начавшегося раньше её конца;
     # префиксные суммы отвечают «есть ли среди них плохой» без цикла.
     last_segment = ages.size - 2
-    start = np.clip(np.searchsorted(ages, edges[:-1], side="right") - 1, 0, last_segment)
-    stop = np.clip(np.searchsorted(ages, edges[1:], side="left"), 1, last_segment + 1)
+    bounds = _segment_bounds(ages, edges)
+    start, stop = bounds
 
     def touched(bad: np.ndarray) -> np.ndarray:
-        prefix = np.concatenate(([0], np.cumsum(bad)))
-        return prefix[stop] - prefix[start] > 0
+        return _touched_cells(ages, edges, bad, bounds)
 
     in_gap = touched(gap)
     usable = ~(in_gap | touched(reset))
@@ -763,6 +768,42 @@ def _grid(scale: timedelta, ages: np.ndarray, values: np.ndarray, gap: np.ndarra
     quiet_lower = np.where(usable, rates, np.where(bounded, np.maximum(inner, 0.0) / width, np.nan))
     return Grid(scale, _frozen(edges), _frozen(cumulative), _frozen(rates), _frozen(usable),
                 _frozen(in_gap), _frozen(touched(negative)), _frozen(quiet_upper), _frozen(quiet_lower))
+
+
+def _segment_bounds(ages: np.ndarray, edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    last_segment = ages.size - 2
+    start = np.clip(np.searchsorted(ages, edges[:-1], side="right") - 1, 0, last_segment)
+    stop = np.clip(np.searchsorted(ages, edges[1:], side="left"), 1, last_segment + 1)
+    return start, stop
+
+
+def _touched_cells(
+    ages: np.ndarray,
+    edges: np.ndarray,
+    bad: np.ndarray,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    start, stop = _segment_bounds(ages, edges) if bounds is None else bounds
+    prefix = np.concatenate(([0], np.cumsum(bad)))
+    return prefix[stop] - prefix[start] > 0
+
+
+def minor_view_jitter(data: MetricSeries, grid: Grid) -> np.ndarray:
+    """Маска ячеек сетки просмотров, где отрицательные дельты — лишь мелкий шум реплик."""
+    if (
+        data.metric is not Metric.VIEWS
+        or data.source_counter
+        or not grid.negative.size
+        or data.ages.size < 2
+        or not grid.negative.any()
+    ):
+        return _frozen(np.zeros(grid.negative.shape, dtype=bool))
+    deltas = np.diff(data.values)
+    major = (deltas < 0) & (
+        (-deltas) > np.maximum(MINOR_VIEW_JITTER_ABS, MINOR_VIEW_JITTER_REL * data.values[:-1])
+    )
+    touched_major = _touched_cells(data.ages, grid.edges, major)
+    return _frozen(grid.negative & ~touched_major & (grid.rates >= 0))
 
 
 def _frozen(array: np.ndarray) -> np.ndarray:
