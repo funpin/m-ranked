@@ -136,7 +136,7 @@ def test_nightly_job_writes_reach_findings_with_the_others():
         write_view_discounts=lambda discounts: written.update(discounts=discounts),
         write_account_reaction_discounts=lambda discounts: written.update(reaction_discounts=discounts))
     run_findings(store, date(2026, 10, 8))
-    assert written["version"] == "account-findings-v8"
+    assert written["version"] == "account-findings-v9"
     (finding,) = [item for item in written["found"] if item.kind == "level3_share"]
     assert finding.account_id == UUID(int=1) and finding.metrics["summary"]
 

@@ -69,7 +69,7 @@ from .audience_rhythm import account_rhythm
 from .series import NOT_AUDIENCE_TYPES
 from .tail_ledger import MOSCOW, Point, TailLedger
 
-METHOD_VERSION = "account-findings-v8"
+METHOD_VERSION = "account-findings-v9"
 WINDOW_DAYS = 30
 STATUS_LABELS = {1: "необычный", 2: "устойчиво необычный"}
 MECHANICAL_ACCOUNT_FINDINGS: frozenset[str] = frozenset({
