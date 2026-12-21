@@ -28,6 +28,11 @@ type OperationText = { section: SectionId; title: string; text: string; example?
 
 /** Пример в запросе: `{uuid}` и подобное подставляется вместо параметров пути. */
 export const OPERATION_TEXT: Record<string, OperationText> = {
+  getOverviewActivity: {
+    section: "overview", title: "Активность по площадкам",
+    text: "Прирост просмотров и реакций за 7 или 30 суток по всем отслеживаемым публикациям, включая вышедшие раньше. Число постов учитывает только новые публикации. Каналы Telegram одного вуза суммируются.",
+    example: "/api/v1/overview/activity?period=7d",
+  },
   getOverview: {
     section: "overview", title: "Обзор вузов",
     text: "Данные страницы /review: карточки вузов с приростом просмотров, реакций, комментариев и репостов за период и медианами по публикациям. Постранично, с курсором.",

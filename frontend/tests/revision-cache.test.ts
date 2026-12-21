@@ -36,7 +36,7 @@ test("public cache keys include full canonical query, origin, domain and revisio
   for (const path of [
     `accounts/${uuid}`, `accounts/${uuid}/publications?limit=100`,
     `publications/${uuid}`, `publications/${uuid}/history?limit=3000`,
-    "findings/anomalous?period=7d", "compare/dashboard?period=30d",
+    "findings/anomalous?period=7d", "compare/dashboard?period=30d", "overview/activity?period=7d",
     "site/summary", "rating/forecast", "rating/forecast/months",
     "rating/own", "rating/own/months",
     "sitemap", "sitemap/publications/0",

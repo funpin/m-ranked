@@ -54,7 +54,7 @@ def test_other_endpoints_requests():
     def handler(request):
         name = {
             "/api/v1/findings/anomalous": "anomalous.json",
-            "/api/v1/compare/dashboard": "dashboard.json",
+            "/api/v1/overview/activity": "dashboard.json",
             "/api/v1/rating/forecast": "forecast.json",
         }[request.url.path]
         return httpx.Response(200, json=fixture(name))

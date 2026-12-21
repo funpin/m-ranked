@@ -1,5 +1,5 @@
 {
-  "sourceSha256": "793bfa9ad4b28b2bdf95e475222c3e9612cca37baf9ae23d1112e8bf0a2ed24d",
+  "sourceSha256": "63911b24fab2e0a713836c62526d536d73a8548278cb7c909bff640636b3c777",
   "version": "1.0.0",
   "operations": [
     {
@@ -20,6 +20,47 @@
         {
           "name": "representationVersion",
           "type": "string"
+        }
+      ]
+    },
+    {
+      "operationId": "getOverviewActivity",
+      "path": "/api/v1/overview/activity",
+      "summary": "Read period growth across tracked publications by institution and platform",
+      "parameters": [
+        {
+          "name": "period",
+          "in": "query",
+          "required": false,
+          "type": "string",
+          "enum": [
+            "7d",
+            "30d"
+          ],
+          "default": "7d"
+        }
+      ],
+      "response": "OverviewActivity",
+      "fields": [
+        {
+          "name": "period",
+          "type": "string"
+        },
+        {
+          "name": "datasetRevision",
+          "type": "integer"
+        },
+        {
+          "name": "asOf",
+          "type": "date-time"
+        },
+        {
+          "name": "institutions",
+          "type": "object[]"
+        },
+        {
+          "name": "stats",
+          "type": "object[]"
         }
       ]
     },

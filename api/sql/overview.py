@@ -12,6 +12,117 @@ search_path, планировщик не может её заинлайнить,
 """
 from __future__ import annotations
 
+# Компактная сводка для бота. Правая граница — момент расчёта витрины,
+# а не более свежая ревизия API. Витрина меняется одной транзакцией.
+# Один вуз может иметь несколько каналов Telegram. Остальные площадки
+# уже сведены по вузу и не должны умножаться на число его аккаунтов.
+ACTIVITY = """
+WITH metrics AS MATERIALIZED (
+    SELECT * FROM analytics.overview_card_metrics
+     WHERE period = %(period)s AND scope_platform <> 'all'
+), bounds AS (
+    SELECT max(computed_as_of) AS finish,
+           max(computed_as_of) - make_interval(days => %(days)s) AS start_at
+      FROM metrics
+), growth AS (
+    SELECT CASE WHEN m.scope_platform = 'telegram' THEN a.institution_id
+                ELSE m.entity_id END AS institution_id,
+           m.scope_platform AS platform,
+           sum(m.total_views)::bigint AS views, sum(m.total_reactions)::bigint AS reactions,
+           sum(m.previous_total_views)::bigint AS previous_views,
+           sum(m.previous_total_reactions)::bigint AS previous_reactions
+      FROM metrics m
+      LEFT JOIN catalog.visible_platform_account a
+        ON m.scope_platform = 'telegram' AND a.id = m.entity_id AND a.platform = 'telegram'
+     GROUP BY 1, 2
+), fresh AS (
+    SELECT a.institution_id, a.platform::text AS platform, count(*)::integer AS posts
+      FROM bounds b
+      JOIN ingest.visible_publication p ON p.published_at > b.start_at AND p.published_at <= b.finish
+       AND p.created_at <= b.finish
+      JOIN catalog.visible_platform_account a ON a.id = p.primary_account_id AND a.enabled
+     GROUP BY 1, 2
+), platforms AS (
+    SELECT * FROM growth FULL JOIN fresh USING (institution_id, platform)
+)
+SELECT i.id, alias.legacy_id, i.canonical_name, i.short_name, b.finish,
+       p.platform, coalesce(p.posts, 0) AS posts, p.views, p.reactions,
+       p.previous_views, p.previous_reactions
+  FROM catalog.visible_institution i
+  JOIN catalog.legacy_entity_alias alias ON alias.target_uuid = i.id AND alias.entity_type = 'institutions'
+ CROSS JOIN bounds b
+  LEFT JOIN platforms p ON p.institution_id = i.id
+ ORDER BY i.id, p.platform
+"""
+
+# Оценка для штриховки не влияет на сумму и место. В анализе хранится
+# вычет за всю жизнь поста. Для окна берём только ту часть, которая не
+# могла прийтись на просмотры до начала или после конца окна. Две границы
+# читаются только у постов с вычетом, по ключу поста и месяцу публикации.
+ACTIVITY_WAVES = """
+WITH bounds AS (
+    SELECT %(finish)s::timestamptz AS finish,
+           %(finish)s::timestamptz - make_interval(days => %(days)s) AS start_at
+), discounted AS MATERIALIZED (
+    SELECT s.publication_id, s.published_at, l.institution_id, l.platform::text AS platform,
+           l.views_count, l.observed_at,
+           CASE WHEN coalesce(r.effective_level, s.level, 0) >= 2
+                THEN s.discounted_views_full ELSE s.discounted_views END AS amount
+      FROM bounds b
+      JOIN analytics.post_anomaly_state s ON s.discounted_views_full IS NOT NULL
+       AND s.published_at <= b.finish
+      JOIN analytics.publication_latest l ON l.publication_id = s.publication_id
+       AND l.observed_at > b.start_at AND NOT l.synthetic AND l.quality <> 'invalid'
+       AND l.views_count IS NOT NULL AND l.views_quality NOT IN ('invalid','suspected_reset')
+      LEFT JOIN analytics.post_anomaly_context_recheck r ON r.publication_id = s.publication_id
+       AND r.source_analyzed_at = s.analyzed_at AND r.source_level = s.level
+       AND s.review_status = 'unreviewed'
+), points AS (
+    SELECT d.publication_id, at_open, snapshot.views_count
+      FROM discounted d CROSS JOIN bounds b
+     CROSS JOIN LATERAL (VALUES (true, b.start_at), (false, b.finish)) edge(at_open, moment)
+     CROSS JOIN LATERAL (
+         (SELECT s.observed_at, s.id, s.views_count,
+                 s.views_quality NOT IN ('invalid','suspected_reset') AS usable
+            FROM ingest.publication_metric_snapshot s
+           WHERE s.publication_id = d.publication_id
+             AND s.published_month = date_trunc('month', d.published_at AT TIME ZONE 'UTC')::date
+             AND s.observed_at <= edge.moment AND NOT s.synthetic AND s.quality <> 'invalid'
+           ORDER BY s.observed_at DESC, s.id DESC LIMIT 1)
+         UNION ALL
+         -- Как packed_last_valid_at (0070), но без распаковки остальных
+         -- счётчиков, словарей и реакций. Коды 5 и 6 — сброс и ошибка (0059).
+         SELECT h.observed_at[p.i], h.snapshot_id[p.i], h.views_count[p.i],
+                ((h.codes[p.i] >> 3) & 7) NOT IN (5, 6)
+           FROM ingest.publication_metric_history h
+          CROSS JOIN LATERAL (
+              SELECT max(u.ord)::integer AS i
+                FROM unnest(h.observed_at, h.codes) WITH ORDINALITY AS u(t, code, ord)
+               WHERE u.t <= edge.moment AND (u.code >> 16) & 1 = 0 AND u.code & 7 <> 6
+          ) p
+          WHERE h.publication_id = d.publication_id AND h.first_observed_at <= edge.moment
+            AND p.i IS NOT NULL
+         ORDER BY observed_at DESC, id DESC LIMIT 1
+     ) snapshot
+     WHERE d.amount > 0 AND snapshot.usable
+       AND ((at_open AND d.published_at <= b.start_at) OR (NOT at_open AND d.observed_at > b.finish))
+), counters AS (
+    SELECT publication_id, max(views_count) FILTER (WHERE at_open) AS opening,
+           max(views_count) FILTER (WHERE NOT at_open) AS closing
+      FROM points GROUP BY 1
+)
+SELECT d.institution_id, d.platform,
+       sum(greatest(0, least(d.amount, d.views_count)
+           - CASE WHEN d.published_at > b.start_at THEN 0 ELSE c.opening END
+           - CASE WHEN d.observed_at <= b.finish THEN 0
+                  WHEN c.closing IS NOT NULL THEN greatest(0, d.views_count - c.closing) END
+       ))::bigint AS waves
+  FROM discounted d CROSS JOIN bounds b
+  LEFT JOIN counters c USING (publication_id)
+ WHERE d.amount > 0
+ GROUP BY 1, 2
+"""
+
 OVERVIEW = """
 WITH params AS (
     SELECT CAST(%(as_of)s AS timestamptz) AS as_of,

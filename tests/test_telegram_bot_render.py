@@ -38,7 +38,7 @@ from telegram_bot.words import TopQuery
 
 FIXTURES = Path(__file__).parent / "fixtures" / "telegram_bot"
 OUR_ID = 4
-LABEL = "10–16 окт"
+LABEL = "9 окт 15:00 – 16 окт 15:00 мск"
 
 
 def fixture(name: str) -> dict:
@@ -392,9 +392,9 @@ def test_keyboard_carries_author():
 def test_period_label():
     as_of = datetime(2026, 10, 16, 12, 0, tzinfo=timezone.utc)
     assert period_label("1d", as_of) == "сутки до 16 окт"
-    assert period_label("7d", as_of) == "10–16 окт"
-    assert period_label("30d", as_of) == "17 сен – 16 окт"
-    assert period_label("7d", datetime(2026, 5, 3, 12, 0, tzinfo=timezone.utc)) == "27 апр – 3 мая"
+    assert period_label("7d", as_of) == "9 окт 15:00 – 16 окт 15:00 мск"
+    assert period_label("30d", as_of) == "16 сен 15:00 – 16 окт 15:00 мск"
+    assert period_label("7d", datetime(2026, 5, 3, 12, 0, tzinfo=timezone.utc)) == "26 апр 15:00 – 3 мая 15:00 мск"
     # Дата берётся по Москве: в 22:00 UTC там уже следующий день.
     assert period_label("1d", datetime(2026, 10, 16, 22, 0, tzinfo=timezone.utc)) == "сутки до 17 окт"
 
@@ -406,6 +406,17 @@ def test_our_week_stats_maps_legacy_to_institution():
         "vk": {"posts": 8, "views": 15000, "reactions": 900},
     }
     assert our_week_stats(fixture("dashboard.json"), 999) == {}
+
+
+def test_missing_growth_is_distinct_from_a_measured_zero():
+    body = {"institutions": [{"legacyId": 4, "institutionId": "a"}], "stats": [
+        {"institutionId": "a", "platform": "vk", "posts": 1, "viewsTotal": None, "reactionsTotal": None},
+        {"institutionId": "a", "platform": "max", "posts": 0, "viewsTotal": 0, "reactionsTotal": None},
+    ]}
+    text = text_of(render_week(our_week_stats(body, 4), None, None, 4))
+    assert f'{icon("vk")} <b>—</b> просм.' in text
+    assert f'{icon("max")} <b>0</b> просм.' in text
+    assert "<b>Всего: 0</b> просм." in text and "0 реакций" not in text
 
 
 CURRENT = {"telegram": {"posts": 20, "views": 112000, "reactions": 3400},
@@ -489,7 +500,7 @@ def test_digest_bands_in_order():
     messages = render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID)
     assert len(messages) == 3
     text = text_of(messages)
-    assert text.startswith("<b>Дайджест · 10–16 окт</b>")  # имя не передано — без него
+    assert text.startswith("<b>Дайджест · 9 окт 15:00 – 16 окт 15:00 мск</b>")  # имя не передано — без него
     positions = [text.index(b) for b in BANDS]
     assert positions == sorted(positions)
     # 1-е сообщение без обложки: шапка + НЕДЕЛЯ + ПРОГНОЗ
@@ -529,7 +540,7 @@ def test_digest_with_cover_starts_with_caption_header():
     messages = render_digest(ours, others, CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID,
                              cover=cover_data(), views_chart=b"png")
     assert len(messages) == 5
-    assert messages[0] == Message("<b>Дайджест · Дельта · 10–16 окт</b>")  # картинку рисует вызывающий
+    assert messages[0] == Message("<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>")  # картинку рисует вызывающий
     assert messages[1].text.startswith(BANDS[0]) and BANDS[1] in messages[1].text
     assert messages[2].text.startswith(BANDS[2])
     assert messages[3] == Message(
@@ -554,18 +565,18 @@ def test_digest_with_cover_starts_with_caption_header():
 def test_digest_text_only_header_names_the_institution():
     ours, others = digest_args()
     named = render_digest(ours, others, CURRENT, PREVIOUS, None, OUR_ID, name="Дельта <&>")
-    assert named[0].text.startswith("<b>Дайджест · Дельта &lt;&amp;&gt; · 10–16 окт</b>\n")
+    assert named[0].text.startswith("<b>Дайджест · Дельта &lt;&amp;&gt; · 9 окт 15:00 – 16 окт 15:00 мск</b>\n")
     assert text_of(named).count("Дельта") == 1
     # С обложкой имя уже в подписи; тело не повторяет шапку, имя и просмотры по площадкам.
     covered = render_digest(ours, others, CURRENT, PREVIOUS, None, OUR_ID,
                             cover=cover_data(), name="Дельта")
-    assert covered[0] == Message("<b>Дайджест · Дельта · 10–16 окт</b>")
+    assert covered[0] == Message("<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>")
     assert "Дайджест" not in text_of(covered[1:])
     assert "112,0 тыс." not in covered[1].text
     assert covered[2:] == named[1:]
     # Нет ни имени, ни недели — прежний заголовок.
     assert render_digest(ours, others, CURRENT, None, None, OUR_ID, name=None)[0].text \
-        .startswith("<b>Дайджест · 10–16 окт</b>")
+        .startswith("<b>Дайджест · 9 окт 15:00 – 16 окт 15:00 мск</b>")
 
 
 def test_week_with_cover_omits_duplicate_platform_views_but_keeps_total():
@@ -581,7 +592,7 @@ def test_week_with_cover_omits_duplicate_platform_views_but_keeps_total():
 def test_week_with_cover_starts_with_caption_header():
     messages = render_week(CURRENT, PREVIOUS, fixture("forecast.json"), OUR_ID,
                            cover=cover_data(), label=LABEL)
-    assert messages[0] == Message("<b>Неделя к неделе · Дельта · 10–16 окт</b>")
+    assert messages[0] == Message("<b>Неделя к неделе · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>")
     rest = text_of(messages[1:])
     assert "Неделя к неделе" not in rest
     assert rest.startswith(band("band_week", "НЕДЕЛЯ")) and "20 постов (+100 %)" in rest
@@ -604,7 +615,7 @@ def test_caption_fits_telegram_limit(name):
     ]
     for caption in captions:
         assert utf16(caption) <= CAPTION_LIMIT
-        assert caption.startswith("<b>") and caption.endswith(" · 10–16 окт</b>")
+        assert caption.startswith("<b>") and caption.endswith(" · 9 окт 15:00 – 16 окт 15:00 мск</b>")
         assert caption.count("<b>") == 1                  # имя экранировано
     if name == "Я" * 300:
         assert name in captions[0]                        # влезает — не режем
@@ -793,5 +804,5 @@ def test_views_callback_roundtrip_and_keyboard():
     assert [b["text"] for b in kb[1]] == ["✅ Неделя", "⬜ Месяц"]
     assert kb[0][1]["callback_data"] == "v|p|w|42"
     assert kb[1][1]["callback_data"] == "v|t|m|42"
-    assert views_caption("top5", "10–16 окт") == "<b>Топ-5 вузов по просмотрам · 10–16 окт</b>"
+    assert views_caption("top5", "9 окт 15:00 – 16 окт 15:00 мск") == "<b>Топ-5 вузов по просмотрам · 9 окт 15:00 – 16 окт 15:00 мск</b>"
     assert views_caption("peers", None) == "<b>Соседи по просмотрам</b>"
