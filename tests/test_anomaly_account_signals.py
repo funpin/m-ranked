@@ -1,8 +1,11 @@
 """Находки этапа 4: организованный отклик, причины продвижения, связь реакций с просмотрами, волны."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
+
+import pytest
 
 from anomaly_analysis.v2.account_findings import LedgerPost, SynchronyEvent, findings, summary, with_texts
 from anomaly_analysis.v2.reach_findings import (
@@ -46,6 +49,7 @@ def test_live_burst_and_staircase_are_reasons():
     assert promotion_reasons(post(1, 0, burst=("coupled", 0.9, 900, 0.1))) == {"live_burst"}
     assert promotion_reasons(post(1, 1, burst=("intermediate", 0.3, 900, 1.0))) == {"live_burst"}
     assert promotion_reasons(post(1, 2, days=STAIR)) == {"staircase"}
+    assert not promotion_reasons(post(1, 2, days=STAIR, burst=("decoupled", 0.05, 3000, 9.0)))
 
 
 def test_video_is_not_judged():
@@ -83,6 +87,87 @@ def test_a_very_high_response_is_not_promotion():
 
 def _audience_hours():
     return tuple(100 if 6 <= hour <= 20 else 5 for hour in range(24)), tuple([0] * 24)
+
+
+_STAIRS = (4000, 3200, 2400, 1600, 500, 180)
+_ORDINARY = (2500, 1600, 1200, 800, 250, 90)
+
+
+def _stairs(account, index, gains=_STAIRS, *, v24=8000, hour=9, offset=0):
+    published = BASE.replace(hour=hour) + timedelta(days=offset)
+    days = tuple(((published.date() + timedelta(days=i)).isoformat(), v, v // 200, v // 12)
+                 for i, v in enumerate(gains, 1))
+    item = post(account, index, v24 + sum(gains[:2]), 100, days=days, hours=_audience_hours())
+    points = {**item.ledger.marks, "h24": Point(DAY, v24, 80)}
+    return replace(item, published_at=published, ledger=replace(item.ledger, marks=points))
+
+
+def _stair_findings(target, peers, as_of=TODAY):
+    subs = {item.account_id: 10000 if item.account_id.int == 1 else 100000 for item in target + peers}
+    return [f for f in promotion_findings(target + peers, as_of, subs) if f.account_id.int == 1]
+
+
+def test_staircase_requires_excess_over_other_accounts_on_the_same_days():
+    target = [_stairs(1, i) for i in range(15)]
+    peers = [_stairs(a, 0, _ORDINARY) for a in range(2, 12)]
+    # Та же форма и ночные паузы на всей площадке. Масштаб V24 учитывается.
+    assert not _stair_findings(target, [_stairs(a, 0) for a in range(2, 12)])
+    assert not _stair_findings(target, [_stairs(a, 0, tuple(v // 2 for v in _STAIRS), v24=4000)
+                                        for a in range(2, 12)])
+    # Один активный сосед не перевешивает остальных. Сам аккаунт не входит в десятку.
+    assert not _stair_findings(target, peers[:-1])
+    (finding,) = _stair_findings(target, peers + [_stairs(2, i) for i in range(1, 41)])
+    assert finding.status == 1 and finding.metrics["reasons"]["staircase"] == 15
+    assert set(finding.members) == {p.publication_id for p in target}
+    for changed in (dict(offset=1), dict(hour=14), dict(v24=2000)):
+        assert not _stair_findings(target, peers[:-1] + [_stairs(11, 0, _ORDINARY, **changed)])
+
+
+def test_staircase_can_continue_until_a_late_stop():
+    peers = [_stairs(a, 0, _ORDINARY) for a in range(2, 12)]
+    for ending in ((240,), (1450, 700, 200), (1500, 1400, 1100, 120)):
+        target = [_stairs(1, i, _STAIRS[:4] + ending) for i in range(15)]
+        assert _stair_findings(target, peers)[0].metrics["reasons"]["staircase"] == 15
+
+
+@pytest.mark.parametrize("gains", [
+    _STAIRS[:4],                                   # остановку ещё не наблюдали
+    (4000, 3200, 2400, 1600, 1300, 1100),        # обычное замедление
+    (4000, 3200, 2400, 1100, 100),               # только два дня с превышением
+    (4000, 2600, 2000, 1400, 100),               # нет двукратного пика
+    (4000, 3200, 2400, 1600, 2500, 100),         # новая волна перед обрывом
+    (4000, 3200, 2400, 1600, 1500, 1400, 1100, 900, 50),  # остановка только на D+9
+])
+def test_staircase_does_not_infer_a_stop_or_excess(gains):
+    target = [_stairs(1, i, gains) for i in range(15)]
+    assert not _stair_findings(target, [_stairs(a, 0, _ORDINARY) for a in range(2, 12)])
+
+
+def test_staircase_abstains_on_missing_coverage_unknown_clock_and_no_live_response():
+    target = [_stairs(1, i) for i in range(15)]
+    peers = [_stairs(a, 0, _ORDINARY) for a in range(2, 12)]
+    # На начало 11-го известен лишь переходный день. На начало 12-го виден обрыв.
+    assert not _stair_findings(target, peers, date(2026, 10, 11))
+    assert _stair_findings(target, peers, date(2026, 10, 12))
+    days = target[0].ledger.days
+    for change in (
+        dict(marks=marks(15000, 100)), dict(hours=None),
+        dict(days=days[:4] + days[5:]), dict(days=days[1:]),
+        dict(days=tuple((d, v, 0, n) for d, v, _, n in days)),
+        dict(days=tuple((d, v, 1, n) for d, v, _, n in days)),
+        dict(days=tuple((d, v, r, v // 2 if i == 2 else n) for i, (d, v, r, n) in enumerate(days))),
+        dict(burst=("decoupled", 0.05, 3000, 9.0)),
+    ):
+        assert not _stair_findings([replace(p, ledger=replace(p.ledger, **change)) for p in target], peers)
+
+
+def test_weak_stairs_do_not_get_a_badge_alongside_independent_reasons():
+    target = [_stairs(1, i, _ORDINARY) for i in range(15)]
+    strong = [replace(p, promotion_kind="staircase") for p in target[:3]]
+    late = replace(target[3], ledger=replace(target[3].ledger, marks=marks(9000, 60, early=100)))
+    (finding,) = _stair_findings(strong + [late] + target[4:], [_stairs(a, 0, _ORDINARY) for a in range(2, 12)])
+    assert set(finding.members) == {p.publication_id for p in target[:4]}
+    assert finding.metrics["reasons"] == {"staircase": 3, "late_start": 1, "live_burst": 0}
 
 
 def _organized_account(*, comments=20, reactions=200):
