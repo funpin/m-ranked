@@ -246,7 +246,7 @@ def test_every_reach_kind_has_words_for_the_api():
 
 def test_findings_method_version_is_bumped():
     from anomaly_analysis.v2.account_findings import METHOD_VERSION
-    assert METHOD_VERSION == "account-findings-v8"
+    assert METHOD_VERSION == "account-findings-v9"
 
 
 def early(account, count=20, quick=(), platform="vk", publication_type="photo", views=60):

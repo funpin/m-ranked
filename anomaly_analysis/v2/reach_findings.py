@@ -15,10 +15,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from math import log1p, sqrt
-from statistics import quantiles
+from statistics import median, quantiles
 from typing import Any, Mapping, Sequence
 from uuid import UUID
 
+from . import vk_promotion as vk
 from .account_findings import WINDOW_DAYS, AccountFinding, LedgerPost, _halves_by_time
 from .audience_rhythm import account_rhythm, summed_views
 from .detectors.view_burst_response import MIN_SURPRISE
@@ -121,14 +122,17 @@ PROMOTION_MIN_DAYS = 2
 # Базовая линия суток жизни — медиана хотя бы пяти постов аккаунта.
 PROMOTION_MIN_BASE_POSTS = 5
 # Причины ADR-019: форма, которая одинакова у продвижения и рекомендаций. На одном посте
-# они мало что значат: лесенка встречается у 10 % постов обычного вуза. Находка — только
-# при охвате на подписчика выше 90 % площадки, обычном отклике и повторении на постах.
+# они мало что значат. Для лесенки по сводке дополнительно проверяем превышение
+# над ровесниками и остановку (research/vk-staircase-2026-12).
 PROMOTION_LATE_SHARE = 0.05
 PROMOTION_LATE_MIN_VIEWS = 2_000
 PROMOTION_STAIR_DAYS = 4
 PROMOTION_STAIR_MIN_VIEWS = 150
-PROMOTION_STAIR_DECAY = (0.35, 1.05)
+PROMOTION_STAIR_DECAY = vk.DAY_RATIO_RANGE
 PROMOTION_STAIR_NIGHT = 0.20
+STAIR_MIN_PEERS = 10
+STAIR_HOUR_SPLIT = 14
+STAIR_VIEWS_SPLIT = 3_000
 PROMOTION_REASON_MIN_POSTS = 15
 PROMOTION_REASON_SHARE = 0.15
 PROMOTION_MAX_RESPONSE = 2.0
@@ -337,9 +341,16 @@ def _post_day_index(post: LedgerPost, day: str) -> int:
     return (date.fromisoformat(day) - post.published_at.astimezone(MOSCOW).date()).days
 
 
-def _day_stats(
-    items: Sequence[LedgerPost],
-) -> tuple[dict[int, list[int]], dict[int, list[int]], dict[int, list[float]], dict[int, int], dict[int, float]]:
+@dataclass(slots=True)
+class _DayStats:
+    counts: dict[int, int]
+    share_counts: dict[int, int]
+    shares: dict[int, float]
+    base: dict[int, int]
+    response: dict[int, float]
+
+
+def _day_stats(items: Sequence[LedgerPost]) -> _DayStats:
     views_by_k: dict[int, list[int]] = {}
     totals: dict[int, list[int]] = {}
     shares_by_k: dict[int, list[float]] = {}
@@ -356,28 +367,32 @@ def _day_stats(
     base = {k: sorted(values)[len(values) // 2] for k, values in views_by_k.items()
             if len(values) >= PROMOTION_MIN_BASE_POSTS}
     response = {k: pair[1] / pair[0] for k, pair in totals.items() if pair[0] > 0}
-    return views_by_k, totals, shares_by_k, base, response
+    # Медианы нужны для всех остальных аккаунтов. Считаем один раз и освобождаем ряды.
+    return _DayStats(
+        {k: len(v) for k, v in views_by_k.items()},
+        {k: len(v) for k, v in shares_by_k.items()},
+        {k: sorted(v)[len(v) // 2] for k, v in shares_by_k.items()},
+        base, response,
+    )
 
 
 def _platform_day_baselines(
-    stats_by_account: Mapping[UUID, tuple[dict[int, list[int]], dict[int, list[int]], dict[int, list[float]], dict[int, int], dict[int, float]]],
+    stats_by_account: Mapping[UUID, _DayStats],
     target: UUID,
 ) -> tuple[dict[int, float], dict[int, float]]:
     medians_by_k: dict[int, list[float]] = {}
     counts_by_k: dict[int, int] = {}
     resp_counts_by_k: dict[int, int] = {}
     resp_by_k: dict[int, list[float]] = {}
-    for account, (views_by_k, totals, shares_by_k, _, _) in stats_by_account.items():
+    for account, stats in stats_by_account.items():
         if account == target:
             continue
-        for k, values in shares_by_k.items():
-            counts_by_k[k] = counts_by_k.get(k, 0) + len(values)
-            ordered = sorted(values)
-            medians_by_k.setdefault(k, []).append(ordered[len(ordered) // 2])
-        for k, pair in totals.items():
-            if pair[0] > 0:
-                resp_counts_by_k[k] = resp_counts_by_k.get(k, 0) + len(views_by_k.get(k, ()))
-                resp_by_k.setdefault(k, []).append(pair[1] / pair[0])
+        for k, value in stats.shares.items():
+            counts_by_k[k] = counts_by_k.get(k, 0) + stats.share_counts[k]
+            medians_by_k.setdefault(k, []).append(value)
+        for k, value in stats.response.items():
+            resp_counts_by_k[k] = resp_counts_by_k.get(k, 0) + stats.counts[k]
+            resp_by_k.setdefault(k, []).append(value)
     platform_share = {
         k: float(sorted(values)[len(values) // 2])
         for k, values in medians_by_k.items()
@@ -398,15 +413,18 @@ def _promotion_days(
     *,
     platform_share: Mapping[int, float] | None = None,
     platform_response: Mapping[int, float] | None = None,
+    stats: _DayStats | None = None,
 ) -> dict[UUID, list[tuple[int, str, int, int, float, float]]]:
     """Сутки постов аккаунта, похожие на продвижение: (k, дата, просмотры, реакции, превышение,
     ожидаемые реакции при отклике аккаунта или площадки)."""
-    _, _, _, own_base, own_response = _day_stats(items)
+    stats = stats or _day_stats(items)
+    own_base, own_response = stats.base, stats.response
     response: dict[int, float] = {}
     if platform_response:
         response.update({k: float(value) for k, value in platform_response.items()})
     response.update(own_response)
     night_limit = _promotion_night_limit(items)
+    assert night_limit is not None
     found: dict[UUID, list[tuple[int, str, int, int, float, float]]] = {}
     for post in items:
         early_views = post.ledger.early.views if post.ledger.early is not None and post.ledger.early.views > 0 else 0
@@ -437,11 +455,14 @@ def _promotion_days(
     return found
 
 
-def _promotion_night_limit(items: Sequence[LedgerPost], base_share: float = PROMOTION_NIGHT_SHARE) -> float:
-    views = summed_views(post.ledger for post in items)
+def _promotion_night_limit(items: Sequence[LedgerPost], base_share: float = PROMOTION_NIGHT_SHARE,
+                           *, require_clock: bool = False) -> float | None:
     rhythm = account_rhythm(post.ledger for post in items)
-    if rhythm is None or not rhythm.clock_known or rhythm.offset_hours <= 1 or not sum(views):
+    if rhythm is None or not rhythm.clock_known:
+        return None if require_clock else base_share
+    if rhythm.offset_hours <= 1:
         return base_share
+    views = summed_views(post.ledger for post in items)
     share = sum(views[hour] for hour in MSK_NIGHT_UTC_HOURS) / sum(views)
     return base_share * max(1.0, share / PROMOTION_MSK_NIGHT_TYPICAL)
 
@@ -472,8 +493,8 @@ def _strong_run(run: list) -> bool:
             and excess[len(excess) // 2] >= PROMOTION_STRONG_EXCESS)
 
 
-def promotion_reasons(post: LedgerPost, *, stair_night_limit: float = PROMOTION_STAIR_NIGHT) -> frozenset[str]:
-    """Почему пост похож на продвижение или рекомендации: необычная форма при живых реакциях (ADR-019)."""
+def promotion_reasons(post: LedgerPost, *, stair_night_limit: float | None = PROMOTION_STAIR_NIGHT) -> frozenset[str]:
+    """Кандидаты ADR-019. Для лесенки сводки ещё нужно сравнение с другими аккаунтами."""
     if post.platform not in PROMOTION_PLATFORMS or post.publication_type in EARLY_EXCLUDED_TYPES or post.is_repost:
         return frozenset()
     ledger, reasons = post.ledger, set()
@@ -485,7 +506,7 @@ def promotion_reasons(post: LedgerPost, *, stair_night_limit: float = PROMOTION_
         reasons.add("late_start")
     if ledger.burst is not None and not decoupled:
         reasons.add("live_burst")
-    if _staircase(ledger.days, night_limit=stair_night_limit):
+    if not decoupled and stair_night_limit is not None and _staircase(ledger.days, night_limit=stair_night_limit):
         reasons.add("staircase")
     return frozenset(reasons)
 
@@ -512,6 +533,91 @@ def _staircase(days: Sequence[tuple[str, int, int, int]], *, night_limit: float 
     return declines >= len(views) - 2 and nights[len(nights) // 2] <= night_limit
 
 
+_StairKey = tuple[date, bool, bool]
+_StairPeers = dict[_StairKey, dict[UUID, tuple[float, ...]]]
+
+
+def _stair_key(post: LedgerPost, computed_for: date) -> _StairKey | None:
+    """Один день публикации, часть дня и масштаб первых суток. Пропуски не заполняем."""
+    days = post.ledger.days
+    mark = post.ledger.marks.get("h24")
+    if (post.platform not in PROMOTION_PLATFORMS or post.is_repost
+            or post.publication_type in EARLY_EXCLUDED_TYPES or not mark or mark.views <= 0
+            or len(days) < PROMOTION_STAIR_DAYS):
+        return None
+    local = post.published_at.astimezone(MOSCOW)
+    last = local.date() + timedelta(days=PROMOTION_STAIR_DAYS)
+    # Реестр содержит только полные сутки после дня публикации в порядке дат.
+    if (last >= computed_for or days[PROMOTION_STAIR_DAYS - 1][0] != last.isoformat()
+            or (local + timedelta(seconds=mark.age)).date() > local.date() + timedelta(days=1)):
+        return None
+    return local.date(), local.hour >= STAIR_HOUR_SPLIT, mark.views >= STAIR_VIEWS_SPLIT
+
+
+def _stair_peers(by_account: Mapping[UUID, list[LedgerPost]], computed_for: date) -> _StairPeers:
+    """Сначала медиана внутри аккаунта. Серия из десятков постов получает один голос."""
+    peers: _StairPeers = {}
+    for account, items in by_account.items():
+        grouped: dict[_StairKey, list[tuple[float, ...]]] = {}
+        for post in items:
+            key = _stair_key(post, computed_for)
+            if key is not None:
+                # D+1 частично перекрывается с первыми 24 часами.
+                v24 = post.ledger.marks["h24"].views
+                gains = tuple(item[1] / v24 for item in post.ledger.days[1:PROMOTION_STAIR_DAYS])
+                grouped.setdefault(key, []).append(gains)
+        for key, gains_by_post in grouped.items():
+            peers.setdefault(key, {})[account] = tuple(median(day) for day in zip(*gains_by_post))
+    return peers
+
+
+def _stair_stopped(post: LedgerPost, computed_for: date, night_limit: float) -> bool:
+    """Серия D+2…D+4 может продолжиться. Остановка за один или два дня, без разрывов."""
+    days = post.ledger.days[:vk.MAX_STAIR_DAY_INDEX]
+    for i in range(PROMOTION_STAIR_DAYS, len(days)):
+        last = days[i - 1][1]
+        day, views, _, night = days[i]
+        if date.fromisoformat(day) >= computed_for or _post_day_index(post, day) != i + 1:
+            break
+        if views <= vk.STOP_RATIO * last:
+            return True
+        if views <= vk.STOP_TRANSITION_RATIO * last and i + 1 < len(days):
+            following, gain, _, _ = days[i + 1]
+            if (date.fromisoformat(following) < computed_for and _post_day_index(post, following) == i + 2
+                    and gain <= vk.STOP_RATIO * last):
+                return True
+        if (views < vk.MIN_DAY_VIEWS or night > night_limit * views
+                or not vk.DAY_RATIO_RANGE[0] <= views / last <= vk.DAY_RATIO_RANGE[1]):
+            break
+    return False
+
+
+def _confirmed_stair(post: LedgerPost, peers: _StairPeers, computed_for: date, night_limit: float) -> bool:
+    key = _stair_key(post, computed_for)
+    if key is None:
+        return False
+    run = post.ledger.days[1:PROMOTION_STAIR_DAYS]
+    if any(v < vk.MIN_DAY_VIEWS or n > night_limit * v for _, v, _, n in run):
+        return False
+    if any(not vk.DAY_RATIO_RANGE[0] <= b[1] / a[1] <= vk.DAY_RATIO_RANGE[1] for a, b in zip(run, run[1:])):
+        return False
+    early = post.ledger.marks["h24"]
+    erv = early.reactions / early.views if early.views >= 50 and early.reactions >= 3 else vk.DEFAULT_VK_ERV
+    total = sum(day[1] for day in run)
+    if total < vk.MIN_TOTAL_LATE_VIEWS or not vk._has_live_reactions(total, sum(day[2] for day in run), erv):
+        return False
+    others = [gains for account, gains in peers.get(key, {}).items() if account != post.account_id]
+    if len(others) < STAIR_MIN_PEERS:
+        return False
+    peak = 0.0
+    for day, samples in zip(run, zip(*others)):
+        expected = early.views * median(samples)
+        if expected <= 0 or day[1] < vk.STOPPED_MIN_PLATFORM_EXCESS * expected:
+            return False
+        peak = max(peak, day[1] / expected)
+    return peak >= vk.STOPPED_PEAK_PLATFORM_EXCESS and _stair_stopped(post, computed_for, night_limit)
+
+
 def _reach_of(items: Sequence[LedgerPost], subscribers: int | None) -> float | None:
     if not subscribers:
         return None
@@ -525,7 +631,8 @@ def _median_response(items: Sequence[LedgerPost]) -> float | None:
     return values[len(values) // 2] if values else None
 
 
-def _reason_findings(by_account: dict[UUID, list[LedgerPost]], subscribers: Mapping[UUID, int]) -> dict[UUID, dict[str, Any]]:
+def _reason_findings(by_account: dict[UUID, list[LedgerPost]], subscribers: Mapping[UUID, int],
+                     computed_for: date) -> dict[UUID, dict[str, Any]]:
     """Аккаунты с охватом выше 90 % площадки, у которых необычная форма при живых реакциях повторяется."""
     reach = {account: value for account, items in by_account.items()
              if (value := _reach_of(items, subscribers.get(account))) is not None}
@@ -533,6 +640,7 @@ def _reason_findings(by_account: dict[UUID, list[LedgerPost]], subscribers: Mapp
     typical = sorted(response)[len(response) // 2] if response else 0.0
     platform_of = {account: by_account[account][0].platform for account in reach}
     found: dict[UUID, dict[str, Any]] = {}
+    peers = None
     for account, value in reach.items():
         items = by_account[account]
         cohort = _p90_without(reach, platform_of, account)
@@ -541,8 +649,17 @@ def _reason_findings(by_account: dict[UUID, list[LedgerPost]], subscribers: Mapp
             continue
         if own_response is None or own_response > PROMOTION_MAX_RESPONSE * typical:
             continue
-        stair_night = _promotion_night_limit(items, PROMOTION_STAIR_NIGHT)
-        reasons = {post.publication_id: promotion_reasons(post, stair_night_limit=stair_night) for post in items}
+        stair_night = _promotion_night_limit(items, PROMOTION_STAIR_NIGHT, require_clock=True)
+        reasons = {}
+        for post in items:
+            codes = promotion_reasons(post, stair_night_limit=stair_night)
+            # Постовой детектор уже проверил почасовой ряд по часам аудитории.
+            if "staircase" in codes and post.promotion_kind != "staircase":
+                if peers is None:
+                    peers = _stair_peers(by_account, computed_for)
+                if stair_night is None or not _confirmed_stair(post, peers, computed_for, stair_night):
+                    codes = codes - {"staircase"}
+            reasons[post.publication_id] = codes
         marked = [publication for publication, codes in reasons.items() if codes]
         if len(marked) < PROMOTION_REASON_SHARE * len(items):
             continue
@@ -560,8 +677,8 @@ def promotion_findings(posts: Sequence[LedgerPost], computed_for: date,
                        subscribers: Mapping[UUID, int] | None = None) -> list[AccountFinding]:
     """Посты ВК, похожие на продвижение: серия суток как у продвигаемой записи или повторяемая форма при высоком охвате."""
     start = computed_for - timedelta(days=WINDOW_DAYS)
-    by_account = {account: [post for post in items if post.platform in PROMOTION_PLATFORMS and post.ledger.days]
-                  for account, items in _own(posts, computed_for).items()}
+    vk_posts = _own([post for post in posts if post.platform in PROMOTION_PLATFORMS], computed_for)
+    by_account = {account: [post for post in items if post.ledger.days] for account, items in vk_posts.items()}
     stats_by_account = {account: _day_stats(items) for account, items in by_account.items() if items}
     candidates = {}
     for account, items in by_account.items():
@@ -570,6 +687,7 @@ def promotion_findings(posts: Sequence[LedgerPost], computed_for: date,
         p_share, p_resp = _platform_day_baselines(stats_by_account, account)
         candidates[account] = _promotion_days(
             items, start, computed_for, platform_share=p_share, platform_response=p_resp,
+            stats=stats_by_account[account],
         )
     # Сутки, когда «продвижение» видно у половины аккаунтов площадки, — событие
     # площадки (обновление счётчиков), а не аккаунта.
@@ -578,9 +696,7 @@ def promotion_findings(posts: Sequence[LedgerPost], computed_for: date,
         for day in {item[1] for days in found.values() for item in days}:
             busy[day] = busy.get(day, 0) + 1
     limit = max(2, WAVE_PLATFORM_SHARE * len(candidates))
-    vk_posts = {account: [post for post in items if post.platform in PROMOTION_PLATFORMS]
-                for account, items in _own(posts, computed_for).items() if items[0].platform in PROMOTION_PLATFORMS}
-    by_reason = _reason_findings(vk_posts, subscribers or {})
+    by_reason = _reason_findings(vk_posts, subscribers or {}, computed_for)
     responses = [value for items in vk_posts.values() if (value := _median_response(items)) is not None]
     typical_response = sorted(responses)[len(responses) // 2] if responses else 0.0
     post_promoted = {
