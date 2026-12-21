@@ -92,7 +92,7 @@ def _order(platform: str) -> int:
     return PLATFORM_ORDER.index(platform) if platform in PLATFORM_ORDER else len(PLATFORM_ORDER)
 
 
-def cover_rows(current: dict[str, dict[str, int]], previous: dict[str, dict[str, int]] | None,
+def cover_rows(current: dict[str, dict[str, int | None]], previous: dict[str, dict[str, int | None]] | None,
                key: str = "views") -> list[Row]:
     """Площадка есть у вуза, если она есть в текущей сводке или в прошлом снимке.
 

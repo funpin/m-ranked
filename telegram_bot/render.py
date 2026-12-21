@@ -116,14 +116,12 @@ def _day(moment: datetime) -> str:
 
 
 def period_label(period: str, as_of: datetime) -> str:
-    """«сутки до 16 окт» / «10–16 окт» / «17 сен – 16 окт»; дата — по Москве."""
+    """Скользящее окно API по Москве: оба крайних дня неполные."""
     end = as_of.astimezone(MOSCOW) if as_of.tzinfo else as_of
     if period == "1d":
         return f"сутки до {_day(end)}"
-    start = end - timedelta(days=6 if period == "7d" else 29)
-    if (start.year, start.month) == (end.year, end.month):
-        return f"{start.day}–{_day(end)}"
-    return f"{_day(start)} – {_day(end)}"
+    start = end - timedelta(days=7 if period == "7d" else 30)
+    return f"{_day(start)} {start:%H:%M} – {_day(end)} {end:%H:%M} мск"
 
 
 # --- разбиение длинного текста ---------------------------------------------
@@ -657,16 +655,35 @@ def views_caption(mode: ViewsMode, label: str | None) -> str:
 
 # --- /week и дайджест -------------------------------------------------------
 
-def our_week_stats(dashboard: dict[str, Any], our_id: int) -> dict[str, dict[str, int]]:
-    """Наши показатели по площадкам из compare/dashboard (legacyId → institutionId)."""
+def _our_rows(dashboard: dict[str, Any], our_id: int) -> list[dict]:
     ours = next((str(entry["institutionId"]) for entry in dashboard.get("institutions") or []
                  if entry.get("legacyId") == our_id), None)
     if ours is None:
-        return {}
+        return []
+    return [row for row in dashboard.get("stats") or []
+            if str(row.get("institutionId")) == ours and row.get("platform") in PLATFORM_ORDER]
+
+
+def our_week_stats(dashboard: dict[str, Any], our_id: int) -> dict[str, dict[str, int | None]]:
+    """Новые публикации и прирост по всем отслеживаемым постам из «Обзора»."""
     return {
-        row["platform"]: {"posts": row.get("posts") or 0, "views": row.get("viewsTotal") or 0,
-                          "reactions": row.get("reactionsTotal") or 0}
-        for row in dashboard.get("stats") or [] if str(row.get("institutionId")) == ours
+        row["platform"]: {"posts": row["posts"], "views": row.get("viewsTotal"),
+                          "reactions": row.get("reactionsTotal")}
+        for row in _our_rows(dashboard, our_id)
+    }
+
+
+def previous_week_stats(dashboard: dict, our_id: int, snapshot: dict | None) -> dict | None:
+    """Из снимка берём число постов. Старые снимки считали просмотры и реакции
+    только новых публикаций, поэтому сравниваем прирост из соседних окон витрины."""
+    if snapshot is None:
+        return None
+    rows = {r["platform"]: r for r in _our_rows(dashboard, our_id)}
+    return {
+        platform: {"posts": snapshot.get(platform, {}).get("posts", 0),
+                   "views": rows.get(platform, {}).get("previousViewsTotal"),
+                   "reactions": rows.get(platform, {}).get("previousReactionsTotal")}
+        for platform in (rows.keys() | snapshot.keys()) & set(PLATFORM_ORDER)
     }
 
 
@@ -691,23 +708,27 @@ def plural(count: int, one: str, few: str, many: str) -> str:
     return {1: one, 2: few, 3: few, 4: few}.get(count % 10, many)
 
 
-def _stats_line(title: str, current: dict[str, int], previous: dict[str, int] | None,
+def _stats_line(title: str, current: dict, previous: dict | None,
                 have_previous: bool, *, bold_title: bool = False,
                 include_views: bool = True) -> str:
     """Строка площадки или итога:
     - с просмотрами (без обложки и для «Всего:»): две короткие строки;
     - без просмотров (под обложкой, где просмотры уже нарисованы): одна короткая строка."""
     def change(key: str) -> str:
+        if current[key] is None:
+            return ""
         return _change(current[key], (previous or {}).get(key, 0) if have_previous else None)
 
     posts, reactions = current["posts"], current["reactions"]
     # «2,2 тыс. реакций»: после «тыс.» и «млн» — всегда родительный множественного.
-    react_word = "реакций" if reactions >= 1000 else plural(reactions, "реакция", "реакции", "реакций")
+    react_word = ("реакций" if reactions is None or reactions >= 1000
+                  else plural(reactions, "реакция", "реакции", "реакций"))
+    react_str = format_count(reactions) if reactions is not None else "—"
     tail = (f"{posts} {plural(posts, 'пост', 'поста', 'постов')}{change('posts')} · "
-            f"{format_count(reactions)} {react_word}{change('reactions')}")
+            f"{react_str} {react_word}{change('reactions')}")
     if not include_views:
         return f"{title} {tail}"
-    views_str = format_count(current["views"])
+    views_str = format_count(current["views"]) if current["views"] is not None else "—"
     if bold_title:
         head = f"<b>{title} {views_str}</b> просм.{change('views')}"
     else:
@@ -734,7 +755,7 @@ def _forecast_line(forecast: dict[str, Any] | None, our_id: int) -> str | None:
 
 def _week_stats(current: dict, previous: dict | None, *, include_views: bool = True) -> list[str]:
     blocks: list[str] = []
-    empty = {"posts": 0, "views": 0, "reactions": 0}
+    empty = {"posts": 0, "views": None, "reactions": None}
     codes = [code for code in PLATFORM_ORDER if code in current or code in (previous or {})]
     if not codes:
         blocks.append("Данных за неделю пока нет.")
@@ -745,9 +766,10 @@ def _week_stats(current: dict, previous: dict | None, *, include_views: bool = T
         now, before = {**empty, **current.get(code, {})}, {**empty, **(previous or {}).get(code, {})}
         blocks.append(_stats_line(icon(code), now, before, previous is not None,
                                   include_views=include_views))
-        for key in empty:
-            totals[0][key] += now[key]
-            totals[1][key] += before[key]
+        for total, values in zip(totals, (now, before)):
+            for key in empty:
+                if values[key] is not None:
+                    total[key] = (total[key] or 0) + values[key]
     if len(codes) > 1:
         blocks.append("")
         total_block = _stats_line("Всего:", totals[0], totals[1], previous is not None,
@@ -759,7 +781,7 @@ def _week_stats(current: dict, previous: dict | None, *, include_views: bool = T
 
 
 def week_label(body: dict[str, Any]) -> str | None:
-    """Подпись недели по `asOf` ответа API («10–16 окт»); нет даты — None."""
+    """Подпись недели по `asOf` ответа API. Если нет даты, возвращает None."""
     try:
         return period_label("7d", datetime.fromisoformat(body["asOf"]))
     except (KeyError, TypeError, ValueError):
@@ -795,7 +817,7 @@ def render_week(current: dict, previous: dict | None, forecast: dict | None,
 def render_digest(ours: dict, others: dict, current: dict, previous: dict | None,
                   forecast: dict | None, our_id: int, *,
                   cover: CoverData | None = None, name: str | None = None,
-                  views_chart: bytes | None = None) -> list[Message]:
+                  views_chart: bytes | None = None, label: str | None = None) -> list[Message]:
     """5-сообщенческий дайджест («Мы» → «Рынок»):
     1) обложка (подпись-шапка, фото подставит вызывающий);
     2) НЕДЕЛЯ + ПРОГНОЗ (с обложкой — без дубля просмотров по площадкам);
@@ -803,7 +825,7 @@ def render_digest(ours: dict, others: dict, current: dict, previous: dict | None
     4) график «Топ-5 вузов по просмотрам за неделю» (если нарисован, без кнопок);
     5) ДРУГИЕ ВУЗЫ (все 10 мест вместе).
     Без обложки шапка «Дайджест · вуз · неделя» встаёт в начало сообщения НЕДЕЛЯ."""
-    label = week_label(ours)
+    label = label or week_label(ours)
     foreign = [item for item in others.get("items") or []
                if item.get("institutionLegacyId") != our_id]
     head = " · ".join(esc(part) for part in (name, label) if part) or "за неделю"

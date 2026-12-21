@@ -599,6 +599,50 @@ def test_latest_metrics_are_not_cut_by_the_page_revision():
     assert not [join for join in joins if "as_of" in join]
 
 
+def test_activity_uses_overview_boundary_and_hides_waves_without_reading_them(monkeypatch, validator_for):
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from fastapi.testclient import TestClient
+
+    from api.app import create_app
+    from api.sql.overview import ACTIVITY, ACTIVITY_WAVES
+
+    finish = datetime(2026, 12, 21, 7, tzinfo=UTC)
+    iid = UUID(int=1)
+    row = dict(id=iid, legacy_id=1, canonical_name="Вуз", short_name=None, finish=finish, posts=0,
+               platform="vk", views=9000, reactions=12, previous_views=300, previous_reactions=None)
+    calls = []
+
+    async def fetch_all(sql, params):
+        calls.append(sql)
+        if sql == ACTIVITY:
+            assert params == {"period": "7d", "days": 7}
+            return [row, dict(row, platform="max", views=None, reactions=None)]
+        assert sql == ACTIVITY_WAVES and params == {"finish": finish, "days": 7}
+        return [dict(institution_id=iid, platform="vk", waves=8000)]
+
+    app = create_app()
+    app.state.cache.set_revision(42, finish + timedelta(minutes=10))
+    monkeypatch.setattr(app.state.db, "fetch_all", fetch_all)
+    client = TestClient(app)
+    path = "/api/v1/overview/activity"
+    monkeypatch.setenv("ANOMALY_REPORT_VISIBLE", "true")
+    response = client.get(path)
+    assert response.status_code == 200
+    body = response.json()
+    validator_for(path, "get", "200").validate(body)
+    assert body["datasetRevision"] == 42 and body["asOf"] == finish.isoformat()
+    assert len(body["institutions"]) == 1
+    assert body["stats"][0]["viewsTotal"] == 9000 and body["stats"][0]["viewsAdjusted"] == 1000
+    assert body["stats"][1]["viewsTotal"] is None and body["stats"][1]["viewsAdjusted"] is None
+    assert client.get(path, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
+    monkeypatch.setenv("ANOMALY_REPORT_VISIBLE", "false")
+    assert client.get(path).json()["stats"][0]["viewsAdjusted"] == 9000
+    assert client.get(path + "?period=1d").status_code == 400
+    assert calls == [ACTIVITY, ACTIVITY_WAVES, ACTIVITY]
+
+
 def test_comparison_dashboard_body_matches_the_contract():
     import datetime
     import json

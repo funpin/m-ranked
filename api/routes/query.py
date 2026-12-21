@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 import zlib
 from datetime import date, timedelta
@@ -16,10 +17,10 @@ from ..cached import published_revision, serve
 from ..db import Database
 from .. import dto
 from ..dto import overview_account, overview_row
-from ..errors import BadRequest, NotFound
+from ..errors import ApiProblem, BadRequest, NotFound
 from ..params import encode_cursor
 from ..providers import public_representation_version, status as provider_status, warning as provider_warning
-from ..sql.overview import OVERVIEW
+from ..sql.overview import ACTIVITY, ACTIVITY_WAVES, OVERVIEW
 from ..sql import details
 
 router = APIRouter(prefix="/api/v1", tags=["Query"])
@@ -153,6 +154,52 @@ async def overview(
         "cursor": after_id or "", "integrationStatus": integration_status,
         "integrationWarning": integration_warning or "",
     }, OVERVIEW_TAGS, build)
+
+
+def activity_body(period: str, revision: int, rows: list[dict[str, Any]],
+                  waves: list[dict[str, Any]]) -> dict[str, Any]:
+    institutions = {}
+    stats = []
+    estimates = {(r["institution_id"], r["platform"]): r["waves"] for r in waves}
+    for row in rows:
+        iid = row["id"]
+        institutions[iid] = {
+            "institutionId": str(iid), "legacyId": row["legacy_id"],
+            "name": row["canonical_name"], "shortName": row["short_name"],
+        }
+        platform = row["platform"]
+        if platform is None:
+            continue
+        total = row["views"]
+        adjusted = None if total is None else max(0, total - estimates.get((iid, platform), 0))
+        stats.append({
+            "institutionId": str(iid), "platform": platform, "posts": row["posts"],
+            "viewsTotal": total, "viewsAdjusted": adjusted, "reactionsTotal": row["reactions"],
+            "previousViewsTotal": row["previous_views"], "previousReactionsTotal": row["previous_reactions"],
+        })
+    return {"period": period, "datasetRevision": revision, "asOf": rows[0]["finish"].isoformat(),
+            "institutions": list(institutions.values()), "stats": stats}
+
+
+@router.get("/overview/activity")
+async def overview_activity(request: Request, period: str = Query("7d")) -> Response:
+    if period not in ("7d", "30d"):
+        raise BadRequest("period должен быть 7d или 30d")
+    days = 7 if period == "7d" else 30
+    show_waves = os.environ.get("ANOMALY_REPORT_VISIBLE", "true").strip().lower() != "false"
+
+    async def build(revision: int, committed_at: Any) -> dict[str, Any]:
+        db: Database = request.app.state.db
+        rows = await db.fetch_all(ACTIVITY, {"period": period, "days": days})
+        if not rows or rows[0]["finish"] is None:
+            raise ApiProblem(503, "Service Unavailable", "Сводка обзора ещё не рассчитана")
+        waves = await db.fetch_all(ACTIVITY_WAVES, {
+            "finish": rows[0]["finish"], "days": days,
+        }) if show_waves else []
+        return activity_body(period, revision, rows, waves)
+
+    return await serve(request, "overview-activity", {"period": period, "waves": show_waves},
+                       OVERVIEW_TAGS | {"catalog"}, build)
 
 
 @router.get("/institutions/{legacyId}")

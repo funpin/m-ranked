@@ -169,6 +169,39 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DatasetRevision'
+  /api/v1/overview/activity:
+    get:
+      tags: [Query]
+      operationId: getOverviewActivity
+      summary: Read period growth across tracked publications by institution and platform
+      security: []
+      parameters:
+        - name: period
+          in: query
+          schema: { type: string, enum: ['7d', '30d'], default: '7d' }
+        - $ref: '#/components/parameters/IfNoneMatch'
+      responses:
+        '200':
+          description: Overview growth, including older publications with comparable observations.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Cache-Control:
+              $ref: '#/components/headers/PublicCache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OverviewActivity'
+        '304':
+          description: The supplied validator matches this representation.
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '503':
+          description: Overview aggregates not available yet.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
   /api/v1/overview:
     get:
       tags: [Query]
@@ -5559,6 +5592,44 @@ components:
         asOf:
           type: string
           format: date-time
+    OverviewActivity:
+      type: object
+      additionalProperties: false
+      required: [period, datasetRevision, asOf, institutions, stats]
+      properties:
+        period: { type: string, enum: ['7d', '30d'] }
+        datasetRevision: { type: integer, format: int64, minimum: 0 }
+        asOf: { type: string, format: date-time, description: Right boundary of the overview snapshot. }
+        institutions:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [institutionId, legacyId, name, shortName]
+            properties:
+              institutionId: { type: string, format: uuid }
+              legacyId: { type: integer, format: int64 }
+              name: { type: string }
+              shortName: { type: [string, 'null'] }
+        stats:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [institutionId, platform, posts, viewsTotal, viewsAdjusted, reactionsTotal, previousViewsTotal, previousReactionsTotal]
+            properties:
+              institutionId: { type: string, format: uuid }
+              platform: { type: string, enum: [telegram, vk, max, rutube] }
+              posts: { type: integer, minimum: 0, description: Publications released within the window. }
+              viewsTotal: { type: [integer, 'null'], format: int64, minimum: 0 }
+              viewsAdjusted:
+                description: Growth after subtracting the conservative in-window estimate of waves when visible.
+                type: [integer, 'null']
+                format: int64
+                minimum: 0
+              reactionsTotal: { type: [integer, 'null'], format: int64, minimum: 0 }
+              previousViewsTotal: { type: [integer, 'null'], format: int64, minimum: 0 }
+              previousReactionsTotal: { type: [integer, 'null'], format: int64, minimum: 0 }
     OverviewPage:
       type: object
       additionalProperties: false

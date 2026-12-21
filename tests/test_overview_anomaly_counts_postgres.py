@@ -10,7 +10,7 @@ import pytest
 
 from api.dto import overview_row
 from api.params import overview_query
-from api.sql.overview import OVERVIEW
+from api.sql.overview import ACTIVITY, ACTIVITY_WAVES, OVERVIEW
 from api.sql.compare import DASHBOARD_INSTITUTIONS
 
 AS_OF = datetime(2026, 10, 3, 12, tzinfo=timezone.utc)
@@ -166,8 +166,8 @@ def test_all_platform_totals_are_supported_sort_keys(sort):
     assert overview_query("all","1d","",sort,"asc").sort == sort
 
 
-def test_all_platform_read_model_sums_accounts_and_pools_medians_without_filling_missing_metrics(connection):
-    # Exercise the real refresh and read SQL together in a rollback-only local transaction.
+@pytest.fixture
+def metrics_db(connection):
     with connection.transaction(force_rollback=True):
         connection.execute("CREATE TABLE analytics.dataset_revision(committed_at timestamptz)")
         connection.execute("INSERT INTO analytics.dataset_revision VALUES (%s)",(AS_OF,))
@@ -190,6 +190,13 @@ def test_all_platform_read_model_sums_accounts_and_pools_medians_without_filling
             snapshot_id bigint[] NOT NULL,views_count bigint[] NOT NULL,
             reactions_count bigint[] NOT NULL,comments_count bigint[] NOT NULL,
             shares_count bigint[] NOT NULL)""")
+        yield connection
+
+
+def test_all_platform_read_model_sums_accounts_and_pools_medians_without_filling_missing_metrics(metrics_db):
+    # Exercise the real refresh and read SQL together in a rollback-only local transaction.
+    with metrics_db.transaction(force_rollback=True):
+        connection = metrics_db
         for index,account,platform,institution,views,reactions,comments in [
             (1,TG,"telegram",INSTITUTION,10,2,0),
             (2,TG,"telegram",INSTITUTION,100,20,None),
@@ -224,3 +231,62 @@ def test_all_platform_read_model_sums_accounts_and_pools_medians_without_filling
             assert card["shares"]["totalTrend"] is None
             assert card["subscriberCount"] == 600
             assert card["accountCount"] == 3 and card["connectedPlatformCount"] == 2
+
+
+def test_activity_counts_growth_on_old_posts_and_only_in_window_waves(metrics_db):
+    db = metrics_db
+    opening = AS_OF - timedelta(days=7)
+    channel = UUID(int=180)
+    db.execute("""INSERT INTO catalog.visible_platform_account VALUES
+        (%s,%s,'telegram','second',NULL,'Another',NULL,'public',true)""", (channel, INSTITUTION))
+    db.execute("UPDATE ingest.publication SET primary_account_id=%s WHERE id=%s", (channel, UUID(int=1001)))
+    db.execute("""ALTER TABLE analytics.post_anomaly_state ADD published_at timestamptz,
+        ADD discounted_views bigint, ADD discounted_views_full bigint;
+        UPDATE analytics.post_anomaly_state s SET published_at=p.published_at
+          FROM ingest.publication p WHERE s.publication_id=p.id""")
+    # Two old posts. The first already had all its wave views before the
+    # period, the second got a large burst after the previous digest.
+    for index, account, platform, views, discount in [
+        (4, TG, "telegram", 10_020, 9_000),
+        (9, VK, "vk", 1_401_000, 1_300_000),
+        (5, VK, "vk", 500, 300),
+        (6, VK_SECOND, "vk", 100, 50),
+        (1, channel, "telegram", 30, None),
+    ]:
+        pid = UUID(int=1000+index)
+        db.execute("""INSERT INTO analytics.publication_latest(
+            platform_account_id,observed_at,publication_id,institution_id,platform,views_count,reactions_count)
+            VALUES (%s,%s,%s,%s,%s,%s,200)""", (account, AS_OF, pid, INSTITUTION, platform, views))
+        db.execute("UPDATE analytics.post_anomaly_state SET discounted_views_full=%s WHERE publication_id=%s",
+                   (discount, pid))
+    db.execute("""INSERT INTO ingest.publication_metric_snapshot
+        (id,publication_id,published_month,observed_at,synthetic,quality,views_count,reactions_count)
+        VALUES (11,%s,'2026-09-01',%s,false,'exact',10000,150)""", (UUID(int=1004), opening))
+    db.execute("""INSERT INTO ingest.publication_metric_history
+        VALUES (%s,false,1,%s,ARRAY[%s],ARRAY[0],ARRAY[12],ARRAY[1000],ARRAY[100],ARRAY[0],ARRAY[0])""",
+               (UUID(int=1009), opening, opening))
+    refresh = (Path(__file__).parents[1]/"db/tools/refresh-overview-card-metrics.sql").read_text()
+    db.execute(refresh.replace("BEGIN;", "").replace("COMMIT;", ""))
+    for period, days, expected in [("7d", 7, 1_400_650), ("30d", 30, 1_411_650)]:
+        rows = db.execute(ACTIVITY, {"period": period, "days": days}).fetchall()
+        stats = {r["platform"]: r for r in rows if r["id"] == INSTITUTION and r["views"] is not None}
+        assert set(stats) == {"telegram", "vk"}
+        card = db.execute(OVERVIEW, dict(as_of=AS_OF, platform="all", period=period, sort="views",
+            direction="desc", search="", after_id=None, fetch_limit=1)).fetchone()
+        assert sum(r["views"] for r in stats.values()) == card["total_views"] == expected
+        if days == 7:
+            assert stats["telegram"]["views"] == 50
+            assert stats["vk"]["previous_views"] == 1000
+            assert stats["vk"]["reactions"] == 500
+            assert stats["vk"]["posts"] == 6  # 5, 6, 7, 8, 14, 15. Post 9 only contributes growth.
+    # One fresh post had its level reduced by a valid recheck. Post 6 gained
+    # another 20 after the end of the snapshot, which cannot be counted here.
+    db.execute("UPDATE analytics.post_anomaly_context_recheck SET effective_level=1 WHERE publication_id=%s",
+               (UUID(int=1005),))
+    db.execute("""UPDATE analytics.publication_latest SET observed_at=%s,views_count=120
+        WHERE publication_id=%s""", (AS_OF+timedelta(minutes=1), UUID(int=1006)))
+    db.execute("""INSERT INTO ingest.publication_metric_snapshot
+        (id,publication_id,published_month,observed_at,synthetic,quality,views_count)
+        VALUES (13,%s,'2026-10-01',%s,false,'exact',100)""", (UUID(int=1006), AS_OF))
+    waves = db.execute(ACTIVITY_WAVES, {"finish": AS_OF, "days": 7}).fetchall()
+    assert {r["platform"]: r["waves"] for r in waves} == {"vk": 1_299_030, "telegram": 0}

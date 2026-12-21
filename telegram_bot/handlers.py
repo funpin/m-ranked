@@ -30,6 +30,7 @@ from .render import (
     esc,
     our_week_stats,
     period_label,
+    previous_week_stats,
     render_help,
     render_top,
     render_week,
@@ -642,7 +643,8 @@ class Bot:
             await self.reply(chat_id, SOURCE_DOWN)
             return
         today = datetime.fromtimestamp(self.clock(), ZoneInfo(self.config.timezone)).date()
-        previous = await self.store.week_snapshot(today - timedelta(days=7))
+        snapshot = await self.store.week_snapshot(today - timedelta(days=7))
+        previous = previous_week_stats(dashboard, our, snapshot)
         current, label = our_week_stats(dashboard, our), week_label(dashboard)
         data = await content.prepare_cover(dashboard, our, current, previous, label)
         cover_png = await content.draw_cover(data)
