@@ -620,6 +620,35 @@ def test_digest_contents():
     assert source.top_queries == [TopQuery()]   # наши лучшие — как /top по умолчанию
 
 
+def test_digest_includes_old_post_growth_and_uses_overview_clock_and_previous_totals(monkeypatch):
+    from telegram_bot import cover
+
+    bot, _, source, store = make()
+    bot.clock = lambda: datetime(2026, 12, 21, 10, tzinfo=MSK).timestamp()
+    run(store.save_week_snapshot(date(2026, 12, 14), {
+        "vk": {"posts": 1, "views": 10, "reactions": 1},
+    }))
+    body = fixture("dashboard.json")
+    body["asOf"] = "2026-12-21T07:00:00Z"
+    body["stats"] = [{
+        "institutionId": body["institutions"][0]["institutionId"], "platform": "vk", "posts": 0,
+        "viewsTotal": 1_500_000, "viewsAdjusted": 100_000, "reactionsTotal": 20,
+        "previousViewsTotal": 500_000, "previousReactionsTotal": 10,
+    }]
+
+    async def activity():
+        return body
+
+    source.dashboard = activity
+    covers = []
+    monkeypatch.setattr(cover, "draw", lambda data: covers.append(data) or b"png")
+    messages = run(content.build_digest(bot))
+    assert "14 дек 10:00 – 21 дек 10:00 мск" in messages[0].text
+    assert covers[0].rows == [cover.Row("vk", 1_500_000, 500_000)]
+    assert "0 постов (−100 %)" in messages[1].text
+    assert "20 реакций (+100 %)" in messages[1].text
+
+
 def test_digest_without_forecast_and_previous():
     bot, telegram, source, _ = make()
     source.forecast_down = True
@@ -645,7 +674,7 @@ def test_send_digest_here_matches_scheduled_digest():
     photos = telegram.of("photo")
     assert [call[1] for call in photos] == [GROUP, GROUP]
     assert all(call[2].startswith(b"\x89PNG") for call in photos)
-    assert photos[0][3] == "<b>Дайджест · Дельта · 10–16 окт</b>"
+    assert photos[0][3] == "<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>"
     assert photos[1][3] == "<b>Топ-5 вузов по просмотрам за неделю</b>"
 
 
@@ -719,7 +748,7 @@ def test_digest_ours_uses_top_body_with_platform_top_up():
     def handler(request: httpx.Request) -> httpx.Response:
         params = dict(request.url.params)
         seen.append({"path": request.url.path, **params})
-        if request.url.path == "/api/v1/compare/dashboard":
+        if request.url.path == "/api/v1/overview/activity":
             return httpx.Response(200, json=fixture("dashboard.json"))
         if request.url.path == "/api/v1/rating/forecast":
             return httpx.Response(200, json=fixture("forecast.json"))
@@ -778,7 +807,7 @@ def test_build_digest_five_message_order_with_two_photos():
     messages = run(content.build_digest(bot))
     assert len(messages) == 5
     assert messages[0].photo is not None and messages[0].photo.startswith(b"\x89PNG")
-    assert messages[0].text == "<b>Дайджест · Дельта · 10–16 окт</b>"
+    assert messages[0].text == "<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>"
     assert messages[1].photo is None and messages[1].text.startswith("📅 <b>НЕДЕЛЯ</b>")
     assert messages[2].photo is None and messages[2].text.startswith("🏆 <b>НАШИ ЛУЧШИЕ</b>")
     assert messages[3].photo is not None and messages[3].photo.startswith(b"\x89PNG")
@@ -818,7 +847,7 @@ def test_digest_cover_draw_failure_sends_text_only(monkeypatch, caplog):
         "<b>Топ-5 вузов по просмотрам за неделю</b>",
     ]
     texts = group_texts(telegram)
-    assert texts[0].startswith("<b>Дайджест · Дельта · 10–16 окт</b>\n\n📅 <b>НЕДЕЛЯ</b>")
+    assert texts[0].startswith("<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>\n\n📅 <b>НЕДЕЛЯ</b>")
     assert "112,0 тыс." in texts[0]                # обложка не нарисовалась -> просмотры в тексте сохранены
     assert "MemoryError" in caplog.text
     assert run(store.job_last_run("digest")) == bot.clock()
@@ -834,8 +863,8 @@ def test_digest_views_chart_draw_failure_still_sends_other_four_messages(monkeyp
     bot, telegram, _, store = make()
     run(content.send_digest(bot))
     assert [call[3] for call in telegram.of("photo")] == [
-        "<b>Дайджест · Дельта · 10–16 окт</b>",
-        "<b>Дайджест · Дельта · 10–16 окт</b>",
+        "<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>",
+        "<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>",
     ]
     texts = group_texts(telegram)
     assert len(texts) == 3
@@ -851,16 +880,16 @@ def test_cover_for_title_subtitle_rows():
     current = {"telegram": {"posts": 20, "views": 112000, "reactions": 1},
                "vk": {"posts": 8, "views": 15000, "reactions": 1}}
     previous = {"telegram": {"posts": 10, "views": 100000, "reactions": 1}}
-    data = content.cover_for(dashboard, OUR_ID, current, previous, "10–16 окт")
+    data = content.cover_for(dashboard, OUR_ID, current, previous, "9 окт 15:00 – 16 окт 15:00 мск")
     assert data.title == "Дельта"
-    assert data.subtitle == "10–16 окт · просмотры за неделю"
+    assert data.subtitle == "9 окт 15:00 – 16 окт 15:00 мск · прирост просмотров"
     assert [(row.platform, row.value, row.previous) for row in data.rows] == [
         ("telegram", 112000, 100000), ("vk", 15000, None)]
     for entry in dashboard["institutions"]:
         if entry["legacyId"] == OUR_ID:
             entry["shortName"] = None
     assert content.cover_for(dashboard, OUR_ID, current, None, None).title == "Университет Дельта"
-    assert content.cover_for(dashboard, OUR_ID, {}, None, None).subtitle == "просмотры за неделю"
+    assert content.cover_for(dashboard, OUR_ID, {}, None, None).subtitle == "прирост просмотров за неделю"
     assert content.cover_for({}, OUR_ID, {}, None, None).title == f"вуз №{OUR_ID}"
 
 
@@ -879,10 +908,10 @@ def test_digest_without_any_platform_has_no_cover(monkeypatch):
     source.dashboard = no_stats
     messages = run(content.build_digest(bot))
     assert all(m.photo is None for m in messages) and draws == []
-    assert messages[0].text.startswith("<b>Дайджест · Дельта · 10–16 окт</b>")
+    assert messages[0].text.startswith("<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>")
     run(content.send_digest(bot))
     assert telegram.of("photo") == [] and draws == []
-    assert group_texts(telegram)[0].startswith("<b>Дайджест · Дельта · 10–16 окт</b>")
+    assert group_texts(telegram)[0].startswith("<b>Дайджест · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>")
 
 
 def test_cover_import_and_draw_run_off_the_event_loop(monkeypatch):

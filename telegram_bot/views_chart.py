@@ -1,7 +1,7 @@
-"""График просмотров вузов (Вариант C): чистые просмотры + штрихованные всплески.
+"""График прироста просмотров вузов. Штриховка — часть общего прироста.
 
 Построен по тому же принципу, что и `telegram_bot/cover.py`:
-- `views_chart_data` агрегирует ответ `/api/v1/compare/dashboard` (без новых
+- `views_chart_data` агрегирует ответ `/api/v1/overview/activity` (без новых
   запросов к API/БД) в Топ-5 + наш вуз или окно «Соседи» вокруг нашего вуза;
 - `layout` — чистая геометрия «данные → прямоугольники» для тестов без рендера;
 - `draw` — рисование PNG 1280×720 в Pillow под общим `cover._DRAW_LOCK`.
@@ -85,7 +85,7 @@ LEGEND_DOT_GAP = 9
 LEGEND_ITEM_GAP = 22
 LEGEND_BURST_W = 26
 LEGEND_BURST_H = 18
-LEGEND_BURST_LABEL = "волны и всплески"
+LEGEND_BURST_LABEL = "из них волны и всплески"
 
 CARD_OURS = (0x16, 0x1E, 0x2B)
 ACCENT_OURS = (0x5C, 0xBC, 0xF3)
@@ -180,7 +180,7 @@ def views_chart_data(
     mode: ViewsMode,
     label: str | None,
 ) -> ViewsChartData | None:
-    """Агрегировать `/api/v1/compare/dashboard` в данные графика (`top5` или `peers`)."""
+    """Места — по полному приросту, как в «Обзоре». Вычет меняет только штриховку."""
     institutions = dashboard.get("institutions") or []
     if not institutions:
         return None
@@ -211,7 +211,7 @@ def views_chart_data(
         clean_map[platform] = clean_map.get(platform, 0) + clean
         excess_map[platform] = excess_map.get(platform, 0) + excess
 
-    candidates: list[tuple[int, int, str, int, dict[str, int], dict[str, int]]] = []
+    candidates: list[tuple[int, str, int, dict[str, int], dict[str, int]]] = []
     for entry in institutions:
         iid = str(entry.get("institutionId") or "")
         legacy_id = entry.get("legacyId")
@@ -224,12 +224,12 @@ def views_chart_data(
         if full_total == 0 and legacy_id != our_id:
             continue
         name = entry.get("shortName") or entry.get("name") or f"вуз №{legacy_id}"
-        candidates.append((clean_total, full_total, name, legacy_id, clean, excess))
+        candidates.append((full_total, name, legacy_id, clean, excess))
 
-    if not any(full_total > 0 for _, full_total, *_ in candidates):
+    if not any(full_total > 0 for full_total, *_ in candidates):
         return None
 
-    candidates.sort(key=lambda item: (-item[0], -item[1], item[2].casefold(), item[3]))
+    candidates.sort(key=lambda item: (-item[0], item[1].casefold(), item[2]))
     ranked = [
         InstitutionRow(
             rank=index,
@@ -239,11 +239,12 @@ def views_chart_data(
             excess=excess,
             is_our=(our_id is not None and legacy_id == our_id),
         )
-        for index, (_, _, name, legacy_id, clean, excess) in enumerate(candidates, 1)
+        for index, (_, name, legacy_id, clean, excess) in enumerate(candidates, 1)
     ]
 
     our_index = next((i for i, row in enumerate(ranked) if row.is_our), None)
-    subtitle = f"{label} · 4 соцсети" if label else "4 соцсети"
+    scope = "прирост по всем постам · 4 соцсети"
+    subtitle = f"{label} · {scope}" if label else scope
 
     if mode == "peers" and our_index is not None:
         window = min(PEERS_WINDOW, len(ranked))
@@ -391,7 +392,7 @@ def _layout_row(
         bar_end = tx + tail_w
 
     label_x = bar_end + LABEL_GAP if bar_end > bar_x else bar_x
-    label_text = format_count(row.clean_total)
+    label_text = format_count(row.full_total)
     avail_label = max(0, content_right - label_x)
     label_w = min(avail_label, measure(label_text, "number", NUMBER_SIZE))
     label_h = min(ROW_HEIGHT, chart_line_height("number", NUMBER_SIZE))
@@ -399,7 +400,7 @@ def _layout_row(
     texts[f"label:{key}"] = label_text
 
     if row.excess_total > 0:
-        badge_text = f"+{format_count(row.excess_total)}"
+        badge_text = f"≈{format_count(row.excess_total)}"
         badge_w = measure(badge_text, "badge", BADGE_SIZE) + 2 * BADGE_PAD
         badge_x = label_x + label_w + BADGE_GAP
         if badge_x + badge_w <= content_right:

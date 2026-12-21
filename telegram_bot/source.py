@@ -1,6 +1,7 @@
 """Чтение нашего локального HTTP API.
 
-Запросы повторяют запросы сайта по умолчанию (те же параметры, без sort,
+Сводка использует компактный срез «Обзора» за все площадки. Остальные
+запросы повторяют запросы сайта по умолчанию (те же параметры, без sort,
 direction, group и types), чтобы ключ кэша ответов API совпал и бот не
 вызывал новых чтений из базы. Одно соединение за раз.
 
@@ -231,7 +232,7 @@ class ApiSource:
     async def dashboard(self, period: str = "7d") -> dict:
         if period not in ("7d", "30d"):
             raise ValueError(f"неподдерживаемый период сводки: {period!r}")
-        return await self._get("/api/v1/compare/dashboard", {"period": period})
+        return await self._get("/api/v1/overview/activity", {"period": period})
 
     async def forecast(self) -> dict | None:
         return await self._get("/api/v1/rating/forecast", {}, missing_ok=True)

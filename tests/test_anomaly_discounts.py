@@ -5,7 +5,9 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from anomaly_analysis.v2.account_findings import AccountFinding, LedgerPost
-from anomaly_analysis.v2.discount import account_reaction_discounts, estimate_post_discounts
+from anomaly_analysis.v2.discount import (
+    _outside_erv, _outside_rate, account_reaction_discounts, estimate_post_discounts,
+)
 from anomaly_analysis.v2.domain import (
     DataQuality, Family, Interval, Level, Metric, PostSeries, Sign,
 )
@@ -561,3 +563,236 @@ def test_telegram_ending_at_power_of_10_reactions_and_views_not_zeroed_or_underc
     )
     _, ep_v_2k = estimate_post_discounts(p_2k, Level.PRONOUNCED_ANOMALY, [sign_2k])
     assert ep_v_2k is not None and 1600 <= ep_v_2k <= 1800
+
+
+def _build_5min_poll_series(
+    *,
+    platform: str,
+    published: datetime,
+    total_hours: int,
+    view_rate_at,
+    reaction_rate_at,
+    view_jitter_polls: dict[int, int] | None = None,
+    reaction_jitter_polls: dict[int, int] | None = None,
+    include_origin: bool = False,
+) -> PostSeries:
+    observed: list[datetime] = []
+    views: list[int] = []
+    reactions: list[int] = []
+    v_acc = 0.0
+    r_acc = 0.0
+    view_jitter_polls = view_jitter_polls or {}
+    reaction_jitter_polls = reaction_jitter_polls or {}
+    if include_origin:
+        observed.append(published)
+        views.append(0)
+        reactions.append(0)
+    for poll in range(1, total_hours * 12 + 1):
+        hour = (poll - 1) // 12
+        v_acc += max(0.0, view_rate_at(hour)) / 12.0
+        r_acc += max(0.0, reaction_rate_at(hour)) / 12.0
+        if poll in view_jitter_polls:
+            raw_v = max(0, views[-1] + view_jitter_polls[poll])
+        else:
+            raw_v = max(0, int(round(v_acc)))
+        if poll in reaction_jitter_polls:
+            raw_r = max(0, reactions[-1] + reaction_jitter_polls[poll])
+        else:
+            raw_r = max(0, int(round(r_acc)))
+        observed.append(published + timedelta(minutes=poll * 5))
+        views.append(raw_v)
+        reactions.append(raw_r)
+    return PostSeries(
+        uuid4(), uuid4(), platform, published, False, tuple(observed),
+        {Metric.VIEWS: tuple(views), Metric.REACTIONS: tuple(reactions)},
+    )
+
+
+def test_late_linear_feed_discount_does_not_expand_into_organic_launch() -> None:
+    # MAX post at 16:00 MSK (13:00 UTC): organic 0-6h (+320 views), 6-7h (+35 views),
+    # night linear feed 7-21h (+65/h, +910 views), quiet day-2 tail (6/h),
+    # and minor -2 view wobbles in both 7-21h feed and 22-26h tail.
+    published = datetime(2026, 12, 14, 13, 0, tzinfo=timezone.utc)
+    launch_rates = (105.0, 65.0, 50.0, 40.0, 35.0, 25.0)
+    jitter_polls = {hour * 12 + 6: -2 for hour in (8, 12, 16, 20, 22, 23, 24, 25)}
+
+    def v_rate(hour: int) -> float:
+        if hour < 6:
+            return launch_rates[hour]
+        if hour == 6:
+            return 35.0
+        if hour < 21:
+            return 65.0
+        return 6.0
+
+    def r_rate(hour: int) -> float:
+        if hour == 0:
+            return 3.0
+        if hour < 4:
+            return 1.0
+        if hour < 21:
+            return 0.0
+        return 0.5
+
+    series = _build_5min_poll_series(
+        platform="max",
+        published=published,
+        total_hours=36,
+        view_rate_at=v_rate,
+        reaction_rate_at=r_rate,
+        view_jitter_polls=jitter_polls,
+        include_origin=True,
+    )
+    prepared = prepare(series, series.observed_at[-1], CollectionCadence())
+    sign = Sign(
+        1, Family.VELOCITY, Metric.VIEWS, 0.92,
+        Interval(published + timedelta(hours=7), published + timedelta(hours=21)),
+        timedelta(hours=1), "night linear feed", {"kind": "linear"},
+    )
+    ep_r, ep_v = estimate_post_discounts(prepared, Level.ARTIFICIAL_ACTIVITY_SIGNS, [sign])
+    assert ep_r is None
+    assert ep_v is not None
+    assert ep_v < 910
+    assert 700 <= ep_v <= 880
+
+
+def test_short_views_discount_preserves_origin_and_left_expansion() -> None:
+    # 1) short_views seed [15m, 2h] with first observation at 5m (grid15.edges[0] = 15m)
+    #    must keep allow_origin=True and include the [0, 15m] origin sliver.
+    published = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
+    series = _build_5min_poll_series(
+        platform="vk",
+        published=published,
+        total_hours=24,
+        view_rate_at=lambda h: 500.0 if h < 2 else 20.0,
+        reaction_rate_at=lambda h: 0.0 if h < 2 else 1.0,
+        include_origin=False,
+    )
+    prepared = prepare(series, series.observed_at[-1], CollectionCadence())
+    grid15 = prepared.metrics[Metric.VIEWS].grids[timedelta(minutes=15)]
+    assert grid15.edges[0] == 15 * 60
+    seed_early = Sign(
+        1, Family.VELOCITY, Metric.VIEWS, 0.95,
+        Interval(published + timedelta(minutes=15), published + timedelta(hours=2)),
+        timedelta(minutes=15), "short pack", {"kind": "linear", "mode": "short_views"},
+    )
+    _, ep_v = estimate_post_discounts(prepared, Level.ARTIFICIAL_ACTIVITY_SIGNS, [seed_early])
+    # [15m, 2h] alone is 875 raw views; including [0, 15m] adds +125 -> 1000 - 2*20 = 960.
+    assert ep_v is not None and 940 <= ep_v <= 980
+
+    # 2) short_views seed at 7-9h (6-12h window) and non-pattern-1 seed at 7-9h both keep min_start=0.0
+    #    and expand left across a qualifying 5-7h ramp below 6h.
+    late_pack = _build_5min_poll_series(
+        platform="vk",
+        published=published,
+        total_hours=24,
+        view_rate_at=lambda h: 20.0 if h < 5 else (300.0 if h < 9 else 20.0),
+        reaction_rate_at=lambda h: 1.0 if h < 5 or h >= 9 else 0.0,
+        include_origin=True,
+    )
+    prep_late = prepare(late_pack, late_pack.observed_at[-1], CollectionCadence())
+    late_short_sign = Sign(
+        1, Family.VELOCITY, Metric.VIEWS, 0.95,
+        Interval(published + timedelta(hours=7), published + timedelta(hours=9)),
+        timedelta(minutes=15), "late short pack", {"kind": "linear", "mode": "short_views"},
+    )
+    _, ep_late_short = estimate_post_discounts(prep_late, Level.ARTIFICIAL_ACTIVITY_SIGNS, [late_short_sign])
+    # Expands across [5h, 9h]: 4 * (300 - 20) = 1120 (exceeds 2h-only 560 and [6h,9h] 840).
+    assert ep_late_short is not None and 1050 <= ep_late_short <= 1160
+
+    non_p1_sign = Sign(
+        19, Family.CROSS_METRIC, Metric.VIEWS, 0.85,
+        Interval(published + timedelta(hours=7), published + timedelta(hours=9)),
+        timedelta(hours=1), "decoupled burst", {"kind": "view_burst", "outcome": "decoupled"},
+    )
+    _, ep_non_p1 = estimate_post_discounts(prep_late, Level.PRONOUNCED_ANOMALY, [non_p1_sign])
+    assert ep_non_p1 is not None and 1050 <= ep_non_p1 <= 1160
+
+
+def test_discount_does_not_mask_reaction_drops_as_view_jitter() -> None:
+    published = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
+    # Hour 8 has elevated reaction rate (100/h) AND a -1 drop inside (grid.negative[8] == True)
+    # while net hourly rate is still positive (+99/h). Outside rate and ERV must still skip hour 8.
+    series = _build_5min_poll_series(
+        platform="max",
+        published=published,
+        total_hours=24,
+        view_rate_at=lambda h: 100.0,
+        reaction_rate_at=lambda h: 100.0 if h == 8 else 2.0,
+        reaction_jitter_polls={8 * 12 + 6: -1},
+        include_origin=True,
+    )
+    prepared = prepare(series, series.observed_at[-1], CollectionCadence())
+    reactions_data = prepared.metrics[Metric.REACTIONS]
+    r_grid = reactions_data.grids[timedelta(hours=1)]
+    assert bool(r_grid.negative[8]) is True
+    assert r_grid.rates[8] > 0
+
+    bg_rate = _outside_rate(prepared, reactions_data, [(15 * HOUR, 18 * HOUR)], 15 * HOUR, 18 * HOUR)
+    assert abs(bg_rate * HOUR - 2.0) <= 0.2
+
+    # When hours 7, 8, 9 are outside, hour 8 (100/h reactions with -1 drop) must be skipped -> ERV stays 0.02.
+    erv = _outside_erv(prepared, [(0.0, 7 * HOUR), (10 * HOUR, 24 * HOUR)], 15 * HOUR, 18 * HOUR)
+    assert erv is not None and abs(erv - 0.02) <= 0.002
+
+    # Consecutive -1 reaction wobbles on hours 11, 12 (net +99/h) must NOT be masked during reaction expansion.
+    r_expand_series = _build_5min_poll_series(
+        platform="max",
+        published=published,
+        total_hours=24,
+        view_rate_at=lambda h: 100.0,
+        reaction_rate_at=lambda h: 100.0 if 9 <= h < 13 else 2.0,
+        reaction_jitter_polls={11 * 12 + 6: -1, 12 * 12 + 6: -1},
+        include_origin=True,
+    )
+    prep_r = prepare(r_expand_series, r_expand_series.observed_at[-1], CollectionCadence())
+    r_sign = Sign(
+        9, Family.SHAPE, Metric.REACTIONS, 0.9,
+        Interval(published + timedelta(hours=9), published + timedelta(hours=11)),
+        timedelta(hours=1), "burst", {"kind": "plateau"},
+    )
+    ep_r, _ = estimate_post_discounts(prep_r, Level.ARTIFICIAL_ACTIVITY_SIGNS, [r_sign])
+    assert ep_r is not None and 180 <= ep_r <= 205
+
+
+def test_minor_view_jitter_tolerated_in_view_expansion_and_outside_rate() -> None:
+    published = datetime(2026, 12, 14, 13, 0, tzinfo=timezone.utc)
+    # Consecutive -2 view wobbles in feed hours 15, 16 and tail hours 22..25 (net rates > 0).
+    jitter_polls = {hour * 12 + 6: -2 for hour in (15, 16, 22, 23, 24, 25)}
+
+    def make_case(extra_drop_polls: dict[int, int] | None = None):
+        polls = dict(jitter_polls)
+        if extra_drop_polls:
+            polls.update(extra_drop_polls)
+        series = _build_5min_poll_series(
+            platform="max",
+            published=published,
+            total_hours=30,
+            view_rate_at=lambda h: 120.0 if h == 0 else (20.0 if h < 7 else (65.0 if h < 21 else 6.0)),
+            reaction_rate_at=lambda h: 2.0 if h == 0 else (0.5 if h < 7 or h >= 21 else 0.0),
+            view_jitter_polls=polls,
+            include_origin=True,
+        )
+        return prepare(series, series.observed_at[-1], CollectionCadence())
+
+    prep_minor = make_case()
+    # Narrow seed [9h, 15h] must expand left to 7h and right across consecutive -2 jitter hours 15..16 to 21h.
+    narrow_seed = Sign(
+        1, Family.VELOCITY, Metric.VIEWS, 0.92,
+        Interval(published + timedelta(hours=9), published + timedelta(hours=15)),
+        timedelta(hours=1), "feed core", {"kind": "linear"},
+    )
+    _, ep_minor = estimate_post_discounts(prep_minor, Level.ARTIFICIAL_ACTIVITY_SIGNS, [narrow_seed])
+    assert ep_minor is not None and 800 <= ep_minor <= 850
+
+    # _outside_rate and _outside_erv include the 22-25h tail cells with -2 wobbles.
+    views_data = prep_minor.metrics[Metric.VIEWS]
+    bg_rate = _outside_rate(prep_minor, views_data, [(0.0, 21 * HOUR), (26 * HOUR, 30 * HOUR)], 9 * HOUR, 15 * HOUR)
+    assert abs(bg_rate * HOUR - 6.0) <= 0.5
+    erv = _outside_erv(prep_minor, [(0.0, 21 * HOUR), (26 * HOUR, 30 * HOUR)], 9 * HOUR, 15 * HOUR)
+    assert erv is not None and erv > 0
+
+    # Major view drop (-25 at ~790 views, > max(10, 2%)) on hours 15, 16 is NOT masked and blocks expansion past 15h.
+    prep_major = make_case({15 * 12 + 6: -25, 16 * 12 + 6: -25})
+    _, ep_major = estimate_post_discounts(prep_major, Level.ARTIFICIAL_ACTIVITY_SIGNS, [narrow_seed])
+    assert ep_major is not None and 400 <= ep_major <= 520

@@ -32,8 +32,17 @@ def databases():
         connection.execute("INSERT INTO analytics.dataset_revision(cause,correlation_id) "
                            "VALUES ('ingestion',gen_random_uuid())")
     with psycopg.connect(values["admin"], autocommit=True) as connection:
-        # Состояния прежних прогонов не должны попадать в очередь этого модуля.
+        # Состояния и незасеянные публикации прежних модулей на общей базе
+        # (напр. посты из test_anomaly_norms_job_postgres.py) не должны попадать
+        # в очередь этого модуля; ANALYZE обновляет статистику свежих партиций
+        # снимков, чтобы read_activity не упирался в statement timeout до autovacuum.
         connection.execute("UPDATE analytics.post_anomaly_state SET frozen = true")
+        connection.execute("""
+            INSERT INTO analytics.post_anomaly_state(publication_id, published_at, next_due_at, frozen)
+            SELECT id, published_at, now(), true
+              FROM ingest.publication
+            ON CONFLICT (publication_id) DO UPDATE SET frozen = true""")
+        connection.execute("ANALYZE ingest.publication_metric_snapshot, ingest.publication")
         connection.execute("INSERT INTO catalog.institution(id,canonical_name) VALUES (%s,'Worker v2 fixture')",
                            (INSTITUTION,))
         connection.execute("""

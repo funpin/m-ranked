@@ -27,6 +27,7 @@ from .render import (
     format_index,
     our_week_stats,
     post_head,
+    previous_week_stats,
     render_digest,
     site_line,
     text_only,
@@ -350,14 +351,14 @@ def institution_name(dashboard: dict[str, Any], our: int) -> str:
     return entry.get("shortName") or entry.get("name") or f"вуз №{our}"
 
 
-def cover_for(dashboard: dict[str, Any], our: int, current: dict[str, dict[str, int]],
-              previous: dict[str, dict[str, int]] | None, label: str | None) -> CoverData:
+def cover_for(dashboard: dict[str, Any], our: int, current: dict[str, dict[str, int | None]],
+              previous: dict[str, dict[str, int | None]] | None, label: str | None) -> CoverData:
     """Обложка дайджеста и /week: короткое имя нашего вуза из каталога сводки
     (иначе полное), неделя и просмотры по площадкам к прошлой неделе."""
     from . import cover
 
     title = institution_name(dashboard, our)
-    subtitle = f"{label} · просмотры за неделю" if label else "просмотры за неделю"
+    subtitle = f"{label} · прирост просмотров" if label else "прирост просмотров за неделю"
     return cover.CoverData(title, subtitle, cover.cover_rows(current, previous))
 
 
@@ -369,8 +370,8 @@ def _draw(data: CoverData) -> bytes:
 
 
 async def prepare_cover(dashboard: dict[str, Any], our: int,
-                        current: dict[str, dict[str, int]],
-                        previous: dict[str, dict[str, int]] | None,
+                        current: dict[str, dict[str, int | None]],
+                        previous: dict[str, dict[str, int | None]] | None,
                         label: str | None) -> CoverData | None:
     """Данные обложки (в потоке) или None — без обложки: ни одной площадки ни в
     этой, ни в прошлой неделе, или cover не загрузился (в журнале класс ошибки)."""
@@ -462,15 +463,16 @@ async def build_digest(bot: Bot) -> list[Message]:
         # Прогноз — приправа: без него дайджест всё равно полезен.
         log.warning("digest forecast: %s", type(error).__name__)
         forecast = None
-    previous = await bot.store.week_snapshot(_today(bot) - timedelta(days=7))
+    snapshot = await bot.store.week_snapshot(_today(bot) - timedelta(days=7))
+    previous = previous_week_stats(dashboard, our, snapshot)
     current = our_week_stats(dashboard, our)
-    label = week_label(ours)
+    label = week_label(dashboard)
     data = await prepare_cover(dashboard, our, current, previous, label)
     chart_png = await render_views_photo(dashboard, our, "top5", label)
     cover_png = await draw_cover(data)
     messages = render_digest(ours, others, current, previous, forecast, our,
                              cover=data if cover_png is not None else None,
-                             name=institution_name(dashboard, our), views_chart=chart_png)
+                             name=institution_name(dashboard, our), views_chart=chart_png, label=label)
     if cover_png is not None:
         return [replace(messages[0], photo=cover_png), *messages[1:]]
     return messages

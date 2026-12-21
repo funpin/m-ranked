@@ -548,7 +548,7 @@ def test_week_sends_cover_then_text():
     assert kinds == ["photo", "send"]
     _, chat_id, photo, caption, _, _ = telegram.of("photo")[0]
     assert chat_id == PERSON and photo.startswith(b"\x89PNG")
-    assert caption == "<b>Неделя к неделе · Дельта · 10–16 окт</b>"
+    assert caption == "<b>Неделя к неделе · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>"
     text = sent_texts(telegram, PERSON)[0]
     assert text.startswith("📅 <b>НЕДЕЛЯ</b>\n✈️ 20 постов") and "М-Рейтинг (соцсети):" in text
     assert "112,0 тыс." not in text
@@ -569,7 +569,7 @@ def test_week_cover_draw_failure_sends_text_only(monkeypatch, caplog):
     assert telegram.of("photo") == []
     texts = sent_texts(telegram, PERSON)
     assert len(texts) == 1
-    assert texts[0].startswith("<b>Неделя к неделе · Дельта · 10–16 окт</b>\n\n📅 <b>НЕДЕЛЯ</b>\n✈️ <b>112,0 тыс.</b>")
+    assert texts[0].startswith("<b>Неделя к неделе · Дельта · 9 окт 15:00 – 16 окт 15:00 мск</b>\n\n📅 <b>НЕДЕЛЯ</b>\n✈️ <b>112,0 тыс.</b>")
     assert "OSError" in caplog.text and "/secret/path" not in caplog.text
 
 
@@ -1077,7 +1077,7 @@ def test_views_command_sends_top5_week_photo_with_keyboard():
     _, chat_id, photo, caption, _, keyboard = photos[0]
     assert chat_id == PERSON
     assert photo.startswith(b"\x89PNG")
-    assert caption == "<b>Топ-5 вузов по просмотрам · 10–16 окт</b>"
+    assert caption == "<b>Топ-5 вузов по просмотрам · 9 окт 15:00 – 16 окт 15:00 мск</b>"
     assert [b["text"] for b in keyboard[0]] == ["✅ Топ-5", "⬜ Соседи"]
     assert [b["text"] for b in keyboard[1]] == ["✅ Неделя", "⬜ Месяц"]
 
@@ -1091,10 +1091,10 @@ def test_views_callback_edits_media_in_place_for_peers_and_month():
     assert len(edits) == 2
     assert edits[0][1:3] == (PERSON, 77)
     assert edits[0][3].startswith(b"\x89PNG")
-    assert edits[0][4] == "<b>Соседи по просмотрам · 10–16 окт</b>"
+    assert edits[0][4] == "<b>Соседи по просмотрам · 9 окт 15:00 – 16 окт 15:00 мск</b>"
     assert [b["text"] for b in edits[0][5][0]] == ["⬜ Топ-5", "✅ Соседи"]
     assert [b["text"] for b in edits[1][5][1]] == ["⬜ Неделя", "✅ Месяц"]
-    assert edits[1][4] == "<b>Соседи по просмотрам · 17 сен – 16 окт</b>"
+    assert edits[1][4] == "<b>Соседи по просмотрам · 16 сен 15:00 – 16 окт 15:00 мск</b>"
     assert len(telegram.of("answer")) == 2
 
 

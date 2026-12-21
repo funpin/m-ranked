@@ -71,6 +71,20 @@ def test_views_chart_data_aggregates_clean_and_excess_and_clamps_corrupt_values(
     assert row.full_total == 180_000
 
 
+def test_views_chart_ranks_by_growth_including_waves_only_once() -> None:
+    dashboard = _make_dashboard([
+        (1, "Вуз А", {"vk": (1_500_000, 100_000), "telegram": (70_000, 70_000)}),
+        (2, "Вуз Б", {"vk": (1_100_000, 1_100_000)}),
+    ])
+    data = views_chart_data(dashboard, 2, "top5", "14 дек 10:00 – 21 дек 10:00 мск")
+    assert data is not None
+    assert [r.legacy_id for r in data.rows] == [1, 2]
+    assert data.rows[0].full_total == 1_570_000
+    result = assert_zones(data)
+    assert result.texts["label:r0"] == "1,6 млн"
+    assert result.texts["badge:r0"] == "≈1,4 млн"
+
+
 def test_views_chart_data_clamps_non_finite_values() -> None:
     dashboard = _make_dashboard([
         (1, "Альфа", {
@@ -233,17 +247,17 @@ def test_layout_geometry_invariants_extremes_and_random() -> None:
     for data in extremes:
         assert_zones(data)
 
-    # Худший по ширине подписей случай: «999,9 тыс.» + плашка «+999,9 тыс.» на самой длинной полосе.
+    # Худший по ширине подписей случай: «999,9 тыс.» + плашка «≈999,8 тыс.» на самой длинной полосе.
     tight = ViewsChartData(
         "Топ-5 вузов по просмотрам",
         "1–7 дек · 4 соцсети",
-        [_row(1, "Ш" * 40, {"telegram": 999_900}, {"vk": 999_900}, is_our=True)],
+        [_row(1, "Ш" * 40, {"telegram": 100}, {"vk": 999_800}, is_our=True)],
         None,
     )
     tight_layout = assert_zones(tight)
     assert "badge:r0" in tight_layout.items
     assert tight_layout.texts["label:r0"] == "999,9 тыс."
-    assert tight_layout.texts["badge:r0"] == "+999,9 тыс."
+    assert tight_layout.texts["badge:r0"] == "≈999,8 тыс."
 
     # 50 случайных наборов.
     for seed in range(50):
