@@ -8,6 +8,8 @@ test("robots.txt закрывает сайт для ИИ-роботов и ос�
   const rules = [robots().rules].flat();
   const ai = rules.find((rule) => [rule.userAgent].flat().includes("GPTBot"));
   assert.equal(ai?.disallow, "/");
+  assert.ok([ai?.userAgent].flat().includes("ElevenlabsCrawler"));
+  assert.ok([ai?.userAgent].flat().includes("RiverBot"));
   const everyone = rules.find((rule) => rule.userAgent === "*");
   assert.equal(everyone?.allow, "/");
   assert.ok([everyone?.disallow].flat().includes("/manage"));

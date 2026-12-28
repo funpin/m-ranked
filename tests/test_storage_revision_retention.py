@@ -43,6 +43,19 @@ def test_latest_revision_and_bounds_are_protected():
 
 
 def test_large_referencing_tables_have_revision_indexes():
+    migration_102 = (ROOT / "db/migrations/0102_coverage_and_revision_fk_indexes.sql").read_text()
     for table in ("institution_daily_metrics", "institution_monthly_metrics", "institution_period_metrics",
                   "publication_latest"):
         assert re.search(rf"CONCURRENTLY IF NOT EXISTS \w+\s+ON analytics\.{table} \(dataset_revision_id\)", INDEXES), table
+    for schema, table, column in (
+        ("rating", "rating_run", "dataset_revision_id"),
+        ("analytics", "publication_analysis_attempt", "source_dataset_revision_id"),
+        ("analytics", "publication_analysis_state", "source_dataset_revision_id"),
+        ("analytics", "institution_metric_aggregate", "dataset_revision_id"),
+        ("analytics", "anomaly_event", "dataset_revision_id"),
+    ):
+        assert re.search(rf"CONCURRENTLY IF NOT EXISTS \w+\s+ON {schema}\.{table} \({column}\)", INDEXES), table
+        assert re.search(rf"IF NOT EXISTS \w+\s+ON {schema}\.{table} \({column}\)", migration_102), table
+    assert "collection_account_result_account_time_cover_idx" in INDEXES
+    assert "collection_account_result_account_time_cover_idx" in migration_102
+    assert "to_regclass('ingest.publication_metric_history') IS NOT NULL" in migration_102
