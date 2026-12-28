@@ -24,14 +24,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS comparison_cohort_revision_idx
  ON analytics.comparison_cohort (dataset_revision_id);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS rating_run_revision_idx
  ON rating.rating_run (dataset_revision_id);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS publication_analysis_attempt_revision_idx
- ON analytics.publication_analysis_attempt (source_dataset_revision_id);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS publication_analysis_state_revision_idx
- ON analytics.publication_analysis_state (source_dataset_revision_id);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS institution_metric_aggregate_revision_idx
  ON analytics.institution_metric_aggregate (dataset_revision_id);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS anomaly_event_revision_idx
- ON analytics.anomaly_event (dataset_revision_id);
 -- Покрывающий индекс для details.COLLECTOR_COVERAGE (Index-Only Scan на странице поста).
 CREATE INDEX CONCURRENTLY IF NOT EXISTS collection_account_result_account_time_cover_idx
  ON ingest.collection_account_result (platform_account_id, started_at DESC)

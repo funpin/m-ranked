@@ -49,12 +49,16 @@ def test_large_referencing_tables_have_revision_indexes():
         assert re.search(rf"CONCURRENTLY IF NOT EXISTS \w+\s+ON analytics\.{table} \(dataset_revision_id\)", INDEXES), table
     for schema, table, column in (
         ("rating", "rating_run", "dataset_revision_id"),
+        ("analytics", "institution_metric_aggregate", "dataset_revision_id"),
+    ):
+        assert re.search(rf"CONCURRENTLY IF NOT EXISTS \w+\s+ON {schema}\.{table} \({column}\)", INDEXES), table
+    for schema, table, column in (
+        ("rating", "rating_run", "dataset_revision_id"),
         ("analytics", "publication_analysis_attempt", "source_dataset_revision_id"),
         ("analytics", "publication_analysis_state", "source_dataset_revision_id"),
         ("analytics", "institution_metric_aggregate", "dataset_revision_id"),
         ("analytics", "anomaly_event", "dataset_revision_id"),
     ):
-        assert re.search(rf"CONCURRENTLY IF NOT EXISTS \w+\s+ON {schema}\.{table} \({column}\)", INDEXES), table
         assert re.search(rf"IF NOT EXISTS \w+\s+ON {schema}\.{table} \({column}\)", migration_102), table
     assert "collection_account_result_account_time_cover_idx" in INDEXES
     assert "collection_account_result_account_time_cover_idx" in migration_102
