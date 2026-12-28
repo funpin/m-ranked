@@ -206,6 +206,14 @@ def _batch_dict(batch: CanonicalAccountBatch) -> dict[str, Any]:
             "confirmationThreshold": item.confirmation_threshold,
         } for item in batch.deletion_probes],
         "refreshCursor": batch.refresh_cursor,
+        # Ключ только для события сбоя опроса аккаунта: обычные пачки
+        # сохраняют прежний набор ключей, semanticHash и eventId.
+        **({} if batch.failure_code is None or batch.failed_at is None else {
+            "failure": {
+                "completedAt": _iso(batch.failed_at),
+                "errorCode": batch.failure_code,
+            },
+        }),
     })
 
 
@@ -215,6 +223,8 @@ def _max_event_time(batch: CanonicalAccountBatch, field: str) -> datetime:
         values.append(getattr(batch.account_observation, field))
     if field == "observed_at":
         values.extend(item.observed_at for item in batch.deletion_probes)
+    if batch.failed_at is not None:
+        values.append(batch.failed_at)
     return max(values, default=batch.context.started_at)
 
 
@@ -454,10 +464,21 @@ def _decode_batch(value: Mapping[str, Any]) -> CanonicalAccountBatch:
             DeletionProbeOutcome(item["outcome"]), item["reasonCode"],
             int(item["confirmationThreshold"]),
         ) for item in value["deletionProbes"])
+        failure_value = value.get("failure")
+        failed_at: datetime | None = None
+        failure_code: str | None = None
+        if failure_value is not None:
+            if not isinstance(failure_value, Mapping):
+                raise TransferRejected("invalid_canonical_batch")
+            raw_code = failure_value.get("errorCode")
+            if not isinstance(raw_code, str) or not raw_code.strip() or len(raw_code) > 128:
+                raise TransferRejected("invalid_canonical_batch")
+            failed_at = _parse_time(failure_value.get("completedAt"))
+            failure_code = raw_code.strip()
         return CanonicalAccountBatch(
             account, context, observation, tuple(publications), value["sourceName"],
             value["sourceVersion"], value.get("cursor"), probes,
-            value.get("refreshCursor"),
+            value.get("refreshCursor"), failed_at, failure_code,
         )
     except TransferRejected:
         raise
@@ -768,6 +789,14 @@ class PostgresDataAdapter:
             outcomes: list[str] = []
             for batch, ids in zip(batches, evidence_ids, strict=True):
                 _restore_provenance(connection, batch)
+                if batch.failure_code is not None and batch.failed_at is not None:
+                    applied = self.repository.apply_transferred_account_failure_in_transaction(
+                        connection, batch,
+                    )
+                    accepted += int(applied)
+                    duplicate += int(not applied)
+                    outcomes.append("accepted" if applied else "duplicate")
+                    continue
                 result, _ = self.repository.persist_account_batch_in_transaction(
                     connection, batch, metric_evidence_ids=ids,
                     seal_transfer=False, transfer_replay=True,
