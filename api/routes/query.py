@@ -5,7 +5,7 @@ import json
 import os
 import uuid
 import zlib
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -56,6 +56,36 @@ def snapshot_from_cursor(text: str) -> int | None:
 
 def _iso(value: Any) -> Any:
     return value.isoformat() if hasattr(value, "isoformat") else value
+
+
+def _as_utc_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    raise TypeError(f"unsupported timestamp value: {type(value).__name__}")
+
+
+def _coverage_bounds(
+    coverage_from: Any,
+    publication_row: dict[str, Any],
+    committed_at: Any,
+) -> tuple[datetime, datetime]:
+    """Ограничивает верхнюю границу проверки покрытия сбора окном слежения поста.
+
+    Без верхней границы старые публикации, чьё 30-суточное слежение давно
+    закончилось, сканировали бы месяцы строк collection_account_result до
+    текущего committed_at.
+    """
+    from_dt = _as_utc_datetime(coverage_from)
+    published_dt = _as_utc_datetime(publication_row["published_at"])
+    observed_raw = publication_row.get("observed_at")
+    observed_dt = _as_utc_datetime(observed_raw) if observed_raw is not None else published_dt
+    committed_dt = _as_utc_datetime(committed_at)
+    tracking_end = max(published_dt + timedelta(days=31), observed_dt + timedelta(days=1))
+    coverage_through = max(from_dt, min(committed_dt, tracking_end))
+    return from_dt, coverage_through
 
 
 def _legacy_type(value: str, allowed: tuple[str, ...]) -> str:
@@ -496,10 +526,13 @@ async def publication_history(
             items = [dto.history_snapshot(row) for row in visible]
             coverage_from = visible[-1]["observed_at"] if visible else publication_row["published_at"]
             last_snapshot = int(visible[-1]["snapshot_id"]) if has_more and visible else None
+        coverage_from_dt, coverage_through_dt = _coverage_bounds(
+            coverage_from, publication_row, committed_at,
+        )
         coverage_row = await db.fetch_one(details.COLLECTOR_COVERAGE, {
             "publication_id": publication_id,
-            "from_at": coverage_from,
-            "as_of": committed_at,
+            "from_at": coverage_from_dt,
+            "as_of": coverage_through_dt,
             "expected_interval_seconds": COLLECTOR_INTERVAL_SECONDS[publication_row["platform"]],
         })
         cursor_uuid = snapshot_cursor(last_snapshot) if last_snapshot is not None else None
