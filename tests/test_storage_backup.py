@@ -294,12 +294,14 @@ def _pg_dump_call(log):
     return next(line for line in log.read_text().splitlines() if 'pg_dump' in line)
 
 def test_dump_leaves_out_rebuildable_cache_rows_by_default(tmp_path):
-    """Готовая выдача истории (0043) — кэш: в снимок идёт её структура, а не строки."""
+    """Готовая выдача истории (0043) и транзитный outbox — в снимок идёт их структура, а не строки."""
     bindir, log, _ = _fake_docker(tmp_path)
     result = subprocess.run(['bash', str(SCRIPTS/'dump-backup.sh')], env=_dump_env(tmp_path, bindir), capture_output=True, text=True)
     # Without a prior restore-verified copy, rotate-dumps refuses deletion with exit 75 after pg_dump succeeds.
     assert result.returncode == 75, result.stderr + result.stdout
-    assert '--exclude-table-data=analytics.publication_history_page' in _pg_dump_call(log)
+    call = _pg_dump_call(log)
+    assert '--exclude-table-data=analytics.publication_history_page' in call
+    assert '--exclude-table-data=ops_and_admin.outbox_event' in call
 
 def test_dump_can_be_taken_whole(tmp_path):
     bindir, log, _ = _fake_docker(tmp_path)
@@ -365,3 +367,44 @@ def test_dump_warns_and_keeps_local_verified_copy_when_offsite_query_fails(tmp_p
     assert 'db connection refused' in result.stderr
     # Fail closed: local verified backup stays on disk.
     assert verified.exists()
+
+
+def test_dump_admission_uses_1_15x_peak_estimate(tmp_path):
+    """With 1.15x peak sizing, free = reserve + 1.2 * newest passes admission (1.5x previously blocked)."""
+    backups = tmp_path / 'backups'
+    backups.mkdir()
+    verified = backups / 'mranked-20260927T010000Z.dump'
+    verified.write_bytes(b'old-verified-backup' * 100)
+    verified.with_suffix('.restore-verified.json').write_text(json.dumps({
+        'dump': verified.name,
+        'restore_exit_code': 0,
+        'sha256': hashlib.sha256(verified.read_bytes()).hexdigest(),
+    }))
+    newest = backups / 'mranked-20261222T234026Z.dump'
+    # 1 GiB synthetic existing dump (sparse file for instant test setup).
+    one_gib = 1024**3
+    with newest.open('wb') as stream:
+        stream.truncate(one_gib)
+    os.utime(verified, (1_700_000_000, 1_700_000_000))
+    os.utime(newest, (1_750_000_000, 1_750_000_000))
+    bindir, log, _ = _fake_docker(tmp_path, offsite_reply=f'{verified.name}\n')
+    total = 20 * one_gib
+    reserve_15 = total * 15 // 100  # 3 GiB
+    # 1.2 GiB above reserve passes 1.15x peak (1.15 GiB) whereas 1.5x (1.5 GiB) would reject.
+    free = reserve_15 + int(1.2 * one_gib)
+    env = _disk_shim_env(
+        tmp_path,
+        total_bytes=total,
+        free_bytes=free,
+        bindir=bindir,
+        BACKUP_DATABASE='db',
+        BACKUP_DB_USER='u',
+        BACKUP_DIR=str(backups),
+        MRANKED_DB_CONTAINER='pg',
+        BACKUP_MAX_DUMP_BYTES=str(6 * one_gib),
+        BACKUP_RESERVE_BYTES='0',
+        BACKUP_RESERVE_PERCENT='15',
+    )
+    result = subprocess.run(['bash', str(SCRIPTS / 'dump-backup.sh')], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert 'pg_dump' in log.read_text()

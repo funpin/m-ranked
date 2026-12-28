@@ -48,6 +48,16 @@ NODE_LOAD_FACTOR = 3  # load1 в среднем за 15 минут выше ст
 # ниже стольких ядер. Без зазора среднее около порога (на Сервере 1 оно
 # держалось у 3,0) открывало и закрывало тревогу каждые несколько минут.
 NODE_LOAD_CLEAR_FACTOR = 2
+# Фоновые периодические задачи, чей сбой не роняет сайт и не должен будить
+# ночью: их падение уходит в утреннюю сводку (08:00), тогда как падение
+# долгоживущего демона (api, web, transfer-ingest, bot) остаётся срочным.
+NON_URGENT_UNITS = frozenset({
+    "m-ranked-target-dump-backup.service",
+    "m-ranked-target-maintenance.service",
+    "m-ranked-target-reindex.service",
+    "m-ranked-target-host-storage-gc.service",
+    "m-ranked-target-contributors.service",
+})
 # События для панели: сколько хранить и сколько последних отдавать.
 RECENT_SECONDS = 24 * 3600
 RECENT_LIMIT = 200
@@ -309,7 +319,8 @@ def evaluate(now: float, traffic: dict, values: dict[str, float], host: Host, in
     minutes = WINDOW_MINUTES
     backup = values.get("mranked_backup_last_success_unixtime") or dump_mtime
     age = (now - backup) / 3600 if backup else None
-    rules.append(Rule("backup", age is None or age > limits["backup_hours"],
+    dump_failed = "m-ranked-target-dump-backup.service" in failed
+    rules.append(Rule("backup", (age is None or age > limits["backup_hours"]) and not dump_failed,
                       "Бэкапа нет" if age is None else f"Последний бэкап {age:.0f} ч назад"))
     free_share = disk_free / disk_total if disk_total else 1
     disk_text = f"Свободно на диске {disk_free / 1e9:.1f} ГБ ({free_share:.0%})"
@@ -317,8 +328,12 @@ def evaluate(now: float, traffic: dict, values: dict[str, float], host: Host, in
     rules.append(Rule("disk_urgent", free_share < limits["disk_urgent_share"], disk_text, urgent=True))
     load_series = host.load5_series[-LOAD_MINUTES:]
     load15 = sum(load_series) / len(load_series) if load_series else 0.0
-    rules.append(Rule("load", len(load_series) >= LOAD_MINUTES and load15 > limits["load15"],
-                      f"Load average в среднем за {LOAD_MINUTES} минут {load15:.1f}"))
+    load_clear = limits.get("load15_clear", limits["load15"] * 0.75)
+    load_firing = len(load_series) >= LOAD_MINUTES and load15 > limits["load15"]
+    load_holding = len(load_series) >= LOAD_MINUTES and load15 >= load_clear
+    rules.append(Rule("load", load_firing,
+                      f"Load average в среднем за {LOAD_MINUTES} минут {load15:.1f}",
+                      hold=load_holding))
     cpu_series = host.cpu_series[-limits["cpu_minutes"]:]
     cpu = sum(cpu_series) / len(cpu_series) if cpu_series else 0.0
     cpu_busy = len(cpu_series) >= limits["cpu_minutes"] and cpu > limits["cpu_percent"]
@@ -354,8 +369,9 @@ def evaluate(now: float, traffic: dict, values: dict[str, float], host: Host, in
     if host.cpu_series:
         bots_text += f"; процессор {host.cpu_series[-1]:.0f}%"
     rules.append(Rule("bots", surge, bots_text, urgent=True))
+    units_urgent = bool(failed) and not set(failed).issubset(NON_URGENT_UNITS)
     rules.append(Rule("units", bool(failed), "Упали юниты: " + ", ".join(failed) if failed else "Юниты в порядке",
-                      urgent=True))
+                      urgent=units_urgent))
     accepted = values.get('mranked_transfer_ingest_last_accepted_unixtime{producer="server-1/default"}')
     ingest_age = (now - accepted) / 60 if accepted else None
     rules.append(Rule("ingest", ingest_age is not None and ingest_age > limits["ingest_minutes"],
@@ -432,8 +448,15 @@ def evaluate(now: float, traffic: dict, values: dict[str, float], host: Host, in
     rules.append(Rule("human_5xx", traffic["human_5xx"] >= limits["human_5xx"],
                       f"Людям {traffic['human_5xx']} ответов 5xx за {minutes} мин", urgent=True))
     bot_share = traffic["bot_503"] / traffic["bot_requests"] if traffic["bot_requests"] else 0
-    rules.append(Rule("bot_503", traffic["bot_requests"] >= 100 and bot_share > limits["bot_503_share"],
-                      f"Роботам 503 в {bot_share:.0%} запросов ({traffic['bot_503']} из {traffic['bot_requests']})"))
+    bot_min = limits.get("bot_503_min_requests", 300)
+    bot_clear_min = limits.get("bot_503_clear_requests", 150)
+    bot_clear_share = max(0.0, limits["bot_503_share"] - 0.15)
+    rules.append(Rule(
+        "bot_503",
+        traffic["bot_requests"] >= bot_min and bot_share > limits["bot_503_share"],
+        f"Роботам 503 в {bot_share:.0%} запросов ({traffic['bot_503']} из {traffic['bot_requests']})",
+        hold=traffic["bot_requests"] >= bot_clear_min and bot_share >= bot_clear_share,
+    ))
     misses = sum(traffic["misses"].values())
     rate = misses / (minutes * 60)
     detail = ", ".join(f"{klass} {count}" for klass, count in sorted(traffic["misses"].items(), key=lambda x: -x[1]))
@@ -652,6 +675,7 @@ def main() -> int:
         "backup_hours": env_int("ALERTS_BACKUP_HOURS", 36),
         "disk_free_bytes": env_int("ALERTS_DISK_FREE_GB", 6) * 10**9,
         "load15": env_int("ALERTS_LOAD15_X10", 60) / 10,
+        "load15_clear": env_int("ALERTS_LOAD15_CLEAR_X10", 45) / 10,
         "cpu_percent": env_int("ALERTS_CPU_PERCENT", 90),
         "cpu_minutes": max(1, env_int("ALERTS_CPU_MINUTES", 45)),
         "page_p95_seconds": float(env_int("ALERTS_PAGE_P95_SECONDS", 3)),
@@ -669,7 +693,7 @@ def main() -> int:
         "analysis_old_lag_seconds": max(1, env_int("ALERTS_ANALYSIS_OLD_LAG_MINUTES", 720)) * 60,
         "docker_bytes": env_int("ALERTS_DOCKER_GB", 5) * 10**9,
         "human_5xx": env_int("ALERTS_HUMAN_5XX", 20),
-        "bot_503_share": env_int("ALERTS_BOT_503_PERCENT", 50) / 100,
+        "bot_503_share": env_int("ALERTS_BOT_503_PERCENT", 80) / 100,
         "misses_per_second": env_int("ALERTS_MISSES_PER_SECOND", 20),
         "hit_ratio": env_int("ALERTS_HIT_RATIO_PERCENT", 30) / 100,
     }

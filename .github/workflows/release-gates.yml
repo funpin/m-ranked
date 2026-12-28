@@ -77,7 +77,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: frontend/package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: pnpm
@@ -202,7 +202,7 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: frontend/package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: pnpm
@@ -235,10 +235,24 @@ jobs:
       - name: Known vulnerabilities in every production environment
         run: |
           set -euo pipefail
-          .venv/bin/pip-audit --progress-spinner off
+          venv_ignore_args=()
+          for lock in requirements/{api,anomaly,collector,tooling}.lock; do
+            raw_ignores="$(python3 operations/scripts/vex_ignores.py --lines "$lock")"
+            if [[ -n "$raw_ignores" ]]; then
+              mapfile -t lock_ignores <<< "$raw_ignores"
+              venv_ignore_args+=("${lock_ignores[@]}")
+            fi
+          done
+          .venv/bin/pip-audit --progress-spinner off "${venv_ignore_args[@]}"
           for environment in api anomaly collector; do
+            raw_ignores="$(python3 operations/scripts/vex_ignores.py --lines "requirements/$environment.lock")"
+            ignore_args=()
+            if [[ -n "$raw_ignores" ]]; then
+              mapfile -t ignore_args <<< "$raw_ignores"
+            fi
             .venv/bin/pip-audit --progress-spinner off \
-              --path "$RUNNER_TEMP/$environment/lib/python3.13/site-packages" || exit 1
+              --path "$RUNNER_TEMP/$environment/lib/python3.13/site-packages" \
+              "${ignore_args[@]}" || exit 1
           done
           for lock in requirements/{api,anomaly,collector,tooling}.lock \
                       requirements/py311/{api,anomaly,collector,tooling}.lock; do
