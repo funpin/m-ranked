@@ -10,6 +10,7 @@ export const AI_TRAINING_CRAWLERS = [
   "Bytespider", "meta-externalagent", "FacebookBot", "Google-Extended", "Applebot-Extended",
   "cohere-ai", "cohere-training-data-crawler", "Diffbot", "ImagesiftBot", "Omgilibot", "Timpibot",
   "AI2Bot", "PanguBot", "Kangaroo Bot", "Sidetrade indexer bot", "img2dataset", "webzio-extended",
+  "ElevenlabsCrawler", "RiverBot",
 ] as const;
 
 /**
