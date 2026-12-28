@@ -45,6 +45,34 @@ Troubleshooting phased workers:
 - old `running` run: restart the same platform/version/partition to resume its
   deterministic `scheduled_at`.
 
+### MAX login rejected
+
+For repeated `error=login.token` / `FAIL_LOGIN_TOKEN` in the MAX collector
+journal, run the following command as root in an interactive terminal on
+the **collector host**. Enter the SMS code and, if requested, the second
+factor there.
+
+```bash
+bash /opt/m-ranked/current/operations/scripts/reauth-max-session.sh
+```
+
+Once the session is ready, systemd handles the stop, file switch and start
+independently of the SSH terminal. Stopping can take about a minute. If the
+connection closes, check progress before requesting another code.
+
+```bash
+journalctl -u m-ranked-reauth-max.service --since '-15 minutes' --no-pager
+systemctl is-active m-ranked-target-collector@max.service
+journalctl -u m-ranked-target-collector@max.service --since '-15 minutes' --no-pager
+```
+
+If the login finished but the switch did not start, rerun the same command.
+It reuses a saved `max.session.new.db` with a token for the configured phone.
+If the switch failed, check the job journal first. The backup has a
+`.revoked-<timestamp>` suffix. Keep all session files private.
+Confirm successful account polls on both hosts. The hourly alert can stay
+open while earlier failures are still in its window.
+
 Transfer health is per `producer`:
 
 - `mranked_transfer_last_produced_cursor`, `last_acknowledged_cursor` and

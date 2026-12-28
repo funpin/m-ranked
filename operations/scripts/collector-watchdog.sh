@@ -98,6 +98,27 @@ progress_age_minutes() {
 SQL
 }
 
+restart_collector() {
+  local platform=$1 unit=$2 reason=$3
+  # Serialize the whole restart with reauth-max-session.sh. Both units
+  # can open this required config read-only under ProtectSystem=strict.
+  if [[ $platform == max ]]; then
+    if ! exec 8</etc/m-ranked/collector-max.env; then
+      echo "collector max configuration unavailable, skipping restart"
+      return 0
+    fi
+    if ! flock -n 8; then
+      exec 8<&-
+      echo "collector max session switch in progress, skipping restart"
+      return 0
+    fi
+  fi
+  echo "collector $platform $reason; restarting $unit"
+  systemctl restart "$unit"
+  if [[ $platform == max ]]; then exec 8<&-; fi
+  restarted=$((restarted + 1))
+}
+
 require_minutes WATCHDOG_STARTUP_GRACE_MINUTES "$STARTUP_GRACE_MINUTES"
 restarted=0
 for platform in "${PLATFORMS[@]}"; do
@@ -106,9 +127,7 @@ for platform in "${PLATFORMS[@]}"; do
   require_minutes "watchdog threshold for $platform" "$threshold"
 
   if ! systemctl is-active --quiet "$unit"; then
-    echo "collector $platform is not active; restarting $unit"
-    systemctl restart "$unit"
-    restarted=$((restarted + 1))
+    restart_collector "$platform" "$unit" "is not active"
     continue
   fi
 
@@ -129,9 +148,7 @@ for platform in "${PLATFORMS[@]}"; do
     stale=true
   fi
   if [[ $stale == true ]]; then
-    echo "collector $platform has no durable progress for ${age}m (limit ${threshold}m); restarting $unit"
-    systemctl restart "$unit"
-    restarted=$((restarted + 1))
+    restart_collector "$platform" "$unit" "has no durable progress for ${age}m (limit ${threshold}m)"
   else
     echo "collector $platform progress age ${age}m is below ${threshold}m"
   fi
