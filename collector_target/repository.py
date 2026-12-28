@@ -2686,6 +2686,42 @@ class PostgresCollectorRepository:
             (revision_id, str(batch.account.id), ["publications"], _json(payload)),
         )
 
+    def apply_transferred_account_failure_in_transaction(
+        self,
+        connection: Any,
+        batch: CanonicalAccountBatch,
+    ) -> bool:
+        """Apply a transferred per-account poll failure without creating a revision."""
+        if batch.failed_at is None or batch.failure_code is None:
+            raise ValueError("failure batch requires failed_at and failure_code")
+        code = _error_code(batch.failure_code)
+        row = connection.execute(
+            """UPDATE ingest.collection_account_result
+                  SET completed_at=%s,
+                      status='failed',
+                      discovered_count=0,
+                      snapshot_count=0,
+                      sanitized_error_code=%s
+                WHERE collection_run_id=%s
+                  AND platform_account_id=%s
+                  AND status <> 'succeeded'
+                  AND (
+                      status <> 'failed'
+                      OR completed_at IS DISTINCT FROM %s
+                      OR sanitized_error_code IS DISTINCT FROM %s
+                  )
+                RETURNING id""",
+            (
+                batch.failed_at,
+                code,
+                batch.context.run_id,
+                batch.account.id,
+                batch.failed_at,
+                code,
+            ),
+        ).fetchone()
+        return row is not None
+
     def record_account_failure(
         self,
         context: CollectionContext,
@@ -2716,6 +2752,25 @@ class PostgresCollectorRepository:
                     code,
                 ),
             )
+            if self.transfer_producer_id is not None:
+                failure_batch = CanonicalAccountBatch(
+                    account=account,
+                    context=context,
+                    account_observation=None,
+                    publications=(),
+                    source_name="collector_target",
+                    source_version=context.collector_version,
+                    cursor=None,
+                    failed_at=completed,
+                    failure_code=code,
+                )
+                self._seal_transfer(connection, failure_batch)
+        if self._transfer_sender is not None:
+            try:
+                self._transfer_sender.deliver_pending(limit=1)
+            except Exception:
+                # Durable outbox retries asynchronously without masking the recorded failure.
+                pass
 
     def finish_run(
         self, context: CollectionContext, completed_at: datetime,
