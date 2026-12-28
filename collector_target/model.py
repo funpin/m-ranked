@@ -296,6 +296,17 @@ class CanonicalAccountBatch:
     cursor: str | None
     deletion_probes: tuple[CanonicalDeletionProbe, ...] = ()
     refresh_cursor: str | None = None
+    failed_at: datetime | None = None
+    failure_code: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.failed_at is None) != (self.failure_code is None):
+            raise ValueError("failed_at and failure_code must be set together")
+        if self.failure_code is not None and self.failed_at is not None:
+            object.__setattr__(self, "failed_at", utc(self.failed_at, "failed_at"))
+            object.__setattr__(self, "failure_code", nonempty(self.failure_code, "failure_code"))
+            if self.account_observation is not None or self.publications or self.deletion_probes:
+                raise ValueError("failure batch cannot carry observations, publications, or deletion probes")
 
 
 @dataclass(frozen=True, slots=True)

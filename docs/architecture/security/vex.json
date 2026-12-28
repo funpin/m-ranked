@@ -132,6 +132,45 @@
           "value": "tests/test_collector_selectors.py"
         }
       ]
+    },
+    {
+      "id": "CVE-2026-137940",
+      "source": {
+        "name": "OSV",
+        "url": "https://osv.dev/vulnerability/CVE-2026-137940"
+      },
+      "affects": [
+        {
+          "ref": "requirements/api.lock"
+        }
+      ],
+      "analysis": {
+        "state": "not_affected",
+        "justification": "code_not_reachable",
+        "detail": "Деление/остаток INT32_MIN на -1 в PIL.ImageMath (SIGFPE) при вычислении выражений над 32-битными знаковыми растрами (режим I). Модуль ImageMath в проекте нигде не импортируется и не вызывается; Pillow используется только в telegram_bot/cover.py и telegram_bot/views_chart.py для рендера карточек из собственных PNG/шрифтов каталога telegram_bot/assets без открытия внешних изображений. Исправленной версии Pillow выше 13.0.0 на момент записи нет."
+      },
+      "properties": [
+        {
+          "name": "package",
+          "value": "pillow==13.0.0"
+        },
+        {
+          "name": "owner",
+          "value": "funpin"
+        },
+        {
+          "name": "recorded",
+          "value": "2026-12-28"
+        },
+        {
+          "name": "expires",
+          "value": "2027-03-28"
+        },
+        {
+          "name": "test",
+          "value": "tests/test_pillow_vex.py"
+        }
+      ]
     }
   ]
 }

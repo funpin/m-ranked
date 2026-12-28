@@ -120,6 +120,80 @@ def test_hard_wire_limit_is_checked_before_checksum() -> None:
     assert raised.value.code == "envelope_too_large"
 
 
+def test_failure_batch_round_trips_and_normal_batch_omits_failure_key() -> None:
+    from collector_target.model import CanonicalAccountBatch
+    from collector_target.transfer import PostgresDataAdapter
+
+    normal = _batch()
+    normal_event = canonical_event(normal)
+    assert "failure" not in normal_event["batch"]
+
+    failed_at = datetime(2026, 9, 21, 1, 5, tzinfo=timezone.utc)
+    failure = CanonicalAccountBatch(
+        account=normal.account,
+        context=normal.context,
+        account_observation=None,
+        publications=(),
+        source_name="collector_target",
+        source_version=normal.context.collector_version,
+        cursor=None,
+        failed_at=failed_at,
+        failure_code="TimeoutError",
+    )
+    event = canonical_event(failure)
+    assert event["batch"]["failure"] == {
+        "completedAt": "2026-09-21T01:05:00Z",
+        "errorCode": "TimeoutError",
+    }
+    envelope = with_cursor(seal_batch(failure, "server-1/default"), 7)
+    assert envelope.created_at == failed_at
+    assert decode_events(envelope) == (failure,)
+
+    # PostgresDataAdapter.apply routes failure batches to apply_transferred_account_failure_in_transaction
+    # without calling persist_account_batch_in_transaction (no dataset_revision created).
+    class _Tx:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.executed: list[tuple[str, tuple]] = []
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            return False
+        def transaction(self):
+            return _Tx()
+        def execute(self, sql, params=()):
+            self.executed.append((sql, params))
+            class _Res:
+                def fetchone(self_inner):
+                    return {"state": "verified"}
+            return _Res()
+
+    class _Repo:
+        def __init__(self) -> None:
+            self.conn = _Conn()
+            self.applied_failures: list[CanonicalAccountBatch] = []
+            self.persisted: list[CanonicalAccountBatch] = []
+        def _connection(self):
+            return self.conn
+        def apply_transferred_account_failure_in_transaction(self, connection, batch):
+            self.applied_failures.append(batch)
+            return True
+        def persist_account_batch_in_transaction(self, *args, **kwargs):
+            self.persisted.append(args[1])
+            raise AssertionError("failure batch must not call persist_account_batch_in_transaction")
+
+    repo = _Repo()
+    adapter = PostgresDataAdapter(repo)
+    adapter.apply(uuid4(), batches=(failure,), record_count=1)
+    assert repo.applied_failures == [failure]
+    assert repo.persisted == []
+
+
 @pytest.mark.parametrize(
     ("value", "code"),
     [

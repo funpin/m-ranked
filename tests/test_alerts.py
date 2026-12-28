@@ -769,3 +769,62 @@ def test_analysis_alert_watches_fresh_posts_and_the_old_cohort_separately():
         "analysis_old": "Посты старше недели ждут анализа 13.0 ч — дольше растянутого интервала"}
     # Работник без раздельной метрики — прежнее правило по всей очереди.
     assert firing(5 * 3600.0, None) == {"analysis": "Очередь анализа отстаёт на 300 мин"}
+
+
+def test_server2_load_alert_has_hysteresis():
+    """Открывается выше 6.0, держится до 4.5 и закрывается только ниже 4.5."""
+    state = {}
+
+    def step(load: float, minute: int) -> list[tuple[str, str]]:
+        values, arguments = healthy(NOW, load5_series=[load] * 15)
+        rules = [rule for rule in alerts.evaluate(NOW + 60 * minute, alerts.empty_bucket(), values, **arguments)
+                 if rule.key == "load"]
+        return [(event.key, event.kind) for event in alerts.transitions(rules, state, NOW + 60 * minute)]
+
+    assert step(5.8, 0) == []
+    assert step(6.2, 1) == [("load", "open")]
+    assert step(5.2, 2) == []
+    assert step(4.5, 3) == []
+    assert step(4.4, 4) == [("load", "resolve")]
+    assert step(5.2, 5) == []
+
+
+def test_bot_503_requires_minimum_volume_and_has_hysteresis():
+    state = {}
+
+    def traffic_with(bot_503: int, bot_ok: int) -> dict:
+        bucket = alerts.empty_bucket()
+        for item in [line("/p", 503, "crawler", "MISS")] * bot_503 + [line("/q", 200, "crawler", "MISS")] * bot_ok:
+            alerts.add(bucket, alerts.parse_line(item))
+        return bucket
+
+    def step(bot_503: int, bot_ok: int, minute: int) -> list[tuple[str, str]]:
+        values, arguments = healthy(NOW)
+        rules = [rule for rule in alerts.evaluate(NOW + 60 * minute, traffic_with(bot_503, bot_ok), values, **arguments)
+                 if rule.key == "bot_503"]
+        return [(event.key, event.kind) for event in alerts.transitions(rules, state, NOW + 60 * minute)]
+
+    # Ниже порога объёма (300 запросов) не открывается даже при 100% 503.
+    assert step(200, 0, 0) == []
+    # Открывается при >=300 и доле > 0.5 (из LIMITS).
+    assert step(180, 120, 1) == [("bot_503", "open")]
+    # Держится при 40% (>= 0.5 - 0.15) и >=150 запросах.
+    assert step(80, 120, 2) == []
+    # Закрывается ниже 35%.
+    assert step(60, 140, 3) == [("bot_503", "resolve")]
+
+
+def test_batch_unit_failures_are_not_urgent_and_dump_backup_suppresses_backup():
+    values, arguments = healthy(NOW, failed=["m-ranked-target-dump-backup.service"])
+    values["mranked_backup_last_success_unixtime"] = NOW - 40 * 3600
+    rules = {rule.key: rule for rule in alerts.evaluate(NOW, alerts.empty_bucket(), values, **arguments)}
+    assert rules["units"].firing is True and rules["units"].urgent is False
+    assert rules["backup"].firing is False
+
+    # Сбой maintenance тоже не будит ночью.
+    maint_rules = firing_rules(NOW, failed=["m-ranked-target-maintenance.service"])
+    assert maint_rules["units"].urgent is False
+
+    # Сбой долгоживущего демона (даже вместе с batch-задачей) остаётся срочным.
+    mixed = firing_rules(NOW, failed=["m-ranked-target-dump-backup.service", "m-ranked-target-api.service"])
+    assert mixed["units"].urgent is True
