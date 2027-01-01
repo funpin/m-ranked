@@ -91,12 +91,45 @@ if [[ -n "${BACKUP_REFRESH_REQUEST:-}" && -f "$BACKUP_REFRESH_REQUEST" ]]; then
   rm -f -- "$BACKUP_REFRESH_REQUEST"
   BACKUP_REFRESH=1
 fi
+# Проверенная восстановлением копия держится локально, пока её сверенной
+# копии нет на другом сервере (политика verifiedBackupNodes, 0064). Список
+# таких — из базы; при ошибке запроса список остаётся пустым (fail-closed),
+# но сама ошибка пишется в stderr.
+query_offsite_verified() {
+  (
+    err_file="$(mktemp)"
+    trap 'rm -f -- "$err_file"' EXIT
+    if raw="$(docker exec -i "$MRANKED_DB_CONTAINER" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -XAt' <<'SQL' 2>"$err_file"
+SELECT o.name FROM ops_and_admin.storage_object o
+ WHERE o.kind = 'backup' AND o.restore_verified_at IS NOT NULL AND o.retired_at IS NULL
+   AND EXISTS (SELECT 1 FROM ops_and_admin.storage_replica r JOIN ops_and_admin.server_node n ON n.id = r.node_id
+                WHERE r.object_id = o.id AND r.state = 'verified' AND n.role <> 'main');
+SQL
+)"; then
+      printf '%s\n' "$raw" | paste -sd, -
+    else
+      echo "warning: offsite verified-backup query failed; keeping local verified copy: $(tr '\n' ' ' < "$err_file")" >&2
+    fi
+  )
+}
+
 # «Обновить резервную копию» из панели:
 # перед новым снимком остаётся только копия, прошедшая проверку
 # восстановлением, — после снимка на диске ровно две копии, а места на
 # сам снимок хватает с запасом.
 if [[ "${BACKUP_REFRESH:-0}" == 1 ]]; then
   python3 "$script_dir/rotate-dumps.py" "$BACKUP_DIR" "$BACKUP_KEEP" --refresh
+else
+  # Если на диске уже лежит больше BACKUP_KEEP копий (например, проверенная
+  # локальная копия ещё не убрана, хотя её сверенная реплика уже подтверждена
+  # на другом сервере), освобождаем её до проверки места storage_guard.py.
+  existing_dump_count="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'mranked-*.dump' | wc -l | tr -d ' ')"
+  if (( existing_dump_count > BACKUP_KEEP )); then
+    pre_offsite="$(query_offsite_verified)"
+    if [[ -n "$pre_offsite" ]]; then
+      python3 "$script_dir/rotate-dumps.py" "$BACKUP_DIR" "$BACKUP_KEEP" --offsite "$pre_offsite"
+    fi
+  fi
 fi
 
 # Пик — 1,15 последнего готового снимка (не меньше 512 МБ и не больше
@@ -177,25 +210,7 @@ mv "$partial" "$target"
 # Verification receipts contain SHA256 and basename, written only after a real
 # isolated restore. Preserve every attested copy until a newer attested copy
 # exists. No backup deletion based just on age, filename, or TOC.
-# Проверенная восстановлением копия держится локально, пока её сверенной
-# копии нет на другом сервере (политика verifiedBackupNodes, 0064). Список
-# таких — из базы; при ошибке запроса список остаётся пустым (fail-closed),
-# но сама ошибка пишется в stderr.
-offsite=""
-offsite_err="$(mktemp)"
-if offsite_raw="$(docker exec -i "$MRANKED_DB_CONTAINER" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -XAt' <<'SQL' 2>"$offsite_err"
-SELECT o.name FROM ops_and_admin.storage_object o
- WHERE o.kind = 'backup' AND o.restore_verified_at IS NOT NULL AND o.retired_at IS NULL
-   AND EXISTS (SELECT 1 FROM ops_and_admin.storage_replica r JOIN ops_and_admin.server_node n ON n.id = r.node_id
-                WHERE r.object_id = o.id AND r.state = 'verified' AND n.role <> 'main');
-SQL
-)"; then
-  offsite="$(printf '%s\n' "$offsite_raw" | paste -sd, -)"
-else
-  echo "warning: offsite verified-backup query failed; keeping local verified copy: $(tr '\n' ' ' < "$offsite_err")" >&2
-fi
-rm -f -- "$offsite_err"
-offsite_err=""
+offsite="$(query_offsite_verified)"
 python3 "$script_dir/rotate-dumps.py" "$BACKUP_DIR" "$BACKUP_KEEP" --offsite "$offsite"
 
 elapsed=$(( $(date -u +%s) - started ))

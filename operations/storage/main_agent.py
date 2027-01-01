@@ -95,6 +95,24 @@ def record_heartbeat(connection: Any, node: str, root: Path, units: list[str],
     return metrics
 
 
+def _stage_local_backup(dump: Path, root: Path, group: int | None) -> Path:
+    target = store.object_path(root, "backup", dump.name)
+    if not target.exists():
+        try:
+            os.link(dump, target)
+        except OSError as error:
+            # Дампы на другом разделе: ссылку не сделать, нужна копия.
+            if error.errno != errno.EXDEV:
+                raise
+            partial = store.incoming_path(root, str(uuid.uuid4()))
+            shutil.copyfile(dump, partial)
+            store.publish(partial, target, "backup")
+    os.chmod(target, 0o640)
+    if group is not None:
+        os.chown(target, -1, group)
+    return target
+
+
 def register_backups(connection: Any, node: str, root: Path, backup_dir: Path, cache_path: Path,
                      group: int | None) -> int:
     """Законченные дампы → резервные копии в хранилище основного сервера."""
@@ -116,20 +134,7 @@ def register_backups(connection: Any, node: str, root: Path, backup_dir: Path, c
         key = f"{dump.name}:{stat.st_size}:{int(stat.st_mtime)}"
         digest = cache.get(key) or store.sha256_file(dump)
         cache[key] = digest
-        target = store.object_path(root, "backup", dump.name)
-        if not target.exists():
-            try:
-                os.link(dump, target)
-            except OSError as error:
-                # Дампы на другом разделе: ссылку не сделать, нужна копия.
-                if error.errno != errno.EXDEV:
-                    raise
-                partial = store.incoming_path(root, str(uuid.uuid4()))
-                shutil.copyfile(dump, partial)
-                store.publish(partial, target, "backup")
-        os.chmod(target, 0o640)
-        if group is not None:
-            os.chown(target, -1, group)
+        _stage_local_backup(dump, root, group)
         created = datetime.strptime(dump.name[8:24], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         row = connection.execute("""
             INSERT INTO ops_and_admin.storage_object (kind, name, size_bytes, sha256, origin_node, created_at)
@@ -143,22 +148,26 @@ def register_backups(connection: Any, node: str, root: Path, backup_dir: Path, c
                 ON CONFLICT (object_id, node_id) DO NOTHING""",
                 {"object": row["id"], "node": node, "size": stat.st_size})
             added += 1
-    mark_restore_verified(connection, backup_dir)
+    mark_restore_verified(connection, backup_dir, node=node, root=root, group=group)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps({key: value for key, value in cache.items()
                                       if key.split(":", 1)[0] in {p.name for p in backup_dir.iterdir()}}))
     return added
 
 
-def mark_restore_verified(connection: Any, backup_dir: Path) -> int:
+def mark_restore_verified(connection: Any, backup_dir: Path, *, node: str | None = None,
+                          root: Path | None = None, group: int | None = None) -> int:
     """Квитанция проверки восстановлением (*.restore-verified.json) → отметка копии.
 
     Отмечается только копия с тем же SHA-256, что в квитанции, и только по
     успешному восстановлению: по отметке сверщик держит её на серверах
-    verifiedBackupNodes, когда локальная копия уже удалена ротацией.
+    verifiedBackupNodes, когда локальная копия уже удалена ротацией. Если копия
+    успела уйти в retired до появления квитанции и более новой проверенной нет,
+    retired_at снимается, а локальный файл заново связывается в хранилище для
+    репликации на verifiedBackupNodes.
     """
     marked = 0
-    for receipt in sorted(backup_dir.glob("mranked-*.restore-verified.json")):
+    for receipt in sorted(backup_dir.glob("mranked-*.restore-verified.json"), reverse=True):
         if receipt.is_symlink() or not receipt.is_file():
             continue
         try:
@@ -168,10 +177,36 @@ def mark_restore_verified(connection: Any, backup_dir: Path) -> int:
         if info.get("restore_exit_code") != 0 or not DUMP.fullmatch(str(info.get("dump", ""))):
             continue
         row = connection.execute("""
-            UPDATE ops_and_admin.storage_object SET restore_verified_at = transaction_timestamp()
-             WHERE kind = 'backup' AND name = %(name)s AND sha256 = %(sha)s AND restore_verified_at IS NULL
-            RETURNING id""", {"name": info["dump"], "sha": str(info.get("sha256", ""))}).fetchone()
-        marked += int(row is not None)
+            UPDATE ops_and_admin.storage_object AS target
+               SET restore_verified_at = coalesce(target.restore_verified_at, transaction_timestamp()),
+                   retired_at = NULL
+             WHERE target.kind = 'backup'
+               AND target.name = %(name)s
+               AND target.sha256 = %(sha)s
+               AND (target.restore_verified_at IS NULL OR target.retired_at IS NOT NULL)
+               AND NOT EXISTS (
+                   SELECT 1 FROM ops_and_admin.storage_object AS newer
+                    WHERE newer.kind = 'backup'
+                      AND newer.restore_verified_at IS NOT NULL
+                      AND newer.retired_at IS NULL
+                      AND newer.created_at > target.created_at
+               )
+            RETURNING target.id, target.size_bytes""",
+            {"name": info["dump"], "sha": str(info.get("sha256", ""))}).fetchone()
+        if row is not None:
+            marked += 1
+            if node is not None and root is not None:
+                dump_path = backup_dir / info["dump"]
+                if dump_path.is_file() and not dump_path.is_symlink() and dump_path.stat().st_size == row["size_bytes"]:
+                    _stage_local_backup(dump_path, root, group)
+                    connection.execute("""
+                        INSERT INTO ops_and_admin.storage_replica (object_id, node_id, state, bytes_done, verified_at)
+                        VALUES (%(object)s, %(node)s, 'verified', %(size)s, transaction_timestamp())
+                        ON CONFLICT (object_id, node_id) DO UPDATE
+                           SET state = 'verified', bytes_done = excluded.bytes_done, error = NULL,
+                               verified_at = transaction_timestamp(), updated_at = transaction_timestamp()
+                         WHERE storage_replica.state <> 'verified'""",
+                        {"object": row["id"], "node": node, "size": row["size_bytes"]})
     return marked
 
 
