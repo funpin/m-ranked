@@ -408,3 +408,61 @@ def test_dump_admission_uses_1_15x_peak_estimate(tmp_path):
     result = subprocess.run(['bash', str(SCRIPTS / 'dump-backup.sh')], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr + result.stdout
     assert 'pg_dump' in log.read_text()
+
+
+def test_dump_prerotates_offsite_verified_copy_before_admission_check(tmp_path):
+    """When >BACKUP_KEEP dumps sit on disk and a verified copy is already offsite, pre-rotation frees space before admission."""
+    backups = tmp_path / 'backups'
+    backups.mkdir()
+    verified = backups / 'mranked-20260927T215949Z.dump'
+    verified_size = 16 * 1024**2  # 16 MiB (fast SHA-256)
+    verified.write_bytes(b'V' * verified_size)
+    verified.with_suffix('.restore-verified.json').write_text(json.dumps({
+        'dump': verified.name,
+        'restore_exit_code': 0,
+        'sha256': hashlib.sha256(verified.read_bytes()).hexdigest(),
+    }))
+    newest = backups / 'mranked-20261229T233530Z.dump'
+    newest_size = 600 * 1024**2  # 600 MiB sparse -> 1.15x peak = 690 MiB (>512 MiB floor)
+    with newest.open('wb') as stream:
+        stream.truncate(newest_size)
+    os.utime(verified, (1_700_000_000, 1_700_000_000))
+    os.utime(newest, (1_750_000_000, 1_750_000_000))
+
+    bindir, log, _ = _fake_docker(tmp_path, offsite_reply=f'{verified.name}\n')
+    total = 4 * 1024**3  # 4 GiB -> 15% reserve = 614.4 MiB; peak + reserve = 1304.4 MiB
+    base_free = 1314 * 1024**2  # Without verified (16 MiB): 1314 MiB >= 1304.4 MiB; with verified: 1298 MiB < 1304.4 MiB
+    env = _disk_shim_env(
+        tmp_path,
+        total_bytes=total,
+        free_bytes=base_free,
+        bindir=bindir,
+        BACKUP_DATABASE='db',
+        BACKUP_DB_USER='u',
+        BACKUP_DIR=str(backups),
+        MRANKED_DB_CONTAINER='pg',
+        BACKUP_MAX_DUMP_BYTES=str(2 * 1024**3),
+        BACKUP_RESERVE_BYTES='0',
+        BACKUP_RESERVE_PERCENT='15',
+        MRANKED_TEST_VERIFIED_FILE=str(verified),
+        MRANKED_TEST_VERIFIED_SIZE=str(verified_size),
+    )
+    # Dynamically subtract verified's size from free space while it still exists on disk.
+    (tmp_path / 'pyshim' / 'sitecustomize.py').write_text(
+        'import os, pathlib, shutil\n'
+        'if "MRANKED_TEST_DISK_TOTAL" in os.environ and "MRANKED_TEST_DISK_FREE" in os.environ:\n'
+        '    _t = int(os.environ["MRANKED_TEST_DISK_TOTAL"])\n'
+        '    _base = int(os.environ["MRANKED_TEST_DISK_FREE"])\n'
+        '    _vf = pathlib.Path(os.environ["MRANKED_TEST_VERIFIED_FILE"])\n'
+        '    _vs = int(os.environ["MRANKED_TEST_VERIFIED_SIZE"])\n'
+        '    def _usage(_path):\n'
+        '        _f = _base - (_vs if _vf.exists() else 0)\n'
+        '        return shutil._ntuple_diskusage(_t, max(0, _t - _f), _f)\n'
+        '    shutil.disk_usage = _usage\n',
+        encoding='utf-8',
+    )
+    result = subprocess.run(['bash', str(SCRIPTS / 'dump-backup.sh')], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert 'pg_dump' in log.read_text()
+    assert not verified.exists()
+    assert len(list(backups.glob('mranked-*.dump'))) == 1

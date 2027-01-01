@@ -82,3 +82,28 @@ def test_restore_receipt_marks_the_backup_verified(tmp_path):
                                        "restore_exit_code": 0}))
         assert main_agent.mark_restore_verified(connection, dumps) == 1
         assert connection.execute(mark, (name,)).fetchone()["verified"] is True
+
+        # Повторное восстановление из retired-состояния (как после 03.10/06.10):
+        # квитанция снимает retired_at и заново регистрирует локальную копию на основном сервере.
+        connection.execute("UPDATE ops_and_admin.storage_object SET retired_at = now() WHERE name = %s", (name,))
+        connection.execute(
+            "UPDATE ops_and_admin.storage_replica SET state = 'deleted' "
+            "WHERE object_id = (SELECT id FROM ops_and_admin.storage_object WHERE name = %s) AND node_id = 'server-2'",
+            (name,),
+        )
+        (root / "backups" / name).unlink(missing_ok=True)
+        assert main_agent.mark_restore_verified(connection, dumps, node="server-2", root=root, group=None) == 1
+        row = connection.execute(
+            "SELECT restore_verified_at IS NOT NULL AS verified, retired_at IS NULL AS active "
+            "FROM ops_and_admin.storage_object WHERE name = %s",
+            (name,),
+        ).fetchone()
+        assert row == {"verified": True, "active": True}
+        assert (root / "backups" / name).exists()
+        replica = connection.execute(
+            "SELECT state FROM ops_and_admin.storage_replica "
+            "WHERE object_id = (SELECT id FROM ops_and_admin.storage_object WHERE name = %s) AND node_id = 'server-2'",
+            (name,),
+        ).fetchone()
+        assert replica["state"] == "verified"
+        assert main_agent.mark_restore_verified(connection, dumps, node="server-2", root=root, group=None) == 0

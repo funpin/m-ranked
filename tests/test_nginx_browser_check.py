@@ -329,7 +329,7 @@ def test_foreign_visitors_with_cookie_share_a_cold_page_limit(site):
               f'-H "Cookie: {cookie}" http://{address}:8080/publications/geo-$i; sleep 0.55; done')
     codes = subprocess.run(["docker", "exec", container, "sh", "-c", script],
                            capture_output=True, text=True, check=True).stdout.split()
-    assert codes.count("200") <= 13 and codes.count("503") >= 12, codes
+    assert codes.count("200") <= 13 and codes.count("429") >= 12, codes
     assert _foreign_rejections(container) > before
     seen = _foreign_rejections(container)
     for i in range(5):

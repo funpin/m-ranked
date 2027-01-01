@@ -4,7 +4,7 @@ import hashlib
 import json
 from urllib.parse import parse_qs, urlsplit
 
-from operations.storage import agent as agent_module, store
+from operations.storage import agent as agent_module, main_agent, store
 from operations.storage.hub import _clean_report, membership
 
 OBJECT = "11111111-2222-3333-4444-555555555555"
@@ -143,3 +143,63 @@ def test_report_transfers_field_is_sanitised_and_bounded():
     assert "nested" not in sample
     assert "nan" not in sample
     assert _clean_report({"transfers": ["not", "a", "dict"]})["transfers"] == {}
+
+
+def test_mark_restore_verified_unretires_and_restages_local_backup(tmp_path):
+    root = tmp_path / "store"
+    dumps = tmp_path / "dumps"
+    store.ensure_layout(root)
+    dumps.mkdir()
+    body = b"restore-verified-dump-payload" * 16
+    dump = dumps / "mranked-20260927T215949Z.dump"
+    dump.write_bytes(body)
+    receipt = dump.with_suffix(".restore-verified.json")
+    receipt.write_text(json.dumps({
+        "dump": dump.name,
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "restore_exit_code": 0,
+    }), encoding="utf-8")
+
+    class _Cursor:
+        def __init__(self, row=None):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    class _FakeConn:
+        def __init__(self):
+            self.calls: list[tuple[str, dict | None]] = []
+            self.update_calls = 0
+
+        def execute(self, sql, params=None):
+            self.calls.append((sql, params))
+            if "UPDATE ops_and_admin.storage_object" in sql:
+                assert "retired_at = NULL" in sql
+                assert "NOT EXISTS" in sql
+                self.update_calls += 1
+                if self.update_calls == 1:
+                    return _Cursor({"id": OBJECT, "size_bytes": len(body)})
+                return _Cursor(None)
+            if "INSERT INTO ops_and_admin.storage_replica" in sql:
+                return _Cursor(None)
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    conn = _FakeConn()
+    marked = main_agent.mark_restore_verified(conn, dumps, node="server-2", root=root, group=None)
+    assert marked == 1
+    staged = root / "backups" / dump.name
+    assert staged.exists()
+    assert staged.stat().st_ino == dump.stat().st_ino
+    replica_calls = [(sql, params) for sql, params in conn.calls if "INSERT INTO ops_and_admin.storage_replica" in sql]
+    assert len(replica_calls) == 1
+    assert "'verified'" in replica_calls[0][0]
+    assert replica_calls[0][1]["object"] == OBJECT
+    assert replica_calls[0][1]["node"] == "server-2"
+    assert replica_calls[0][1]["size"] == len(body)
+
+    # Второй вызов (когда запись уже активна и подтверждена) идемпотентен и не пересоздаёт реплику.
+    staged.unlink()
+    assert main_agent.mark_restore_verified(conn, dumps, node="server-2", root=root, group=None) == 0
+    assert not staged.exists()
+    assert len([sql for sql, _ in conn.calls if "INSERT INTO ops_and_admin.storage_replica" in sql]) == 1
